@@ -1,0 +1,181 @@
+module ClientTesting
+
+import Sable.Concurrency
+import Sable.IO
+
+/// The other end of a connection that plays a fixed exchange from memory:
+/// a stream to give a client in place of a socket. It takes what the script
+/// expects, refuses anything else, and sends what the script sends, in
+/// pieces as small as is asked, with the connection lost at any byte.
+///
+/// A read waits while the script expects bytes the client has not written,
+/// as one of a socket does, so a client may read in one task and write in
+/// another. `finish()` says whether the script was played to its end.
+///
+/// ```sable
+/// let peer = ScriptedPeer([.Expect([1, 2]), .Send([3, 4])], fragment: 1)
+/// try! await peer.write([1, 2])
+/// assert(try! await peer.read(upTo: 8) == [3])
+/// assert(try! await peer.read(upTo: 8) == [4])
+/// assert(try! await peer.read(upTo: 8).isEmpty)
+/// try! peer.finish()
+/// ```
+@immutable
+public final class ScriptedPeer: AsyncReader, AsyncWriter {
+    let state: Mutex<ScriptState>
+    let fragment: Int?
+    let split: Int?
+    let lostAfter: Int?
+
+    /// Playing the steps. A read gives no more than 'fragment' bytes, and
+    /// none across the offset 'split' of all that is sent; once 'lostAfter'
+    /// bytes were read the connection is lost.
+    public init(_ steps: ScriptStep[], fragment: Int? = none, split: Int? = none, lostAfter: Int? = none) {
+        precondition((fragment ?? 1) > 0, "fragments of no bytes")
+        state = Mutex(ScriptState(steps))
+        self.fragment = fragment
+        self.split = split
+        self.lostAfter = lostAfter
+    }
+
+    /// How many bytes the client has read.
+    public var readByteCount: Int => state.withLock { $0.readCount }
+
+    /// How many bytes the client has written.
+    public var writtenByteCount: Int => state.withLock { $0.writtenCount }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if count <= 0 {
+            return []
+        }
+
+        while true {
+            let (step, turn) = state.withLock { (state: inout ScriptState) -> (ScriptedRead, Oneshot<Bool>?) in
+                let step = self.next(&state, count)
+                if case .Waits = step {
+                    let arrival = Oneshot<Bool>()
+                    state.waiting.append(arrival)
+                    return (step, arrival)
+                }
+
+                return (step, none)
+            }
+
+            match step {
+                case .Gives(let bytes) => return bytes
+                case .Fails(let error) => throw error
+                case .Waits => {
+                    if await turn!.receive() == none {
+                        throw .Cancelled
+                    }
+                }
+            }
+        }
+    }
+
+    fn next(_ state: inout ScriptState, _ count: Int) -> ScriptedRead {
+        if state.failure != none || state.isLost || (lostAfter != none && state.readCount >= lostAfter!) {
+            return .Fails(.Disconnected)
+        }
+
+        guard let event = state.ready, let bytes = event.bytes else {
+            return state.eventIndex == state.events.count ? .Gives([]) : .Waits
+        }
+
+        var most = count.min(other: bytes.count - state.eventOffset)
+        if let fragment {
+            most = most.min(other: fragment)
+        }
+
+        if let split, state.readCount < split {
+            most = most.min(other: split - state.readCount)
+        }
+
+        if let lostAfter {
+            most = most.min(other: lostAfter - state.readCount)
+        }
+
+        let given = bytes[state.eventOffset..<state.eventOffset + most].toArray()
+        state.eventOffset += most
+        state.readCount += most
+        if state.eventOffset == bytes.count {
+            state.eventIndex += 1
+            state.eventOffset = 0
+        }
+
+        return .Gives(given)
+    }
+
+    /// The bytes taken, if they are those the script expects next: else
+    /// `IoError.InvalidData`, now and by `finish()`.
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        let (error, waiting) = state.withLock { (state: inout ScriptState) in
+            var error: IoError? = none
+            if let failure = state.failure {
+                error = .InvalidData(what: failure.description())
+            } else if state.isLost {
+                error = .Disconnected
+            } else {
+                let at = state.writtenCount
+                let end = (at + bytes.count).min(other: state.expected.count)
+                let expected = state.expected[at..<end]
+                if expected != bytes {
+                    let failure = ScriptError.Unexpected(offset: at, wrote: bytes.toArray(), expected: expected.toArray())
+                    state.failure = failure
+                    error = .InvalidData(what: failure.description())
+                } else {
+                    state.writtenCount = end
+                }
+            }
+
+            let waiting = state.waiting
+            state.waiting = []
+            return (error, waiting)
+        }
+
+        for turn in waiting {
+            turn.send(true)
+        }
+
+        if let error {
+            throw error
+        }
+    }
+
+    /// Whether the client wrote all the script expects and read all it
+    /// sends: throws how not. What was not to be read, as the connection
+    /// was to be lost before it, is not asked for.
+    public fn finish() throws(ScriptError) {
+        let failure = state.withLock { (state: inout ScriptState) -> ScriptError? in
+            if let failure = state.failure {
+                return failure
+            }
+
+            if self.lostAfter != none {
+                return none
+            }
+
+            if state.writtenCount < state.expected.count {
+                return .NotSent(offset: state.writtenCount, missing: state.expected[state.writtenCount...].toArray())
+            }
+
+            var unread = -state.eventOffset
+            for event in state.events[state.eventIndex...] {
+                unread += event.bytes?.count ?? 0
+            }
+
+            return unread > 0 ? .NotRead(byteCount: unread) : none
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+}
+
+/// What a read of a scripted peer comes to.
+private union ScriptedRead {
+    Gives(U8[])
+    Fails(IoError)
+    Waits
+}

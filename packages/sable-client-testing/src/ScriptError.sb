@@ -1,0 +1,33 @@
+module ClientTesting
+
+/// How a client's side of an exchange was not the script's.
+///
+/// ```sable
+/// let error = ScriptError.NotSent(offset: 4, missing: [0x0A])
+/// assert(error.description() == "after 4 bytes the client did not write [0A]")
+/// ```
+@derive(Equatable)
+public union ScriptError: Error {
+    /// The client wrote something else at the offset of all it wrote.
+    Unexpected(offset: Int, wrote: U8[], expected: U8[])
+
+    /// The client never wrote the rest of what the script expects.
+    NotSent(offset: Int, missing: U8[])
+
+    /// The client never read so many of the bytes the script sends.
+    NotRead(byteCount: Int)
+
+    public fn description() -> String {
+        return match self {
+            case .Unexpected(let offset, let wrote, let expected) => "after \(offset) bytes the client wrote \(ScriptError.hex(wrote)), not \(ScriptError.hex(expected))"
+            case .NotSent(let offset, let missing)                => "after \(offset) bytes the client did not write \(ScriptError.hex(missing))"
+            case .NotRead(let count)                              => "the client left \(count) bytes unread"
+        }
+    }
+
+    /// The first bytes in hexadecimal, enough to know them by.
+    static fn hex(_ bytes: U8[]) -> String {
+        let shown = bytes.prefix(32).map { "\($0:02X)" }.joined(separator: " ")
+        return bytes.count > 32 ? "[\(shown) … \(bytes.count) bytes]" : "[\(shown)]"
+    }
+}

@@ -1,0 +1,207 @@
+module ClientTesting
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+/// A real server started for a test, in a container of its own, listening on
+/// a free port of loopback.
+///
+/// No container outlives its test. It lives as long as its standard input,
+/// which this program holds: `stop()` ends it, and so does letting go of
+/// this, or the end of the test's process, killed or not. All it stored goes
+/// with it.
+///
+/// Where there is no Docker the test is skipped, with the reason. With
+/// `SABLE_TEST_SERVERS=required` in the environment, as CI has it on Linux,
+/// it fails instead, so that a missing server does not go unnoticed; and an
+/// image that is missing is pulled, where otherwise that skips too.
+///
+/// ```sable
+/// import Sable.Net
+///
+/// async fn withRedis() throws {
+///     let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+///         let connection = try await TcpStream.connect(address)
+///         try await connection.write([0x50, 0x49, 0x4E, 0x47, 13, 10])
+///         return try await connection.read(upTo: 7) == [0x2B, 0x50, 0x4F, 0x4E, 0x47, 13, 10]
+///     }
+///
+///     // … a client connects to server.address …
+///     await server.stop()
+/// }
+/// ```
+public final class TestServer {
+    /// Where it listens.
+    public let address: SocketAddress
+
+    /// The container's name.
+    public let name: String
+    let child: Child
+    let log: TempFile
+
+    init(address: SocketAddress, name: String, child: Child, log: TempFile) {
+        self.address = address
+        self.name = name
+        self.child = child
+        self.log = log
+    }
+
+    /// The environment variable that says servers may not be missing.
+    static let requiredVariable: String = "SABLE_TEST_SERVERS"
+
+    /// The server of the image, once it is ready: once 'isReady', given its
+    /// address, says so. It is asked at most 'tries' times, a while apart;
+    /// what it throws is a no, as a server starting up refuses connections.
+    /// Ask in the server's protocol: Docker takes connections before the
+    /// server does.
+    public static async fn start(_ image: TestServerImage, tries: Int = 300, isReady: @Sendable async (SocketAddress) throws -> Bool) throws -> TestServer {
+        try await requireDocker()
+        let command = try await commandLine(of: image)
+        let name = "sable-test-\(Hex.encode(SecureRandom.bytes(8)))"
+        let log = try Temp.file()
+
+        // The server takes the shell's place, so that it has the signals and
+        // the exit status; a cat beside it waits for the end of standard
+        // input, and ends it. --init is there to reap both.
+        let script = "set -e\n\(image.preparation)\nexec 3<&0\n{ cat <&3 >/dev/null; kill -9 $$; } &\nexec 3<&-\nexec \"$@\" </dev/null"
+        var arguments = ["run", "--rm", "--interactive", "--init", "--pull", "never", "--name", name, "--publish", "127.0.0.1::\(image.port)"]
+        for (key, value) in image.environment {
+            arguments.append(contentsOf: ["--env", "\(key)=\(value)"])
+        }
+
+        arguments.append(contentsOf: ["--entrypoint", "sh", image.name, "-c", script, "sh"])
+        arguments.append(contentsOf: command)
+        let output = Stdio.File(path: "\(log.path)")
+        let child = try Command("docker").arguments(arguments).stdin(.Piped).stdout(output).stderr(output).spawn()
+        var why = "it did not answer"
+        var address: SocketAddress? = none
+        for _ in 0..<tries {
+            if let status = child.tryWait() {
+                why = "it ended: \(status.description())"
+                break
+            }
+
+            if address == none {
+                address = try await publishedAddress(name, image.port)
+            }
+
+            if let address {
+                do {
+                    if try await isReady(address) {
+                        return TestServer(address: address, name: name, child: child, log: log)
+                    }
+                } catch {
+                    why = error.description()
+                }
+            }
+
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                await TestServer.end(child, name)
+                throw error
+            }
+        }
+
+        await end(child, name)
+        throw TestServerError.NotReady(image: image.name, why: why, log: (try? File.read(log.path)) ?? "")
+    }
+
+    /// What the server has written to its output and errors.
+    public fn output() throws -> String {
+        return try File.read(log.path)
+    }
+
+    /// Ends the server and waits until its container is gone.
+    public async fn stop() {
+        await TestServer.end(child, name)
+    }
+
+    static async fn end(_ child: Child, _ name: String) {
+        child.stdin?.close()
+
+        // In a task of its own: a test that was cancelled waits for it too.
+        let ending = Task.detached {
+            if (try? await withTimeout(.seconds(10)) { try await child.wait() }) == none {
+                _ = try? await Command("docker").arguments(["rm", "--force", "--volumes", name]).output()
+                child.kill()
+            }
+        }
+
+        await ending.value
+    }
+
+    static var isRequired: Bool => Environment.variable(requiredVariable) == "required"
+
+    static async fn requireDocker() throws {
+        var reason = "there is no docker"
+        do {
+            let version = try await Command("docker").arguments(["version", "--format", "{{.Server.Os}}"]).output()
+            if version.succeeded && version.output.trimmed() == "linux" {
+                return
+            }
+
+            reason = version.succeeded ? "Docker runs no Linux containers here" : "Docker is not running"
+        } catch ProcessError.NotFound(_) { }
+
+        try missing(reason)
+    }
+
+    /// Skips the test, or fails it where servers are required.
+    static fn missing(_ reason: String) throws -> Never {
+        if isRequired {
+            throw TestServerError.Docker(what: "is required by \(requiredVariable), and", errors: reason)
+        }
+
+        try skip(reason)
+    }
+
+    /// The image's own entry point, and what it is run with.
+    static async fn commandLine(of image: TestServerImage) throws -> String[] {
+        let format = "{{range .Config.Entrypoint}}e{{println .}}{{end}}{{range .Config.Cmd}}c{{println .}}{{end}}"
+        let inspect = Command("docker").arguments(["image", "inspect", "--format", format, image.name])
+        var found = try await inspect.output()
+        if !found.succeeded {
+            if !isRequired {
+                try skip("the image is not on this machine: docker pull \(image.name)")
+            }
+
+            let pulled = try await Command("docker").arguments(["pull", "--quiet", image.name]).output()
+            guard pulled.succeeded else {
+                throw TestServerError.Docker(what: "pull \(image.name)", errors: pulled.errors)
+            }
+
+            found = try await inspect.output()
+        }
+
+        var entry: String[] = []
+        var own: String[] = []
+        for line in found.output.lines() {
+            if line.hasPrefix("e") {
+                entry.append(line.dropFirst(1).toString())
+            } else if line.hasPrefix("c") {
+                own.append(line.dropFirst(1).toString())
+            }
+        }
+
+        entry.append(contentsOf: image.arguments ?? own)
+        return entry
+    }
+
+    /// The address on loopback the container's port has; none while it has
+    /// not started.
+    static async fn publishedAddress(_ name: String, _ port: Int) throws -> SocketAddress? {
+        let ports = try await Command("docker").arguments(["port", name, "\(port)/tcp"]).output()
+        guard ports.succeeded, let line = ports.output.lines().first else {
+            return none
+        }
+
+        return try? SocketAddress.parse(line)
+    }
+}

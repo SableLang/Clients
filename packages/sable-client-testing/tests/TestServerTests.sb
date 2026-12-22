@@ -1,0 +1,123 @@
+module TestServerTests
+
+import ClientTesting
+import Sable.Concurrency
+import Sable.Net
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+
+let redis = TestServerImage("redis:8.12", port: 6379)
+
+async fn answersPing(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    try await connection.write("PING\r\n".utf8Bytes())
+    return try await connection.read(upTo: 7) == "+PONG\r\n".utf8Bytes()
+}
+
+/// Whether the container is gone, asked a bounded number of times: Docker
+/// removes one a moment after it ends.
+async fn isGone(_ name: String) throws -> Bool {
+    for _ in 0..<100 {
+        let found = try await Command("docker").arguments(["ps", "--all", "--quiet", "--filter", "name=\(name)"]).output()
+        if found.succeeded && found.output.trimmed().isEmpty {
+            return true
+        }
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    return false
+}
+
+@test
+async fn aRealServerIsStartedAndStopped() throws {
+    let server = try await TestServer.start(redis) { try await answersPing($0) }
+    expect(server.address.ip.isLoopback)
+    expect(try await answersPing(server.address))
+    expect(try server.output().contains("Ready to accept connections"))
+    await server.stop()
+    expect(try await isGone(server.name))
+}
+
+/// As a test does that failed before it stopped its server.
+@test
+async fn aServerLetGoOfIsGone() throws {
+    let name = (try await TestServer.start(redis) { try await answersPing($0) }).name
+    expect(try await isGone(name))
+}
+
+/// Cancelled while it waits for the server, which never seems ready.
+@test
+async fn aCancelledStartLeavesNoServer() throws {
+    let asked = Oneshot<Int>()
+    let starting = Task.spawn {
+        do {
+            _ = try await TestServer.start(redis) { address in
+                if try await answersPing(address) {
+                    asked.send(address.port)
+                }
+
+                return false
+            }
+        } catch {
+            asked.close()
+        }
+    }
+
+    guard let port = await asked.receive() else {
+        try skip("the server did not start: there is no Docker, or not its image")
+    }
+
+    let running = try await Command("docker").arguments(["ps", "--format", "{{.Names}} {{.Ports}}"]).output()
+    let line = require(running.output.lines().first { $0.contains(":\(port)->") }, "no container has the port")
+    let name = line.split(" ")[0]
+    require(name.hasPrefix("sable-test-"))
+    starting.cancel()
+    await starting.value
+    expect(try await isGone(name))
+}
+
+/// What the error of a server that is not ready says; the test skipped
+/// where the server's start was.
+async fn expectNotReady(_ body: async () throws -> Void) throws -> String {
+    do {
+        try await body()
+    } catch {
+        if error is TestSkip {
+            throw error
+        }
+
+        expect(error is TestServerError)
+        return error.description()
+    }
+
+    fail("the server started")
+    return ""
+}
+
+@test
+async fn aServerThatEndsIsAnErrorWithItsLog() throws {
+    var broken = redis
+    broken.arguments = ["redis-server", "--no-such-option", "1"]
+    let error = try await expectNotReady { _ = try await TestServer.start(broken) { try await answersPing($0) } }
+    expect(error.contains("it ended"))
+    expect(error.contains("no-such-option"))
+}
+
+@test
+async fn aServerThatNeverAnswersIsGivenUp() throws {
+    let error = try await expectNotReady { _ = try await TestServer.start(redis, tries: 5) { _ in false } }
+    expect(error.hasPrefix("redis:8.12 was not ready: it did not answer"))
+}
+
+@test
+async fn itIsPreparedAndGivenItsEnvironment() throws {
+    var image = redis
+    image.environment = ["GREETING": "hello there"]
+    image.preparation = "echo \"$GREETING\" > /tmp/greeting"
+    image.arguments = ["sh", "-c", "cat /tmp/greeting; exec redis-server"]
+    let server = try await TestServer.start(image) { try await answersPing($0) }
+    expect(try server.output().contains("hello there"))
+    await server.stop()
+}

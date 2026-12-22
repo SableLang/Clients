@@ -1,0 +1,125 @@
+module ScriptedPeerTests
+
+import ClientTesting
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+
+@test
+async fn playsAnExchangeInOrder() throws {
+    let peer = ScriptedPeer([.Expect([1, 2]), .Send([3, 4]), .Expect([5]), .Send([6])])
+    try await peer.write([1])
+    try await peer.write([2])
+    assertEqual(try await peer.read(upTo: 8), [3, 4])
+    try await peer.write([5])
+    assertEqual(try await peer.read(upTo: 8), [6])
+    assertEqual(try await peer.read(upTo: 8), [])
+    try peer.finish()
+    expect(peer.readByteCount == 3 && peer.writtenByteCount == 3)
+}
+
+@test
+async fn aReadOfNothingTakesNothing() throws {
+    let peer = ScriptedPeer([.Send([1])])
+    assertEqual(try await peer.read(upTo: 0), [])
+    assertEqual(try await peer.read(upTo: 1), [1])
+}
+
+/// The read begins before the write it waits for, or after: either way it
+/// gives what follows.
+@test
+async fn aReadWaitsForWhatTheScriptExpects() throws {
+    let peer = ScriptedPeer([.Expect([1]), .Send([2])])
+    async let answer = peer.read(upTo: 8)
+    try await peer.write([1])
+    assertEqual(try await answer, [2])
+}
+
+@test
+async fn aWaitingReadIsCancelled() throws {
+    let peer = ScriptedPeer([.Expect([1]), .Send([2])])
+    let reading = Task.spawn {
+        do {
+            _ = try await peer.read(upTo: 8)
+            return false
+        } catch IoError.Cancelled {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    reading.cancel()
+    expect(await reading.value)
+}
+
+@test
+async fn anotherWriteThanExpectedFailsForGood() throws {
+    let peer = ScriptedPeer([.Expect([1, 2]), .Send([3])])
+    await expectThrows(saying: "after 0 bytes the client wrote [01 09], not [01 02]") { try await peer.write([1, 9]) }
+    await expectThrows(saying: "after 0 bytes the client wrote [01 09], not [01 02]") { try await peer.write([1, 2]) }
+    await expectThrows(IoError.self) { _ = try await peer.read(upTo: 1) }
+    expectThrows(ScriptError.Unexpected(offset: 0, wrote: [1, 9], expected: [1, 2])) { try peer.finish() }
+}
+
+@test
+async fn aWritePastTheScriptIsRefused() throws {
+    let peer = ScriptedPeer([.Expect([1])])
+    await expectThrows(IoError.self) { try await peer.write([1, 2]) }
+}
+
+@test
+async fn whatWasLeftIsSaid() throws {
+    let peer = ScriptedPeer([.Send([1, 2, 3]), .Expect([4, 5])])
+    expectThrows(ScriptError.NotSent(offset: 0, missing: [4, 5])) { try peer.finish() }
+    try await peer.write([4, 5])
+    _ = try await peer.read(upTo: 1)
+    expectThrows(ScriptError.NotRead(byteCount: 2)) { try peer.finish() }
+    assertEqual(ScriptError.NotRead(byteCount: 2).description(), "the client left 2 bytes unread")
+}
+
+@test
+async fn aLongDifferenceIsCutShort() throws {
+    let error = ScriptError.NotSent(offset: 0, missing: U8[](repeating: 0xAB, count: 40))
+    expect(error.description().contains("… 40 bytes]"))
+}
+
+@test(arguments: [0, 1, 2, 3, 4, 5])
+async fn splitsWhatItSendsAtAnyByte(_ split: Int) throws {
+    let peer = ScriptedPeer([.Send([1, 2, 3, 4])], split: split)
+    var reads: U8[][] = []
+    while true {
+        let bytes = try await peer.read(upTo: 8)
+        if bytes.isEmpty {
+            break
+        }
+
+        reads.append(bytes)
+    }
+
+    expect(reads.count == (split > 0 && split < 4 ? 2 : 1))
+    assertEqual(reads.flatMap { $0 }, [1, 2, 3, 4])
+}
+
+@test(arguments: [0, 1, 3])
+async fn losesTheConnectionAtAnyByte(_ at: Int) throws {
+    let peer = ScriptedPeer([.Send([1, 2, 3, 4])], fragment: 2, lostAfter: at)
+    var got: U8[] = []
+    await expectThrows(IoError.self) {
+        while true {
+            got.append(contentsOf: try await peer.read(upTo: 8))
+        }
+    }
+
+    expect(got.count == at)
+    try peer.finish()
+}
+
+@test
+async fn losesTheConnectionWhereTheScriptSays() throws {
+    let peer = ScriptedPeer([.Expect([1]), .Lose])
+    try await peer.write([1])
+    await expectThrows(IoError.self) { _ = try await peer.read(upTo: 1) }
+    await expectThrows(IoError.self) { try await peer.write([2]) }
+    try peer.finish()
+}

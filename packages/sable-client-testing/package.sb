@@ -1,0 +1,21 @@
+import Sable.Build
+
+// For the tests of the clients here, as a dev dependency, and never for a
+// program: it is not to be published.
+
+let manifest = Package {
+    name: "sable-client-testing",
+    version: "0.1.0",
+    edition: 2027,
+    description: "What the tests of the Sable clients share.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("ClientTesting"),
+    ],
+    dependencies: [],
+}

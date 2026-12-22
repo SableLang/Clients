@@ -1,0 +1,22 @@
+module ClientTesting
+
+/// Why a server for a test did not start.
+///
+/// ```sable
+/// let error = TestServerError.NotReady(image: "redis:8.12", why: "no answer", log: "")
+/// assert(error.description().hasPrefix("redis:8.12 was not ready: no answer"))
+/// ```
+public union TestServerError: Error {
+    /// Docker would not do what it was asked.
+    Docker(what: String, errors: String)
+
+    /// The server ended, or did not answer in as many tries as it had.
+    NotReady(image: String, why: String, log: String)
+
+    public fn description() -> String {
+        return match self {
+            case .Docker(let what, let errors)          => "docker \(what) failed: \(errors.trimmed())"
+            case .NotReady(let image, let why, let log) => "\(image) was not ready: \(why)\n\(log)"
+        }
+    }
+}

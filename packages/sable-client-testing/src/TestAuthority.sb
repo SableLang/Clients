@@ -1,0 +1,77 @@
+module ClientTesting
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Tls
+import Sable.Time
+
+/// A certificate authority made for a test, with what it issues servers and
+/// clients. Its certificates are good from 2026 to 2036 and are checked at
+/// `time`, a day between, so that no test depends on the clock.
+///
+/// ```sable
+/// let authority = TestAuthority()
+/// let server = authority.serverOptions(host: "localhost")
+/// assert(server.certificateChain[0].issuer == authority.certificate.subject)
+/// ```
+public struct TestAuthority: Sendable {
+    /// The authority's own certificate: what a client is to trust.
+    public let certificate: Certificate
+    let key: PrivateKey
+
+    /// The time certificates are checked at.
+    public static let time: UtcDateTime = UtcDateTime.of(year: 2030, month: 6, day: 15, hour: 0, minute: 0, second: 0)!
+    static let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    static let end: UtcDateTime = UtcDateTime.of(year: 2036, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+
+    /// A new authority, of a key of its own.
+    public init(name: String = "Clients Test Authority") {
+        key = EcdsaPrivateKey<P256>.generate().anyKey
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: true)
+        builder.notBefore = TestAuthority.start
+        builder.notAfter = TestAuthority.end
+        certificate = try! builder.selfSigned(with: key)
+    }
+
+    /// A certificate for the host, and its key.
+    public fn issue(host: String) -> (Certificate, PrivateKey) {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: host), host: host)
+        builder.purposes = [.serverAuth]
+        return issue(builder)
+    }
+
+    /// A certificate for a client of the name, and its key.
+    public fn issue(client name: String) -> (Certificate, PrivateKey) {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: name))
+        builder.purposes = [.clientAuth]
+        return issue(builder)
+    }
+
+    fn issue(_ given: CertificateBuilder) -> (Certificate, PrivateKey) {
+        var builder = given
+        builder.notBefore = TestAuthority.start
+        builder.notAfter = TestAuthority.end
+        let own = EcdsaPrivateKey<P256>.generate().anyKey
+        return (try! builder.issued(to: own.publicKey, by: certificate, signingKey: key), own)
+    }
+
+    /// A server of the host, by a certificate issued now; one that demands a
+    /// certificate of this authority from its clients, if asked.
+    public fn serverOptions(host: String, demandsClientCertificate: Bool = false) -> TlsServerOptions {
+        let (leaf, own) = issue(host: host)
+        var options = TlsServerOptions(certificateChain: [leaf], privateKey: own)
+        options.time = TestAuthority.time
+        if demandsClientCertificate {
+            options.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([certificate])))
+        }
+
+        return options
+    }
+
+    /// A client that trusts this authority alone.
+    public fn clientOptions() -> TlsClientOptions {
+        var options = TlsClientOptions(trust: .Verified(CertificateVerifier(roots: TrustStore([certificate]))))
+        options.time = TestAuthority.time
+        return options
+    }
+}

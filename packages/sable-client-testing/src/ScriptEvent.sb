@@ -1,0 +1,8 @@
+module ClientTesting
+
+/// What a scripted peer does once the client has written so many bytes: it
+/// sends bytes, or, with none, loses the connection.
+struct ScriptEvent {
+    let after: Int
+    let bytes: U8[]?
+}

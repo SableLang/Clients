@@ -67,6 +67,9 @@ jobs:
     env:
       MEMBERS: ${{ needs.select.outputs.members }}
       AFFECTED: ${{ github.event_name == 'pull_request' && format('--affected origin/{0}', github.base_ref) || '' }}
+      # The tests of real servers run on Linux, in containers, and there a
+      # missing server fails them (#3). Elsewhere they are skipped.
+      SABLE_TEST_SERVERS: ${{ matrix.os == 'ubuntu-latest' && 'required' || '' }}
     steps:
       # The whole history on a pull request: --affected needs the merge base.
       - uses: actions/checkout@v4
@@ -140,6 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MEMBERS: ${{ needs.select.outputs.members }}
+      SABLE_TEST_SERVERS: required
     steps:
       - uses: actions/checkout@v4
 

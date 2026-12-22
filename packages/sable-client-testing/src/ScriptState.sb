@@ -1,0 +1,67 @@
+module ClientTesting
+
+import Sable.Concurrency
+
+/// Where a `ScriptedPeer` is in its script.
+struct ScriptState {
+    /// Every byte the client is to write, in order.
+    let expected: U8[]
+
+    /// What the peer does, in order: each once the client has written the
+    /// first so many bytes.
+    let events: ScriptEvent[]
+
+    var writtenCount = 0
+    var eventIndex = 0
+
+    /// How many bytes of the event are read already.
+    var eventOffset = 0
+
+    /// How many bytes were read of all events.
+    var readCount = 0
+    var failure: ScriptError? = none
+
+    /// The reads waiting for the client to write.
+    var waiting: Oneshot<Bool>[] = []
+
+    init(_ steps: ScriptStep[]) {
+        var expected: U8[] = []
+        var events: ScriptEvent[] = []
+        for step in steps {
+            match step {
+                case .Expect(let bytes) => expected.append(contentsOf: bytes)
+                case .Send(let bytes) => {
+                    if !bytes.isEmpty {
+                        events.append(ScriptEvent(after: expected.count, bytes: bytes))
+                    }
+                }
+                case .Lose => events.append(ScriptEvent(after: expected.count, bytes: none))
+            }
+        }
+
+        self.expected = expected
+        self.events = events
+    }
+
+    /// The next event, if the client has written what comes before it.
+    var ready: ScriptEvent? {
+        get {
+            if eventIndex < events.count && events[eventIndex].after <= writtenCount {
+                return events[eventIndex]
+            }
+
+            return none
+        }
+    }
+
+    /// Whether the connection was lost, by the script.
+    var isLost: Bool {
+        get {
+            if let event = ready {
+                return event.bytes == none
+            }
+
+            return false
+        }
+    }
+}

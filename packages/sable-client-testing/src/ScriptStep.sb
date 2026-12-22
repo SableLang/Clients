@@ -1,0 +1,22 @@
+module ClientTesting
+
+/// A step of the exchange a `ScriptedPeer` plays.
+///
+/// ```sable
+/// let ping: ScriptStep[] = [.Expect([0x3F]), .Send([0x21]), .Lose]
+/// assert(ping.count == 3)
+/// ```
+public union ScriptStep: Sendable {
+    /// The client writes these bytes, in as many writes as it likes. The
+    /// steps after it wait for the last of them.
+    Expect(U8[])
+
+    /// The peer sends these bytes. A read gives those of one step alone:
+    /// what is to come in one read goes in one step.
+    Send(U8[])
+
+    /// The connection is lost: a read or a write from now on throws
+    /// `IoError.Disconnected`. A script that ends without it ends as a
+    /// connection closed in good order does, a read then giving nothing.
+    Lose
+}

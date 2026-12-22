@@ -1,0 +1,35 @@
+module TestAuthorityTests
+
+import ClientTesting
+import Sable.Net.Tls
+import Sable.Testing
+
+@test
+fn issuesWhatItSigned() throws {
+    let authority = TestAuthority()
+    let (server, _) = authority.issue(host: "db.example")
+    expect(server.isFor(host: "db.example") && !server.isFor(host: "other.example"))
+    let key = try authority.certificate.publicKey()
+    expect(server.isSigned(by: key))
+    let (client, _) = authority.issue(client: "ada")
+    expect(client.isSigned(by: key) && client.purposes == [.clientAuth])
+}
+
+@test
+fn twoAuthoritiesAreNotTheSame() throws {
+    let (server, _) = TestAuthority().issue(host: "localhost")
+    expect(!server.isSigned(by: try TestAuthority().certificate.publicKey()))
+}
+
+@test
+fn aServerDemandsACertificateOnlyWhenAsked() throws {
+    let authority = TestAuthority()
+    if case .Required(_) = authority.serverOptions(host: "localhost").clientAuthentication {
+        fail("it was not asked to")
+    }
+
+    guard case .Required(_) = authority.serverOptions(host: "localhost", demandsClientCertificate: true).clientAuthentication else {
+        fail("it was asked to")
+        return
+    }
+}

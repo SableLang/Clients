@@ -12,6 +12,8 @@
 | `packages/<package>/src/<Module>/<Module>.sb` | another module's index |
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type of that module |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
+| `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
+| `tools/make-saslprep-tables.py` | writes the tables of SASLprep in `sable-wire` |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |
@@ -58,6 +60,20 @@ sable test --affected origin/master $(python3 -I tools/members.py origin/master)
 It prints nothing when the change reaches no package, and then there is
 nothing to run. master's CI runs every test. The coverage job runs every test
 of the packages reached.
+
+## Tests with a real server
+
+A test starts its server in a container with `TestServer`, of
+`sable-client-testing`, a dev dependency of the packages that use it. It is
+skipped, with the reason, where Docker does not run or the image is not on the
+machine. To have the images pulled, and a server that is missing fail the
+test, as CI does on Linux:
+
+```bash
+SABLE_TEST_SERVERS=required sable test --affected origin/master
+```
+
+No container is left when the test ends, whichever way it does.
 
 ## Adding a client
 

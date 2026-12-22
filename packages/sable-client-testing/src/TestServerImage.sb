@@ -1,0 +1,32 @@
+module ClientTesting
+
+/// A server to start in a container: its image, the port it listens on, and
+/// how it is set up. Name the version in the image, never `latest` (#3 has
+/// the versions tested).
+///
+/// ```sable
+/// var redis = TestServerImage("redis:8.12", port: 6379)
+/// redis.arguments = ["redis-server", "--save", ""]
+/// assert(redis.name == "redis:8.12")
+/// ```
+public struct TestServerImage: Sendable {
+    public let name: String
+
+    /// The port it listens on inside the container.
+    public let port: Int
+
+    /// Its environment variables.
+    public var environment: [String: String] = [:]
+
+    /// What it is run with in place of the image's own command.
+    public var arguments: String[]? = none
+
+    /// A shell script run as the container's user before the server: to
+    /// write a certificate from a variable to a file, say.
+    public var preparation: String = ""
+
+    public init(_ name: String, port: Int) {
+        self.name = name
+        self.port = port
+    }
+}

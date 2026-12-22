@@ -1,0 +1,12 @@
+module ClientTesting
+
+// What the tests of the clients share (#5): a real server started in a
+// container (#3), a peer that plays a fixed exchange over an in-memory
+// stream, so that errors and odd timings are tested everywhere, and
+// certificates made for a test of TLS.
+//
+// Nothing of a client or of the wire layer belongs here: they depend on this
+// package for their tests, and it on none of them.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.
