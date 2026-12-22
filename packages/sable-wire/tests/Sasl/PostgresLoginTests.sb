@@ -29,8 +29,11 @@ async fn start(_ authority: TestAuthority, password: String) throws -> TestServe
     image.arguments = ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tmp/server.crt", "-c", "ssl_key_file=/tmp/server.key", "-c", "fsync=off"]
     return try await .start(image) { address in
         let connection = try await TcpStream.connect(address)
-        try await connection.write([0, 0, 0, 8, 4, 0xD2, 0x16, 0x2F])
-        return try await connection.read(upTo: 1) == [0x53]
+
+        // Asked for a login, not for TLS, which it agrees to before it takes
+        // any.
+        try await connection.write("\0\0\0\u{17}\0\u{3}\0\0user\0postgres\0\0".utf8Bytes())
+        return try await connection.read(upTo: 1) == [0x52]
     }
 }
 
