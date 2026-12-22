@@ -6,24 +6,18 @@ import Sable.Data
 final class PostgresStatement: DriverStatement {
     let connection: PostgresConnection
     let name: String
-    let parameterCount: Int
-    let fields: FieldDescription[]
+    let description: StatementDescription
 
-    init(_ connection: PostgresConnection, name: String, parameterCount: Int, fields: FieldDescription[]) {
+    init(_ connection: PostgresConnection, name: String, _ description: StatementDescription) {
         self.connection = connection
         self.name = name
-        self.parameterCount = parameterCount
-        self.fields = fields
+        self.description = description
     }
 
     async fn execute(_ parameters: Parameter[]) throws -> any DriverResult {
-        if parameters.count != parameterCount {
-            throw DataError(.Usage, "the statement has \(parameterCount) parameters, and \(parameters.count) were given")
-        }
-
-        let bind = try PostgresConnection.bind(parameters, to: name)
+        let bind = try description.bind(parameters, to: name, connection.catalog)
         try await connection.start([bind, connection.fetch, .Sync], isCancellable: true)
-        let result = PostgresResult(connection, fields)
+        let result = PostgresResult(connection, description.fields)
         try await result.open(isDescribed: true)
         return result
     }

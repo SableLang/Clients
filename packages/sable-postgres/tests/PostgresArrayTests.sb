@@ -1,0 +1,44 @@
+module PostgresArrayTests
+
+import Postgres
+import Sable.Data
+import Sable.Testing
+
+@test
+fn arraysAreWritten() {
+    expect(PostgresArray.value([]) == .Text("{}"))
+    expect(PostgresArray.value([.Int(-1), .Null, .Text("NULL"), .Text("")]) == .Text("{\"-1\",NULL,\"NULL\",\"\"}"))
+    expect(PostgresArray.value([.Text("a\"\\,}")]) == .Text("{\"a\\\"\\\\,}\"}"))
+    expect(PostgresArray.value([.Bytes([255])]) == .Text("{\"\\\\xff\"}"))
+}
+
+@test
+fn arraysAreRead() throws {
+    expect(try PostgresArray.elements(of: "{}").isEmpty)
+    expect(try PostgresArray.elements(of: "{1,NULL,\"NULL\",\"\",a b}") == ["1", none, "NULL", "", "a b"])
+    expect(try PostgresArray.elements(of: "[0:1]={é,\"a\\\"\\\\,}\"}") == ["é", "a\"\\,}"])
+}
+
+@test(arguments: [
+    "", "{", "}", "1", "{1", "1}", "{1,}", "{,1}", "{,}", "{{1},{2}}", "{\"a}", "{\"a\\\"}", "{\"a\"b}", "{a\"b\"}", "[0:1]", "[0:1]=", "{a\\b}",
+])
+fn whatIsNoArrayIsAnError(_ text: String) {
+    do {
+        _ = try PostgresArray.elements(of: text)
+        fail("\(text) was read")
+    } catch {
+        expect(error.kind == .Data)
+    }
+}
+
+@test
+fn whatIsWrittenIsReadBack() throws {
+    for text in ["", "NULL", "a,b", "{}", "\\", "\"", "\\\"", " x ", "é\n"] {
+        guard case .Text(let array) = PostgresArray.value([.Text(text), .Null]) else {
+            fail("no text")
+            return
+        }
+
+        expect(try PostgresArray.elements(of: array) == [text, none])
+    }
+}

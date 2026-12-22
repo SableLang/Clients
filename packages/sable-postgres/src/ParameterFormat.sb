@@ -1,0 +1,73 @@
+module Postgres
+
+import Sable.Data
+
+/// A parameter's value for the type the server found the parameter to have:
+/// in the binary format where the two are a pair, and else as text, which
+/// the server reads by that type or refuses.
+///
+/// What the server would change without a word is refused here: a time finer
+/// than a microsecond, and a date or time for a type of another kind, whose
+/// zone, date or time of day PostgreSQL drops or adds.
+package struct ParameterFormat {
+    /// Whether it is in the binary format, and its bytes; none for NULL. The
+    /// type is the one a domain is over, and 'isAdded' that it was one.
+    package static fn encode(_ value: DataValue, as type: U32, isAdded: Bool = false) throws(DataError) -> (Bool, U8[]?) {
+        if value.isNull {
+            return (false, none)
+        }
+
+        try check(value, type)
+        if !isAdded, let bytes = try BinaryFormat.encode(value, as: type) {
+            return (true, bytes)
+        }
+
+        return (false, TextFormat.encode(value))
+    }
+
+    static fn check(_ value: DataValue, _ type: U32) throws(DataError) {
+        let (own, nanosecond) = match value {
+            case .Date(_)           => (PostgresType.date, 0)
+            case .Time(let it)      => (PostgresType.time, it.nanosecond)
+            case .DateTime(let it)  => (PostgresType.timestamp, it.nanosecond)
+            case .Timestamp(let it) => (PostgresType.timestamptz, it.nanosecond)
+            case .Interval(let it)  => (PostgresType.interval, it.totalNanoseconds % 1000)
+            case .Int(let it) => {
+                // A float has not every whole number past 2^53, or 2^24.
+                if type == PostgresType.float8 && !isWhole(it, bits: 53) || type == PostgresType.float4 && !isWhole(it, bits: 24) {
+                    throw DataError(.Data, "a whole number that a \(name(type)) does not hold exactly")
+                }
+
+                return
+            }
+            default => return
+        }
+
+        if nanosecond % 1000 != 0 {
+            throw DataError(.Data, "a time finer than a microsecond, which PostgreSQL does not keep: round it first")
+        }
+
+        // Midnight of a date is the same in both.
+        if PostgresType.isTemporal(type) && type != own && !(own == PostgresType.date && type == PostgresType.timestamp) {
+            throw DataError(.Data, "a value of the kind of \(name(own)) for a parameter of the type \(name(type)): convert it first, or write the parameter's type, as in $1::\(name(own))")
+        }
+    }
+
+    static fn name(_ type: U32) -> String => PostgresType.names[type] ?? "\(type)"
+
+    /// Whether a float with so many bits has the number.
+    static fn isWhole(_ value: Int, bits: Int) -> Bool {
+        if value == 0 {
+            return true
+        }
+
+        // Its bits without the zeros at the end.
+        var rest = value
+        while rest % 2 == 0 {
+            rest /= 2
+        }
+
+        let most = 1 << bits
+        return rest > -most && rest < most
+    }
+}

@@ -1,0 +1,100 @@
+module Postgres
+
+import Sable.Math
+
+/// A `numeric` in the binary format: groups of four digits, the first of
+/// them so many groups before the point, and how many places are shown.
+struct NumericFormat {
+    static const limit: U128 = 79228162514264337593543950335
+
+    static fn encode(_ value: Decimal, into buffer: inout ByteBuffer) {
+        let scale = value.scale
+        let coefficient = value.coefficient
+        var rest = coefficient < 0 ? U128(-coefficient) : U128(coefficient)
+
+        // The places filled up to whole groups.
+        let padding = (4 - scale % 4) % 4
+        for _ in 0..<padding {
+            rest *= 10
+        }
+
+        var groups: U16[] = []
+        var weight = -(scale + padding) / 4 - 1
+        while rest != 0 {
+            let group = U16(rest % 10000)
+            rest /= 10000
+            weight += 1
+
+            // None for zeros at the end.
+            if group != 0 || !groups.isEmpty {
+                groups.append(group)
+            }
+        }
+
+        buffer.writeU16(U16(groups.count))
+        buffer.writeI16(I16(groups.isEmpty ? 0 : weight))
+        buffer.writeU16(coefficient < 0 ? 0x4000 : 0)
+        buffer.writeU16(U16(scale))
+        for group in groups.reversed() {
+            buffer.writeU16(group)
+        }
+    }
+
+    /// The number, exactly; none where `Decimal` has no such one: NaN, an
+    /// infinity, or more digits than it holds. Zeros at the end of the
+    /// places are left out where there is no room for them.
+    static fn decode(_ reader: inout ByteReader) throws(ByteReadError) -> Decimal? {
+        let count = Int(try reader.readU16())
+        let weight = Int(try reader.readI16())
+        let sign = try reader.readU16()
+        let shown = Int(try reader.readU16())
+        var groups: U16[] = []
+        for _ in 0..<count {
+            groups.append(try reader.readU16())
+        }
+
+        if sign != 0 && sign != 0x4000 {
+            return none
+        }
+
+        // The digits as a whole number, over 10 to 'places'.
+        var whole: U128 = 0
+        for group in groups {
+            whole = whole * 10000 + U128(group)
+
+            // With no more than three zeros at its end to leave out.
+            if whole / 1000 > limit {
+                return none
+            }
+        }
+
+        if whole == 0 {
+            return Decimal(0, scale: shown.min(other: 28))
+        }
+
+        var places = (count - 1 - weight) * 4
+        while places > 0 && whole % 10 == 0 {
+            whole /= 10
+            places -= 1
+        }
+
+        while places < 0 {
+            whole *= 10
+            places += 1
+            if whole > limit {
+                return none
+            }
+        }
+
+        if places > 28 || whole > limit {
+            return none
+        }
+
+        while places < shown.min(other: 28) && whole <= limit / 10 {
+            whole *= 10
+            places += 1
+        }
+
+        return Decimal(sign == 0 ? I128(whole) : -I128(whole), scale: places)
+    }
+}

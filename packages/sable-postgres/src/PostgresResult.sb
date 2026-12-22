@@ -14,6 +14,9 @@ final class PostgresResult: DriverResult {
     var stage: ResultStage = .Reading
     var count: Int = -1
 
+    /// Whether the server took the parameters, and so may have run it.
+    var isBound: Bool = false
+
     /// Why what the server did is an error here all the same.
     var refusal: DataError? = none
 
@@ -22,7 +25,7 @@ final class PostgresResult: DriverResult {
         self.fields = fields
     }
 
-    var columns: Column[] => fields.map { Column($0.name, typeName: TextFormat.name(of: $0.dataType) ?? "") }
+    var columns: Column[] => fields.map { Column($0.name, typeName: connection.catalog.name(of: $0.dataType) ?? "") }
 
     var rowsAffected: Int => count
 
@@ -33,6 +36,7 @@ final class PostgresResult: DriverResult {
             match try await receive() {
                 case .ParseComplete => { }
                 case .BindComplete => {
+                    isBound = true
                     if isDescribed {
                         if fields.isEmpty {
                             try await close()
@@ -74,7 +78,7 @@ final class PostgresResult: DriverResult {
                 values.reserveCapacity(row.count)
                 for i in 0..<row.count {
                     values.append(match row[i] {
-                        case .Some(let bytes) => try TextFormat.decode(fields[i].dataType, bytes)
+                        case .Some(let bytes) => fields[i].isBinary ? try BinaryFormat.decode(fields[i].dataType, bytes) : try TextFormat.decode(bytes)
                         case .None            => .Null
                     })
                 }

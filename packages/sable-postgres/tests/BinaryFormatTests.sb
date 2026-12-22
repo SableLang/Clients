@@ -1,0 +1,80 @@
+module BinaryFormatTests
+
+import Postgres
+import Sable.Data
+import Sable.Math
+import Sable.Testing
+import Sable.Time
+
+fn read(_ type: U32, _ bytes: U8[]) -> DataValue? {
+    return try? BinaryFormat.decode(type, bytes[0...])
+}
+
+@test
+fn valuesAreInTheServersForm() throws {
+    expect(try BinaryFormat.encode(.Int(-2), as: 23) == [255, 255, 255, 254])
+    expect(try BinaryFormat.encode(.Date(Date.of(year: 2000, month: 1, day: 2)!), as: 1082) == [0, 0, 0, 1])
+    expect(try BinaryFormat.encode(.Timestamp(UtcDateTime.of(year: 1999, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanosecond: 999999000)!), as: 1184) == [255, 255, 255, 255, 255, 255, 255, 255])
+
+    // 12345.678: the groups 1, 2345 and 6780, the first one before the point's.
+    expect(try BinaryFormat.encode(.Decimal(Decimal(12345678, scale: 3)), as: 1700) == [0, 3, 0, 1, 0, 0, 0, 3, 0, 1, 9, 41, 26, 124])
+}
+
+@test
+fn whatIsNoPairIsLeftToTheServer() throws {
+    for type in [16, 17, 20, 701, 1082, 1083, 1114, 1184, 1186, 1700, 2950] {
+        expect(try BinaryFormat.encode(.Text("x"), as: U32(type)) == none)
+    }
+
+    expect(try BinaryFormat.encode(.Bool(true), as: 25) == none && try BinaryFormat.encode(.Int(70000), as: 21) == none)
+    expect(try BinaryFormat.encode(.Float(1.0), as: 700) == none && try BinaryFormat.encode(.Decimal(Decimal(1)), as: 701) == none)
+    expect(try BinaryFormat.encode(.Bytes([]), as: 25) == none && try BinaryFormat.encode(.Time(.noon), as: 25) == none)
+}
+
+/// A server is not trusted: no bytes trap, and none are read past.
+@test
+fn anyBytesAreAValueOrAnError() {
+    let types: U32[] = [16, 17, 20, 21, 23, 26, 700, 701, 1700, 2950, 1082, 1083, 1114, 1184, 1186, 25]
+    var generator = SplitMix64(seed: 12)
+    for _ in 0..<20000 {
+        var bytes: U8[] = []
+        let count = Int(generator.next() % 24)
+        for _ in 0..<count {
+            let byte = generator.next()
+            bytes.append(byte % 3 == 0 ? 255 : byte % 3 == 1 ? 0 : U8(byte >> 8 & 255))
+        }
+
+        for type in types {
+            _ = read(type, bytes)
+        }
+    }
+
+    // The longest days there are, which no Int of nanoseconds holds.
+    expect(read(1186, [127, 255, 255, 255, 255, 255, 255, 255, 127, 255, 255, 255, 0, 0, 0, 0]) == none)
+    expect(read(23, [0, 0, 1]) == none && read(23, [0, 0, 0, 0, 1]) == none && read(1700, [255, 255, 127, 255, 0, 0, 0, 0]) == none)
+}
+
+/// Any number a Decimal holds comes back with its scale.
+@test
+fn numbersComeBackAsTheyWere() throws {
+    var generator = SplitMix64(seed: 7)
+    for _ in 0..<5000 {
+        let whole = (I128(generator.next()) << 32 | I128(generator.next() >> 32)) >> I128(generator.next() % 96)
+        let number = Decimal(generator.next() % 2 == 0 ? whole : -whole, scale: Int(generator.next() % 29))
+        guard let bytes = try BinaryFormat.encode(.Decimal(number), as: 1700), case .Some(.Decimal(let back)) = read(1700, bytes) else {
+            fail("\(number) was not read")
+            return
+        }
+
+        expect("\(back)" == "\(number)")
+    }
+}
+
+@test
+fn aDatePastTheServersIsAnError() {
+    for year in [-300000, 300000] {
+        let day = Date.of(year: year, month: 1, day: 1)!
+        expect((try? BinaryFormat.encode(.DateTime(day.at(.midnight)), as: 1114)) == none)
+        expect((try? BinaryFormat.encode(.Timestamp(day.at(.midnight).assumingUtc()), as: 1184)) == none)
+    }
+}

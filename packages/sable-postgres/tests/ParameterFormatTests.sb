@@ -1,0 +1,39 @@
+module ParameterFormatTests
+
+import Postgres
+import Sable.Data
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+@test
+fn aPairIsBinaryAndTheRestText() throws {
+    let (isBinary, bytes) = try ParameterFormat.encode(.Int(1), as: 21)
+    expect(isBinary && bytes == [0, 1])
+    let (isTextBinary, text) = try ParameterFormat.encode(.Int(1), as: 25)
+    expect(!isTextBinary && text == "1".utf8Bytes())
+    let (isAddedBinary, added) = try ParameterFormat.encode(.Int(1), as: 23, isAdded: true)
+    expect(!isAddedBinary && added == "1".utf8Bytes())
+    expect(try ParameterFormat.encode(.Null, as: 23).1 == none)
+}
+
+@test
+fn wholeNumbersAFloatHasAreTaken() throws {
+    for value in [0, 1, -9007199254740992, 9007199254740992, 1 << 62, Int.min] {
+        _ = try ParameterFormat.encode(.Int(value), as: 701)
+    }
+
+    for value in [9007199254740993, -9007199254740993, Int.max] {
+        expect((try? ParameterFormat.encode(.Int(value), as: 701)) == none)
+    }
+}
+
+@test
+fn anErrorDoesNotTellTheValue() {
+    do {
+        _ = try ParameterFormat.encode(.Int(9007199254740993), as: 701)
+        fail("it was taken")
+    } catch {
+        expect(error.kind == .Data && !error.message.contains("9007199254740993"))
+    }
+}

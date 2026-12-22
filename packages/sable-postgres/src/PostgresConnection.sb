@@ -12,6 +12,16 @@ import Wire
 /// found by the server; `$1::int8` says one where it cannot. Named ones are
 /// refused, as PostgreSQL has none and SQL is not rewritten here.
 ///
+/// Values are exact both ways, and one that does not fit is an error: a time
+/// finer than a microsecond, an infinite date, an interval with months. What
+/// a type of the server's rounds itself, the server rounds: a `Float` for a
+/// `real`, a `Decimal` for a `float8` or a `numeric(10,2)`. A type
+/// `DataValue` has no case for is its text: an enum, JSON, a range, a network
+/// address, and an array, for which there is `PostgresArray`.
+///
+/// A statement's first run on a connection asks the server for its types, one
+/// round trip more than the next runs take.
+///
 /// ```sable
 /// import Sable.Data
 ///
@@ -23,11 +33,14 @@ public final class PostgresConnection: DriverConnection {
     let session: PostgresSession<PostgresSocket>
     let settings: PostgresSettings
     let canceller: StatementCanceller
+    let catalog: TypeCatalog
+    var descriptions: DescriptionCache = DescriptionCache()
     var statementCount: Int = 0
 
-    init(_ session: PostgresSession<PostgresSocket>, _ settings: PostgresSettings) {
+    init(_ session: PostgresSession<PostgresSocket>, _ settings: PostgresSettings, _ catalog: TypeCatalog) {
         self.session = session
         self.settings = settings
+        self.catalog = catalog
         canceller = StatementCanceller(session, settings)
     }
 
@@ -35,20 +48,97 @@ public final class PostgresConnection: DriverConnection {
 
     // MARK: Statements
 
+    /// The statement run: described first, on its first run, for the types
+    /// its values are written and read by.
     public async fn execute(_ statement: Statement) throws -> any DriverResult {
-        let bind = try PostgresConnection.bind(statement.parameters, to: "")
-        try await start([.Parse(name: "", sql: statement.sql, types: []), bind, .DescribePortal(""), fetch, .Sync], isCancellable: true)
+        try StatementDescription.check(statement.parameters)
+        let sql = statement.sql
+        if let known = descriptions[sql] {
+            let isAlone = session.status == .Idle
+            let result = PostgresResult(self, [])
+            do {
+                try await run(statement, known, result)
+                return result
+            } catch {
+                // What it was described by may have changed. If nothing of it
+                // ran, and no transaction was failed by it, it is run anew.
+                descriptions.remove(sql)
+                guard let failure = error as? DataError, isAlone && !result.isBound && failure.kind != .Connection else {
+                    throw error
+                }
+            }
+        }
+
+        let description = try await describe(sql, as: "")
+        descriptions.insert(description, for: sql)
         let result = PostgresResult(self, [])
-        try await result.open(isDescribed: false)
+        try await run(statement, description, result)
         return result
+    }
+
+    async fn run(_ statement: Statement, _ description: StatementDescription, _ result: PostgresResult) throws {
+        let bind = try description.bind(statement.parameters, to: "", catalog)
+
+        // Parsed again, as a pooler between may have another session run it.
+        try await start([.Parse(name: "", sql: statement.sql, types: description.parameterTypes), bind, .DescribePortal(""), fetch, .Sync], isCancellable: true)
+        try await result.open(isDescribed: false)
+
+        // Its columns were altered since they were described, and so their
+        // formats asked for are of the types before.
+        let types = result.fields.map { $0.dataType }
+        if types != description.fields.map({ $0.dataType }) {
+            descriptions.remove(statement.sql)
+            try await result.close()
+            throw DataError(.Other, "the types of the statement's columns changed since it last ran here: it ran, and its rows were not read")
+        }
     }
 
     public async fn prepare(_ sql: String) throws -> any DriverStatement {
         statementCount += 1
         let name = "sable\(statementCount)"
-        let answer = try await finish([.Parse(name: name, sql: sql, types: []), .DescribeStatement(name), .Sync], isCancellable: true)
-        return PostgresStatement(self, name: name, parameterCount: answer.parameterCount, fields: answer.fields)
+        return PostgresStatement(self, name: name, try await describe(sql, as: name))
     }
+
+    /// The SQL parsed as the statement of the name, and what the server says
+    /// of it. Types not seen before are looked up in the catalog.
+    async fn describe(_ sql: String, as name: String) throws -> StatementDescription {
+        let answer = try await finish([.Parse(name: name, sql: sql, types: []), .DescribeStatement(name), .Sync], isCancellable: true)
+        var given = answer.parameterTypes
+        given.append(contentsOf: answer.fields.map { $0.dataType })
+        var unknown = catalog.unknown(given)
+        var depth = 0
+        while !unknown.isEmpty && depth < TypeCatalog.maximumDepth {
+            depth += 1
+            try await learn(unknown)
+
+            // A domain may be over a domain.
+            unknown = catalog.unknown(unknown.map { catalog.base(of: $0) })
+        }
+
+        return StatementDescription(parameterTypes: answer.parameterTypes, fields: answer.fields)
+    }
+
+    async fn learn(_ types: U32[]) throws {
+        let lookup = StatementDescription(
+            parameterTypes: [PostgresConnection.textType],
+            fields: [PostgresType.oid, 19, PostgresType.oid].map { FieldDescription(name: "", table: 0, column: 0, dataType: $0, size: 0, modifier: -1, isBinary: false) }
+        )
+        let sql = "SELECT oid, typname, typbasetype FROM pg_catalog.pg_type WHERE oid = ANY($1::pg_catalog.text::pg_catalog.oid[])"
+        let result = PostgresResult(self, [])
+        try await run(Statement(sql, [PostgresArray.value(types.map { DataValue.Int(Int($0)) })]), lookup, result)
+        while let row = try await result.next() {
+            if case .Int(let type) = row[0], case .Int(let base) = row[2] {
+                catalog.insert(U32(type), AddedType { name: row[1].description(), base: U32(base) })
+            }
+        }
+
+        // Dropped meanwhile: not asked for again.
+        for type in catalog.unknown(types) {
+            catalog.insert(type, AddedType { name: "", base: 0 })
+        }
+    }
+
+    static const textType: U32 = 25
 
     /// The rows asked for: all, or, in a transaction, which alone keeps a
     /// portal from one message to the next, as many as the settings say.
@@ -57,24 +147,6 @@ public final class PostgresConnection: DriverConnection {
             let count = session.status == .InTransaction ? settings.rowsPerFetch ?? 0 : 0
             return .Execute(portal: "", maximumRowCount: I32(count))
         }
-    }
-
-    static fn bind(_ parameters: Parameter[], to statement: String) throws(DataError) -> FrontendMessage {
-        if parameters.count > 65535 {
-            throw DataError(.Usage, "\(parameters.count) parameters, where PostgreSQL takes 65535")
-        }
-
-        var values: (U8[:]?)[] = []
-        values.reserveCapacity(parameters.count)
-        for parameter in parameters {
-            if let name = parameter.name {
-                throw DataError(.Usage, "the parameter '\(name)' has a name: PostgreSQL's are $1, $2 and so on, bound by their places")
-            }
-
-            values.append(TextFormat.encode(parameter.value).map { $0[0...] })
-        }
-
-        return .Bind(portal: "", statement: statement, formats: [], values: values, results: [])
     }
 
     // MARK: Transactions
@@ -245,7 +317,7 @@ public final class PostgresConnection: DriverConnection {
             match try await receive() {
                 case .ReadyForQuery(_)                => return answer
                 case .CommandComplete(let tag)        => answer.tag = tag
-                case .ParameterDescription(let types) => answer.parameterCount = types.count
+                case .ParameterDescription(let types) => answer.parameterTypes = types
                 case .RowDescription(let fields)      => answer.fields = fields
                 case .ParseComplete                   => { }
                 case .CloseComplete                   => { }
@@ -259,6 +331,6 @@ public final class PostgresConnection: DriverConnection {
 /// What the server answered to messages that give no rows.
 private struct Answer {
     var tag: String = ""
-    var parameterCount: Int = 0
+    var parameterTypes: U32[] = []
     var fields: FieldDescription[] = []
 }

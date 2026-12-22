@@ -1,0 +1,129 @@
+module Postgres
+
+import Sable.Data
+import Sable.Text
+
+/// PostgreSQL's arrays, written and read as their text, `{1,2,NULL}`, which
+/// is what a parameter and a column of an array's type hold in `Sable.Data`.
+///
+/// ```sable
+/// import Sable.Data
+///
+/// let ids = PostgresArray.value([.Int(1), .Int(2), .Null])
+/// assert(ids == .Text("{\"1\",\"2\",NULL}"))
+/// assert(try! PostgresArray.elements(of: "{bolt,\"a \\\"b\\\"\",NULL}") == ["bolt", "a \"b\"", none])
+///
+/// fn named(_ connection: Connection, _ ids: Int[]) async throws -> String[] {
+///     return try await connection.query(String.self, "SELECT name FROM parts WHERE id = ANY($1)", [PostgresArray.value(ids.map { DataValue.Int($0) })])
+/// }
+/// ```
+public struct PostgresArray {
+    /// An array of the values, for a parameter whose type is one of an
+    /// array: `$1::int8[]` says so where the statement does not. The server
+    /// reads each element by the array's type.
+    public static fn value(_ elements: DataValue[]) -> DataValue {
+        var bytes: U8[] = [0x7B]
+        for i in 0..<elements.count {
+            if i > 0 {
+                bytes.append(0x2C)
+            }
+
+            // All quoted: an empty text and one that says NULL must be.
+            guard let element = TextFormat.encode(elements[i]) else {
+                bytes.append(contentsOf: "NULL".utf8Bytes())
+                continue
+            }
+
+            bytes.append(0x22)
+            for byte in element {
+                if byte == 0x22 || byte == 0x5C {
+                    bytes.append(0x5C)
+                }
+
+                bytes.append(byte)
+            }
+
+            bytes.append(0x22)
+        }
+
+        bytes.append(0x7D)
+        return .Text(.fromUtf8Lossy(bytes))
+    }
+
+    /// The elements of an array of one dimension, each as text, none for
+    /// NULL. A `DataError` of the kind `.Data` for a text that is no array,
+    /// or one of several dimensions.
+    public static fn elements(of text: String) throws(DataError) -> (String?)[] {
+        let bytes = text.utf8Bytes()
+        var i = 0
+
+        // The bounds, where they do not begin at 1: `[0:1]={a,b}`.
+        if bytes.first == 0x5B {
+            guard let end = bytes.firstIndex(of: 0x3D) else {
+                throw malformed
+            }
+
+            i = end + 1
+        }
+
+        guard i < bytes.count, bytes[i] == 0x7B, bytes.last == 0x7D, bytes.count - i >= 2 else {
+            throw malformed
+        }
+
+        let end = bytes.count - 1
+        i += 1
+        var elements: (String?)[] = []
+        if i == end {
+            return elements
+        }
+
+        while true {
+            var element: U8[] = []
+            let isQuoted = i < end && bytes[i] == 0x22
+            if isQuoted {
+                i += 1
+                while i < end && bytes[i] != 0x22 {
+                    if bytes[i] == 0x5C {
+                        i += 1
+                    }
+
+                    element.append(bytes[i])
+                    i += 1
+                }
+
+                if i >= end {
+                    throw malformed
+                }
+
+                i += 1
+            } else {
+                while i < end && bytes[i] != 0x2C {
+                    if bytes[i] == 0x22 || bytes[i] == 0x5C || bytes[i] == 0x7B || bytes[i] == 0x7D {
+                        throw malformed
+                    }
+
+                    element.append(bytes[i])
+                    i += 1
+                }
+
+                if element.isEmpty {
+                    throw malformed
+                }
+            }
+
+            let word = String.fromUtf8Lossy(element)
+            elements.append(!isQuoted && word == "NULL" ? none : word)
+            if i == end {
+                return elements
+            }
+
+            if bytes[i] != 0x2C {
+                throw malformed
+            }
+
+            i += 1
+        }
+    }
+
+    static var malformed: DataError => DataError(.Data, "a text that is not an array of one dimension")
+}

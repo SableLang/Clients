@@ -1,0 +1,41 @@
+module Postgres
+
+/// The descriptions of the statements a connection ran, by their SQL, so
+/// that only the first run of each asks for one. The oldest go once there
+/// are many.
+struct DescriptionCache {
+    static const maximumCount: Int = 256
+
+    /// Longer ones, as with their values written in, are hardly run again.
+    static const maximumByteCount: Int = 16384
+
+    var descriptions: [String: StatementDescription] = [:]
+    var order: String[] = []
+
+    subscript(sql: String) -> StatementDescription? => descriptions[sql]
+
+    mutating fn insert(_ description: StatementDescription, for sql: String) {
+        if sql.utf8Count > DescriptionCache.maximumByteCount || descriptions[sql] != none {
+            return
+        }
+
+        if order.count == DescriptionCache.maximumCount {
+            // Half at once, so that taking out is not each insertion's work.
+            for old in order[..<(order.count / 2)] {
+                descriptions[old] = none
+            }
+
+            order = order[(order.count / 2)...].toArray()
+        }
+
+        descriptions[sql] = description
+        order.append(sql)
+    }
+
+    mutating fn remove(_ sql: String) {
+        if descriptions[sql] != none {
+            descriptions[sql] = none
+            order = order.filter { $0 != sql }
+        }
+    }
+}

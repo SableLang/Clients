@@ -1,0 +1,7 @@
+module Postgres
+
+/// A type's name, and the type it is over, if it is a domain; else 0.
+struct AddedType: Sendable {
+    let name: String
+    let base: U32
+}

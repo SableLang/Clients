@@ -426,3 +426,173 @@ fn isFoundByItsName() {
     DataDrivers.register(PostgresDriver())
     expect(DataDrivers.named("PostgreSQL")?.name == "postgresql")
 }
+
+/// Every type there and back through the server, at its limits, and with the
+/// server's own reading of each compared, so that no two mistakes hide each
+/// other.
+@test
+async fn typesThereAndBack() throws {
+    let server = try await start()
+    let connection = try await open(server)
+    let min = Decimal(-1, scale: 28)
+    let cases: (String, DataValue, String)[] = [
+        ("bool", .Bool(true), "true"),
+        ("bool", .Bool(false), "false"),
+        ("int2", .Int(-32768), "-32768"),
+        ("int2", .Int(32767), "32767"),
+        ("int4", .Int(-2147483648), "-2147483648"),
+        ("int4", .Int(2147483647), "2147483647"),
+        ("int8", .Int(.min), "-9223372036854775808"),
+        ("int8", .Int(.max), "9223372036854775807"),
+        ("oid", .Int(4294967295), "4294967295"),
+        ("float4", .Float(0.5), "0.5"),
+        ("float8", .Float(1.7976931348623157e308), "1.7976931348623157e+308"),
+        ("float8", .Float(5e-324), "5e-324"),
+        ("float8", .Float(-F64.infinity), "-Infinity"),
+        ("numeric", .Decimal(.max), "79228162514264337593543950335"),
+        ("numeric", .Decimal(.min), "-79228162514264337593543950335"),
+        ("numeric", .Decimal(min), "-0.0000000000000000000000000001"),
+        ("numeric", .Decimal(Decimal(0, scale: 2)), "0.00"),
+        ("numeric", .Decimal(Decimal(1000000, scale: 2)), "10000.00"),
+        ("numeric", .Decimal(Decimal(123456789, scale: 5)), "1234.56789"),
+        ("numeric", .Decimal(Decimal(100000000)), "100000000"),
+        ("text", .Text(""), ""),
+        ("text", .Text("é'\\\""), "é'\\\""),
+        ("bytea", .Bytes([]), "\\x"),
+        ("bytea", .Bytes([0, 92, 255]), "\\x005cff"),
+        ("uuid", .Uuid(try UUID.parse("ffffffff-ffff-ffff-ffff-fffffffffffe")), "ffffffff-ffff-ffff-ffff-fffffffffffe"),
+        ("date", .Date(Date.of(year: -4712, month: 1, day: 1)!), "4713-01-01 BC"),
+        ("date", .Date(Date.of(year: 5874897, month: 12, day: 31)!), "5874897-12-31"),
+        ("time", .Time(.midnight), "00:00:00"),
+        ("time", .Time(TimeOfDay.of(hour: 23, minute: 59, second: 59, nanosecond: 999999000)!), "23:59:59.999999"),
+        ("timestamp", .DateTime(LocalDateTime.of(year: 294276, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanosecond: 999999000)!), "294276-12-31 23:59:59.999999"),
+        ("timestamp", .DateTime(LocalDateTime.of(year: -4712, month: 1, day: 1)!), "4713-01-01 00:00:00 BC"),
+        ("timestamp", .DateTime(LocalDateTime.of(year: 1999, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanosecond: 999999000)!), "1999-12-31 23:59:59.999999"),
+        ("timestamptz", .Timestamp(UtcDateTime.of(year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanosecond: 1000)!), "1969-12-31 23:59:59.000001+00"),
+        ("interval", .Interval(.microseconds(-1500000)), "-00:00:01.5"),
+        ("interval", .Interval(.microseconds(9223372036854775)), "2562047:47:16.854775"),
+    ]
+    _ = try await connection.execute("SET TIME ZONE 'UTC'")
+    for (type, value, text) in cases {
+        let sql = "SELECT $1::\(type) AS value, $1::\(type)::text AS written, $2::text::\(type) AS read"
+        for _ in 0..<2 {
+            let row = try await connection.query(sql, [value, .Text(text)]).all()[0]
+            expect(row[0] == value && row[0].description() == value.description(), "\(type) came back as \(row[0].description())")
+            expect(row[1] == .Text(text), "the server read \(type) \(text) as \(row[1].description())")
+            expect(row[2] == value, "\(type) \(text) was read as \(row[2].description())")
+        }
+
+        expect((try await connection.query("SELECT $1::\(type)", [.Null]).all())[0][0].isNull)
+    }
+}
+
+@test
+async fn whatDoesNotFitIsAnError() throws {
+    let server = try await start()
+    let connection = try await open(server)
+    for sql in [
+        "'infinity'::date", "'-infinity'::date", "'infinity'::timestamp", "'-infinity'::timestamptz", "'NaN'::numeric", "'Infinity'::numeric",
+        "79228162514264337593543950336::numeric", "1e-29::numeric", "1e200::numeric", "'1 month'::interval", "'infinity'::interval",
+        "'200000 years'::interval", "'2000000000 days'::interval", "'24:00'::time",
+    ] {
+        let error = await failure { _ = try await connection.query("SELECT \(sql)").all() }
+        expect(error.kind == .Data, "\(sql): \(error.message)")
+
+        // As text it is there, and the connection is as before.
+        expect(try await connection.queryFirst(String.self, "SELECT (\(sql))::text") != none)
+    }
+
+    let fine = LocalDateTime.of(year: 2026, month: 1, day: 1, nanosecond: 1)!
+    let day = Date.of(year: 2026, month: 1, day: 1)!
+    let given: (String, DataValue)[] = [
+        ("int2", .Int(32768)), ("int4", .Int(2147483648)), ("oid", .Int(4294967296)), ("float8", .Int(9007199254740993)), ("float4", .Int(16777217)),
+        ("float4", .Float(1e300)), ("timestamp", .DateTime(fine)), ("timestamptz", .Timestamp(fine.assumingUtc())), ("time", .Time(fine.time)),
+        ("interval", .Interval(.nanoseconds(1))), ("timestamptz", .DateTime(day.at(.noon))), ("timestamp", .Timestamp(day.at(.noon).assumingUtc())),
+        ("date", .DateTime(day.at(.noon))), ("time", .DateTime(day.at(.noon))), ("timestamptz", .Date(day)), ("date", .Date(Date.of(year: 6000000, month: 1, day: 1)!)),
+        ("int4", .Bool(true)), ("int4", .Text("x")), ("int4", .Decimal(Decimal(15, scale: 1))),
+    ]
+    for (type, value) in given {
+        let error = await failure { _ = try await connection.query("SELECT $1::\(type)", [value]).all() }
+        expect(error.kind == .Data, "\(type): \(error.message)")
+    }
+
+    expect((try await connection.query("SELECT $1::timestamp", [.Date(day)]).all())[0][0] == .DateTime(day.at(.midnight)))
+    expect(try await works(connection))
+}
+
+@test
+async fn typesOfADatabaseAndThoseReadAsText() throws {
+    let server = try await start()
+    let driver = PostgresDriver()
+    let connection = try await Connection.open(driver, try connectionString(server))
+    _ = try await connection.execute("CREATE TYPE mood AS ENUM ('sad', 'so so')")
+    _ = try await connection.execute("CREATE DOMAIN small AS int4 CHECK (VALUE < 10)")
+    _ = try await connection.execute("CREATE DOMAIN smaller AS small CHECK (VALUE < 5)")
+    _ = try await connection.execute("CREATE DOMAIN moment AS timestamptz")
+    _ = try await connection.execute("CREATE TYPE pair AS (a int, b text)")
+    _ = try await connection.execute("CREATE TABLE things (mood mood, size smaller, pair pair, moods mood[], data jsonb, raw json, ids int8[], net inet, span int4range, at moment)")
+    let at = UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let values = [
+        .Text("so so"), .Int(4), .Text("(1,\"a b\")"), PostgresArray.value([.Text("sad"), .Null, .Text("so so")]), .Text("{\"a\": [1, null]}"),
+        .Text("{\"a\":1}"), PostgresArray.value([.Int(1), .Int(.min)]), .Text("10.0.0.1"), .Text("[1,5)"), .Timestamp(at),
+    ]
+    let insert = "INSERT INTO things VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+    expect(try await connection.execute(insert, values) == 1)
+
+    // Another connection of the driver has the types already, or asks.
+    let other = try await Connection.open(driver, try connectionString(server))
+    for connection in [connection, other] {
+        let row = try await connection.query("SELECT * FROM things").all()[0]
+        expect(row[0] == values[0] && row[1] == .Int(4) && row[2] == values[2] && row[4] == values[4] && row[5] == values[5])
+        expect(row[7] == .Text("10.0.0.1") && row[8] == .Text("[1,5)") && row[9] == .Timestamp(at))
+        expect(try PostgresArray.elements(of: row[3].description()) == ["sad", none, "so so"])
+        expect(try PostgresArray.elements(of: row[6].description()) == ["1", "-9223372036854775808"])
+    }
+
+    let named = try await connection.query("SELECT mood, pair, moods, data, size FROM things").all()[0]
+    expect(named.columns.map { $0.typeName } == ["mood", "pair", "_mood", "jsonb", "int4"])
+
+    var bad = values
+    bad[1] = .Int(5)
+    expect((await failure { _ = try await connection.execute(insert, bad) }).kind != .Connection)
+    bad = values
+    bad[0] = .Text("glad")
+    expect((await failure { _ = try await connection.execute(insert, bad) }).kind == .Data)
+    bad = values
+    bad[9] = .DateTime(at.local)
+    expect((await failure { _ = try await connection.execute(insert, bad) }).kind == .Data)
+    expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM things WHERE size = ANY($1::int4[])", [PostgresArray.value([.Int(4), .Int(5)])]) == 1)
+    expect(try await works(connection))
+}
+
+/// What a statement was described by changes under it.
+@test
+async fn aStatementDescribedBeforeAChange() throws {
+    let server = try await start()
+    let connection = try await open(server)
+    _ = try await connection.execute("CREATE TABLE parts (id int4, size int4)")
+    let insert = "INSERT INTO parts VALUES ($1, $2)"
+    let select = "SELECT size FROM parts"
+    _ = try await connection.execute(insert, [.Int(1), .Int(7)])
+    expect((try await connection.query(select).all())[0][0] == .Int(7))
+
+    // Seen before the statement runs, which is then run anew, and once.
+    _ = try await connection.execute("ALTER TABLE parts ALTER size TYPE timestamptz USING to_timestamp(size)")
+    let error = await failure { _ = try await connection.query(select).all() }
+    expect(error.kind == .Other && error.message.contains("changed"))
+    expect((try await connection.query(select).all())[0][0] == .Timestamp(.fromUnix(7)))
+    _ = try await connection.execute(insert, [.Int(2), .Timestamp(.fromUnix(8))])
+    expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM parts") == 2)
+
+    // Fewer columns than formats: refused by the server before it runs.
+    _ = try await connection.query("SELECT * FROM parts").all()
+    _ = try await connection.execute("ALTER TABLE parts DROP COLUMN size")
+    expect((try await connection.query("SELECT * FROM parts").all()).count == 2)
+
+    // More statements than are remembered.
+    for i in 0..<300 {
+        expect(try await connection.queryFirst(Int.self, "SELECT \(i)") == i)
+    }
+
+    expect(try await works(connection))
+}

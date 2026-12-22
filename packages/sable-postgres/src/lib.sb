@@ -5,9 +5,14 @@ module Postgres
 //
 // Here so far: the protocol's messages, as functions over bytes; a session
 // with a server, by TLS and logged in (#10); and the driver for Sable.Data
-// over it (#11). Values travel as text until #12, so that a date, a time or
-// an array is read as its text. #13 to #17 are planned. Npgsql is the .NET
-// counterpart.
+// over it (#11), with values in the binary format (#12). #13 to #17 are
+// planned. Npgsql is the .NET counterpart.
+//
+// What DataValue has no case for travels as PostgreSQL's text: JSON, enums,
+// composites, ranges, network addresses and arrays, which PostgresArray
+// writes and takes apart. Sable.Data stays without cases for them, as no
+// two databases have the same ones, and SQL's casts and functions reach all
+// that a text does not.
 //
 // Waiting on Sable: a cancelled task's socket (#88), and a pool that lets a
 // driver reset a session (#89).

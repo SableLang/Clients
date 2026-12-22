@@ -1,5 +1,6 @@
 module Postgres
 
+import Sable.Concurrency
 import Sable.Data
 import Wire
 
@@ -27,6 +28,9 @@ import Wire
 public struct PostgresDriver: DataDriver {
     let onNotice: @Sendable (ServerMessage) -> ()
 
+    /// The types of each database connected to.
+    let catalogs: Mutex<[String: TypeCatalog]> = Mutex([:])
+
     /// The driver, which tells each notice of its servers to the closure.
     public init(onNotice: @escaping @Sendable (ServerMessage) -> () = { _ in }) {
         self.onNotice = onNotice
@@ -37,19 +41,34 @@ public struct PostgresDriver: DataDriver {
     public async fn connect(_ connectionString: ConnectionString) throws -> any DriverConnection {
         var settings = try PostgresSettings(connectionString)
         settings.onNotice = onNotice
-        return try await PostgresDriver.connect(settings)
+        let database = "\(settings.endpoint.description())/\(settings.database ?? settings.userName)"
+        let catalog = catalogs.withLock { (catalogs: inout [String: TypeCatalog]) in
+            if let known = catalogs[database] {
+                return known
+            }
+
+            let catalog = TypeCatalog()
+            catalogs[database] = catalog
+            return catalog
+        }
+
+        return try await PostgresDriver.connect(settings, catalog)
     }
 
     /// A connection of settings no connection string has, for
     /// `Connection(_:driverName:)`.
-    public static async fn connect(_ given: PostgresSettings) throws -> PostgresConnection {
+    public static async fn connect(_ settings: PostgresSettings) throws -> PostgresConnection {
+        return try await connect(settings, TypeCatalog())
+    }
+
+    static async fn connect(_ given: PostgresSettings, _ catalog: TypeCatalog) throws -> PostgresConnection {
         // Read once, for a cancel request too.
         var settings = given
         settings.tls = given.tls ?? TlsSettings.standard(for: given.endpoint)
         do {
             let session = try await PostgresSession.connect(settings)
             session.transport.makeSteady()
-            return PostgresConnection(session, settings)
+            return PostgresConnection(session, settings, catalog)
         } catch {
             if case .Wire(.Io(.Cancelled)) = error {
                 throw CancellationError()

@@ -1,0 +1,54 @@
+module Postgres
+
+import Sable.Concurrency
+
+/// The types a database adds to the built-in ones, enums, domains,
+/// composites and an extension's, by their object identifiers: asked for
+/// once, and shared by the connections a driver opens to that database.
+@immutable
+final class TypeCatalog {
+    /// How many domains over one another are followed: the server's word
+    /// that there is an end is not taken.
+    static const maximumDepth: Int = 32
+
+    let types: Mutex<[U32: AddedType]> = Mutex([:])
+
+    /// The name of the type, built in or added; none for one not asked for.
+    fn name(of type: U32) -> String? {
+        return PostgresType.names[type] ?? types.withLock { types -> String? in types[type]?.name }
+    }
+
+    /// The type a domain is over, or the type itself.
+    fn base(of type: U32) -> U32 {
+        return types.withLock { types in
+            var base = type
+            for _ in 0..<TypeCatalog.maximumDepth {
+                guard let next = types[base]?.base, next != 0 else {
+                    break
+                }
+
+                base = next
+            }
+
+            return base
+        }
+    }
+
+    /// Those of the types that are not known, each once.
+    fn unknown(_ given: U32[]) -> U32[] {
+        return types.withLock { types in
+            var unknown: U32[] = []
+            for type in given {
+                if PostgresType.names[type] == none && types[type] == none && !unknown.contains(type) {
+                    unknown.append(type)
+                }
+            }
+
+            return unknown
+        }
+    }
+
+    fn insert(_ type: U32, _ added: AddedType) {
+        types.withLock { $0[type] = added }
+    }
+}

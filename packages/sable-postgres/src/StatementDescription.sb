@@ -1,0 +1,54 @@
+module Postgres
+
+import Sable.Data
+
+/// What the server says of a statement before it runs: the types of its
+/// parameters, and the columns of its rows, each with the format it is
+/// asked for in.
+struct StatementDescription {
+    let parameterTypes: U32[]
+    let fields: FieldDescription[]
+
+    init(parameterTypes: U32[], fields: FieldDescription[]) {
+        self.parameterTypes = parameterTypes
+        self.fields = fields.map { field in
+            FieldDescription(
+                name: field.name, table: field.table, column: field.column, dataType: field.dataType, size: field.size, modifier: field.modifier,
+                isBinary: BinaryFormat.reads(field.dataType)
+            )
+        }
+    }
+
+    /// What no statement of PostgreSQL's takes.
+    static fn check(_ parameters: Parameter[]) throws(DataError) {
+        if parameters.count > 65535 {
+            throw DataError(.Usage, "\(parameters.count) parameters, where PostgreSQL takes 65535")
+        }
+
+        for parameter in parameters {
+            if let name = parameter.name {
+                throw DataError(.Usage, "the parameter '\(name)' has a name: PostgreSQL's are $1, $2 and so on, bound by their places")
+            }
+        }
+    }
+
+    /// The parameters bound to the statement of the name.
+    fn bind(_ parameters: Parameter[], to statement: String, _ catalog: TypeCatalog) throws(DataError) -> FrontendMessage {
+        try StatementDescription.check(parameters)
+        if parameters.count != parameterTypes.count {
+            throw DataError(.Usage, "the statement has \(parameterTypes.count) parameters, and \(parameters.count) were given")
+        }
+
+        var formats: Bool[] = []
+        var values: (U8[:]?)[] = []
+        values.reserveCapacity(parameters.count)
+        for i in 0..<parameters.count {
+            let type = parameterTypes[i]
+            let (isBinary, bytes) = try ParameterFormat.encode(parameters[i].value, as: catalog.base(of: type), isAdded: type >= PostgresType.firstAdded)
+            formats.append(isBinary)
+            values.append(bytes.map { $0[0...] })
+        }
+
+        return .Bind(portal: "", statement: statement, formats: formats, values: values, results: fields.map { $0.isBinary })
+    }
+}

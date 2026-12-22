@@ -1,0 +1,242 @@
+module Postgres
+
+import Sable.Data
+import Sable.Time
+
+/// Values in PostgreSQL's binary format, exactly: what has no counterpart
+/// on the other side is an error, and is not rounded or cut.
+///
+/// PostgreSQL counts dates and times from 2000-01-01, times in
+/// microseconds.
+package struct BinaryFormat {
+    /// 2000-01-01 in days since 1970-01-01.
+    static const epochDay: Int = 10957
+
+    /// As many as an Int of microseconds has whole.
+    static const maximumDays: Int = 106_751_990
+    static const microsecondsPerDay: Int = 86_400_000_000
+
+    /// Whether values of the type are read in the binary format. Those of
+    /// any other come as text.
+    package static fn reads(_ type: U32) -> Bool {
+        return [
+            PostgresType.bool, PostgresType.bytea, PostgresType.int2, PostgresType.int4, PostgresType.int8, PostgresType.oid, PostgresType.float4,
+            PostgresType.float8, PostgresType.numeric, PostgresType.uuid, PostgresType.date, PostgresType.time, PostgresType.timestamp,
+            PostgresType.timestamptz, PostgresType.interval,
+        ].contains(type)
+    }
+
+    // MARK: Writing
+
+    /// The value for the type; none where the two are not a pair, or the
+    /// number is out of the type's range, which the server then says.
+    package static fn encode(_ value: DataValue, as type: U32) throws(DataError) -> U8[]? {
+        var buffer = ByteBuffer(endian: .Big)
+        match value {
+            case .Bool(let it) => {
+                if type != PostgresType.bool {
+                    return none
+                }
+
+                buffer.writeU8(it ? 1 : 0)
+            }
+            case .Int(let it) => {
+                if type == PostgresType.int8 {
+                    buffer.writeI64(I64(it))
+                } else if type == PostgresType.int4 && it >= -2147483648 && it <= 2147483647 {
+                    buffer.writeI32(I32(it))
+                } else if type == PostgresType.int2 && it >= -32768 && it <= 32767 {
+                    buffer.writeI16(I16(it))
+                } else if type == PostgresType.oid && it >= 0 && it <= 4294967295 {
+                    buffer.writeU32(U32(it))
+                } else {
+                    return none
+                }
+            }
+            case .Float(let it) => {
+                if type != PostgresType.float8 {
+                    return none
+                }
+
+                buffer.writeF64(it)
+            }
+            case .Decimal(let it) => {
+                if type != PostgresType.numeric {
+                    return none
+                }
+
+                NumericFormat.encode(it, into: &buffer)
+            }
+            case .Bytes(let it) => return type == PostgresType.bytea ? it : none
+            case .Uuid(let it) => {
+                if type != PostgresType.uuid {
+                    return none
+                }
+
+                buffer.writeU128(U128(it.high) << 64 | U128(it.low))
+            }
+            case .Date(let it) => {
+                if type != PostgresType.date {
+                    return none
+                }
+
+                let days = it.daysSinceEpoch - epochDay
+
+                // The two at the ends stand for the infinities.
+                if days <= -2147483648 || days >= 2147483647 {
+                    throw DataError(.Data, "a date past those PostgreSQL has")
+                }
+
+                buffer.writeI32(I32(days))
+            }
+            case .Time(let it) => {
+                if type != PostgresType.time {
+                    return none
+                }
+
+                buffer.writeI64(I64(it.nanosecondOfDay / 1000))
+            }
+            case .DateTime(let it) => {
+                if type != PostgresType.timestamp {
+                    return none
+                }
+
+                buffer.writeI64(I64(try microseconds(it.date, it.time)))
+            }
+            case .Timestamp(let it) => {
+                if type != PostgresType.timestamptz {
+                    return none
+                }
+
+                buffer.writeI64(I64(try microseconds(it.date, it.timeOfDay)))
+            }
+            case .Interval(let it) => {
+                if type != PostgresType.interval {
+                    return none
+                }
+
+                buffer.writeI64(I64(it.totalNanoseconds / 1000))
+                buffer.writeI32(0)
+                buffer.writeI32(0)
+            }
+            default => return none
+        }
+
+        return buffer.takeBytes()
+    }
+
+    static fn microseconds(_ date: Date, _ time: TimeOfDay) throws(DataError) -> Int {
+        let days = date.daysSinceEpoch - epochDay
+        if days < -maximumDays || days > maximumDays {
+            throw DataError(.Data, "a date past those PostgreSQL has")
+        }
+
+        return days * microsecondsPerDay + time.nanosecondOfDay / 1000
+    }
+
+    // MARK: Reading
+
+    package static fn decode(_ type: U32, _ bytes: U8[:]) throws(DataError) -> DataValue {
+        var reader = ByteReader(bytes, endian: .Big)
+        do {
+            let value = try decode(type, bytes, &reader)
+            if type == PostgresType.bytea || reader.isAtEnd {
+                return value
+            }
+        } catch let error as DataError {
+            throw error
+        } catch { }
+
+        throw DataError(.Data, "a value of the type \(PostgresType.names[type] ?? "\(type)") that is not in its form")
+    }
+
+    static fn decode(_ type: U32, _ bytes: U8[:], _ reader: inout ByteReader) throws -> DataValue {
+        match type {
+            case PostgresType.bool   => return .Bool(try reader.readU8() != 0)
+            case PostgresType.bytea  => return .Bytes(bytes.toArray())
+            case PostgresType.int2   => return .Int(Int(try reader.readI16()))
+            case PostgresType.int4   => return .Int(Int(try reader.readI32()))
+            case PostgresType.int8   => return .Int(Int(try reader.readI64()))
+            case PostgresType.oid    => return .Int(Int(try reader.readU32()))
+            case PostgresType.float4 => return .Float(F64(try reader.readF32()))
+            case PostgresType.float8 => return .Float(try reader.readF64())
+            case PostgresType.uuid => {
+                let bits = try reader.readU128()
+                return .Uuid(UUID(high: U64(bits >> 64), low: U64(bits & 0xFFFF_FFFF_FFFF_FFFF)))
+            }
+            case PostgresType.numeric => {
+                guard let value = try NumericFormat.decode(&reader) else {
+                    throw DataError(.Data, "a numeric that is NaN, infinite, or of more digits than a Decimal has: select it as text, or round it")
+                }
+
+                return .Decimal(value)
+            }
+            case PostgresType.date => {
+                let days = Int(try reader.readI32())
+                if days == -2147483648 || days == 2147483647 {
+                    throw infinite("date")
+                }
+
+                return .Date(.fromDaysSinceEpoch(days + epochDay))
+            }
+            case PostgresType.time => {
+                let microseconds = Int(try reader.readI64())
+                if microseconds == microsecondsPerDay {
+                    throw DataError(.Data, "the time 24:00:00, which a TimeOfDay does not have: select it as text")
+                }
+
+                if microseconds < 0 || microseconds > microsecondsPerDay {
+                    throw DataError(.Data, "a time that is past the day")
+                }
+
+                return .Time(.fromNanosecondOfDay(microseconds * 1000))
+            }
+            case PostgresType.timestamp => {
+                let (date, time) = try moment(&reader, "timestamp")
+                return .DateTime(LocalDateTime(date: date, time: time))
+            }
+            case PostgresType.timestamptz => {
+                let (date, time) = try moment(&reader, "timestamptz")
+                return .Timestamp(LocalDateTime(date: date, time: time).assumingUtc())
+            }
+            case PostgresType.interval => {
+                let microseconds = Int(try reader.readI64())
+                let days = Int(try reader.readI32())
+                let months = Int(try reader.readI32())
+                if months != 0 {
+                    // As both infinities are.
+                    throw DataError(.Data, "an interval with months or years, which are of no one length: select it as text, or its parts by extract")
+                }
+
+                // A day is 24 hours, as PostgreSQL has it where it compares.
+                guard let ofDays = days.checkedMul(microsecondsPerDay), let whole = ofDays.checkedAdd(microseconds), let nanoseconds = whole.checkedMul(1000) else {
+                    throw DataError(.Data, "an interval longer than a Duration holds: select it as text")
+                }
+
+                return .Interval(.nanoseconds(nanoseconds))
+            }
+            default => throw DataError(.Data, "a value of the type \(type) in the binary format, which was not asked for")
+        }
+    }
+
+    static fn infinite(_ type: String) -> DataError {
+        return DataError(.Data, "the \(type) infinity, which has no counterpart: select it as text, or leave it out by isfinite")
+    }
+
+    static fn moment(_ reader: inout ByteReader, _ type: String) throws -> (Date, TimeOfDay) {
+        let microseconds = Int(try reader.readI64())
+        if microseconds == .min || microseconds == .max {
+            throw infinite(type)
+        }
+
+        // The day before for what is before midnight.
+        var days = microseconds / microsecondsPerDay
+        var rest = microseconds % microsecondsPerDay
+        if rest < 0 {
+            rest += microsecondsPerDay
+            days -= 1
+        }
+
+        return (.fromDaysSinceEpoch(days + epochDay), .fromNanosecondOfDay(rest * 1000))
+    }
+}
