@@ -60,7 +60,11 @@ public final class TestServer {
     /// what it throws is a no, as a server starting up refuses connections.
     /// Ask in the server's protocol: Docker takes connections before the
     /// server does.
-    public static async fn start(_ image: TestServerImage, tries: Int = 300, isReady: @Sendable async (SocketAddress) throws -> Bool) throws -> TestServer {
+    ///
+    /// One 'beside' another is in that one's network, and reaches it on
+    /// loopback: a proxy, say. Its port is to be one of the other's
+    /// `otherPorts`, and it is to be stopped first.
+    public static async fn start(_ image: TestServerImage, beside other: TestServer? = none, tries: Int = 300, isReady: @Sendable async (SocketAddress) throws -> Bool) throws -> TestServer {
         try await requireDocker()
         let command = try await commandLine(of: image)
         let name = "sable-test-\(Hex.encode(SecureRandom.bytes(8)))"
@@ -70,7 +74,15 @@ public final class TestServer {
         // the exit status; a cat beside it waits for the end of standard
         // input, and ends it. --init is there to reap both.
         let script = "set -e\n\(image.preparation)\nexec 3<&0\n{ cat <&3 >/dev/null; kill -9 $$; } &\nexec 3<&-\nexec \"$@\" </dev/null"
-        var arguments = ["run", "--rm", "--interactive", "--init", "--pull", "never", "--name", name, "--publish", "127.0.0.1::\(image.port)"]
+        var arguments = ["run", "--rm", "--interactive", "--init", "--pull", "never", "--name", name]
+        if let other {
+            arguments.append(contentsOf: ["--network", "container:\(other.name)"])
+        } else {
+            for port in [[image.port], image.otherPorts].flatMap({ $0 }) {
+                arguments.append(contentsOf: ["--publish", "127.0.0.1::\(port)"])
+            }
+        }
+
         for (key, value) in image.environment {
             arguments.append(contentsOf: ["--env", "\(key)=\(value)"])
         }
@@ -88,7 +100,7 @@ public final class TestServer {
             }
 
             if address == none {
-                address = try await publishedAddress(name, image.port)
+                address = try await publishedAddress(other?.name ?? name, image.port)
             }
 
             if let address {

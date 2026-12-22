@@ -25,6 +25,20 @@ package struct ParameterFormat {
         return (false, TextFormat.encode(value))
     }
 
+    /// Whether the value is written, or refused, by the parameter's type;
+    /// else its text is right for the server to read by any.
+    static fn needsType(_ value: DataValue) -> Bool {
+        return match value {
+            case .Date(_)      => true
+            case .Time(_)      => true
+            case .DateTime(_)  => true
+            case .Timestamp(_) => true
+            case .Interval(_)  => true
+            case .Int(let it)  => !isWhole(it, bits: 24)
+            default            => false
+        }
+    }
+
     static fn check(_ value: DataValue, _ type: U32) throws(DataError) {
         let (own, nanosecond) = match value {
             case .Date(_)           => (PostgresType.date, 0)

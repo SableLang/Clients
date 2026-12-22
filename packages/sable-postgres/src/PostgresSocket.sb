@@ -1,5 +1,6 @@
 module Postgres
 
+import Sable.Concurrency
 import Sable.IO
 import Wire
 
@@ -21,6 +22,7 @@ import Wire
 public final class PostgresSocket: AsyncReader, AsyncWriter {
     let socket: WireSocket
     let isSteady: Atomic<Bool> = Atomic(false)
+    let behind: Mutex<WritesBehind> = Mutex(WritesBehind())
 
     public init(_ socket: WireSocket) {
         self.socket = socket
@@ -90,16 +92,45 @@ public final class PostgresSocket: AsyncReader, AsyncWriter {
 
         let socket = self.socket
         let owned = bytes.toArray()
-        let failure = await Task.detached { () -> IoError? in
-            do {
-                try await socket.write(owned)
-                return none
-            } catch {
-                return error
-            }
-        }.value
+        let isBehind = behind.withLock { (state: inout WritesBehind) in
+            let before = state.last
+            state.last = Task.detached {
+                if let failure = await before?.value {
+                    return failure
+                }
 
-        if let failure {
+                do {
+                    try await socket.write(owned)
+                    return none
+                } catch {
+                    return error
+                }
+            }
+
+            return state.isOn
+        }
+
+        if !isBehind {
+            try await settle()
+        }
+    }
+
+    /// Whether a write returns at once, and is done while the task reads: one
+    /// longer than the buffers between is taken by a server only as its
+    /// answers are. For a steady socket.
+    fn setWritingBehind(_ isOn: Bool) {
+        behind.withLock { $0.isOn = isOn }
+    }
+
+    /// Waits for the writes so far, and throws what one of them did.
+    async fn settle() throws(IoError) {
+        let last = behind.withLock { (state: inout WritesBehind) in
+            let last = state.last
+            state.last = none
+            return last
+        }
+
+        if let failure = await last?.value {
             throw failure
         }
     }
@@ -108,4 +139,11 @@ public final class PostgresSocket: AsyncReader, AsyncWriter {
     public fn close() {
         socket.close()
     }
+}
+
+private struct WritesBehind {
+    var isOn: Bool = false
+
+    /// The last write, which waits for those before it.
+    var last: Task<IoError?>? = none
 }

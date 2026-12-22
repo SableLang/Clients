@@ -249,6 +249,11 @@ async fn cancelsOverTls(_ server: TestServer, _ authority: TestAuthority) throws
     while try await watcher.queryFirst(Int.self, "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(600)' AND state = 'active'") == 0 { }
     running.cancel()
     expect(await running.value)
+
+    // Read while it is written, both of more than the buffers hold.
+    let large = Statement("SELECT $1::text", [.Text("x".repeated(100_000))])
+    expect((try await watcher.executeBatch(Statement[](repeating: large, count: 200))).count == 200)
+    expect(try await watcher.queryFirst(Int.self, "SELECT 1") == 1)
     await watcher.close()
 }
 

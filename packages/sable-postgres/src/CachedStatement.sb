@@ -1,0 +1,18 @@
+module Postgres
+
+/// A statement a connection ran before: what the server said of it, how
+/// often it ran, and the name it is prepared under, if it is.
+struct CachedStatement {
+    let description: StatementDescription
+    var uses: Int
+    var name: String?
+
+    /// When it was last used, by the cache's count.
+    var lastUse: Int = 0
+
+    init(_ description: StatementDescription, uses: Int, name: String?) {
+        self.description = description
+        self.uses = uses
+        self.name = name
+    }
+}

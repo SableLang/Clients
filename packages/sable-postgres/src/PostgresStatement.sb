@@ -2,23 +2,50 @@ module Postgres
 
 import Sable.Data
 
-/// A statement prepared on the server, under a name of the connection's.
+/// A statement prepared on the server, under a name of the connection's:
+/// prepared anew where a table it is of has changed.
 final class PostgresStatement: DriverStatement {
     let connection: PostgresConnection
-    let name: String
-    let description: StatementDescription
+    let sql: String
+    var name: String
+    var description: StatementDescription
 
-    init(_ connection: PostgresConnection, name: String, _ description: StatementDescription) {
+    /// The connection's 'generation' it was prepared in; -1 if it failed.
+    var generation: Int
+
+    init(_ connection: PostgresConnection, _ sql: String, name: String, _ description: StatementDescription) {
         self.connection = connection
+        self.sql = sql
         self.name = name
         self.description = description
+        generation = connection.generation
     }
 
     async fn execute(_ parameters: Parameter[]) throws -> any DriverResult {
-        let bind = try description.bind(parameters, to: name, connection.catalog)
-        try await connection.start([bind, connection.fetch, .Sync], isCancellable: true)
+        try StatementDescription.check(parameters)
+        if generation == connection.generation {
+            let result = PostgresResult(connection, description.fields)
+            do {
+                try await connection.runPrepared(name, description, parameters, result)
+                return result
+            } catch {
+                if !result.isBound {
+                    generation = -1
+                }
+
+                if !connection.canRunAgain(error, result) {
+                    throw error
+                }
+            }
+        }
+
+        let (name, description) = try await connection.prepareNamed(sql)
+        connection.statements.close(self.name)
+        self.name = name
+        self.description = description
+        generation = connection.generation
         let result = PostgresResult(connection, description.fields)
-        try await result.open(isDescribed: true)
+        try await connection.runPrepared(name, description, parameters, result)
         return result
     }
 

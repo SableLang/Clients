@@ -21,7 +21,7 @@ client, in the order it has to happen.
 
 | Package | Module | What it is | State | Issues |
 |---|---|---|---|---|
-| `sable-postgres` | `Postgres` | PostgreSQL, the reference driver for `Sable.Data` | the driver works, with exact values in the binary format | [#10](https://github.com/SableLang/Clients/issues/10)–[#17](https://github.com/SableLang/Clients/issues/17) |
+| `sable-postgres` | `Postgres` | PostgreSQL, the reference driver for `Sable.Data` | the driver works: exact values, prepared statements, batches in one round trip | [#10](https://github.com/SableLang/Clients/issues/10)–[#17](https://github.com/SableLang/Clients/issues/17) |
 | `sable-sqlite` | `Sqlite` | SQLite, for `Sable.Data` | planned | [#18](https://github.com/SableLang/Clients/issues/18)–[#21](https://github.com/SableLang/Clients/issues/21) |
 | `sable-mysql` | `MySql` | MySQL and MariaDB, for `Sable.Data` | planned | [#22](https://github.com/SableLang/Clients/issues/22)–[#24](https://github.com/SableLang/Clients/issues/24) |
 | `sable-sqlserver` | `SqlServer` | SQL Server, for `Sable.Data` | planned | [#25](https://github.com/SableLang/Clients/issues/25)–[#28](https://github.com/SableLang/Clients/issues/28) |
@@ -52,6 +52,19 @@ Packages are called `sable-<client>`. Modules do not use the `Sable.` prefix,
 which is kept for the standard library, so an import shows whether something
 ships with Sable or comes from a package. The split and the names were decided
 in [#2](https://github.com/SableLang/Clients/issues/2).
+
+## PostgreSQL behind PgBouncer
+
+`sable-postgres` prepares the statements a connection repeats. Behind
+PgBouncer with `pool_mode = transaction` that needs its
+`max_prepared_statements` above 0, as it is by default in 1.25. Where it is 0,
+or PgBouncer is older than 1.21, which has no such setting:
+
+- Put `Max Auto Prepare=0` in the connection string. Statements then run
+  without a name; one that gives rows takes two round trips, a batch still one.
+- Do not call `Connection.prepare`, which prepares a statement in any case.
+
+Tested with PgBouncer 1.25, with the setting at 100 and at 0.
 
 ## Building
 

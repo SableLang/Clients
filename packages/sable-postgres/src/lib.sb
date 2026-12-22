@@ -5,7 +5,8 @@ module Postgres
 //
 // Here so far: the protocol's messages, as functions over bytes; a session
 // with a server, by TLS and logged in (#10); and the driver for Sable.Data
-// over it (#11), with values in the binary format (#12). #13 to #17 are
+// over it (#11), with values in the binary format (#12), statements
+// prepared as they repeat, and batches in one round trip (#13). #14 to #17 are
 // planned. Npgsql is the .NET counterpart.
 //
 // What DataValue has no case for travels as PostgreSQL's text: JSON, enums,
@@ -15,7 +16,8 @@ module Postgres
 // that a text does not.
 //
 // Waiting on Sable: a cancelled task's socket (#88), and a pool that lets a
-// driver reset a session (#89).
+// driver reset a session (#89), and an error with the place of a batch's
+// statement (#90).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

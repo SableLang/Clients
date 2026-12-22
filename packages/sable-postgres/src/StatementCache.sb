@@ -1,0 +1,137 @@
+module Postgres
+
+import Sable.Crypto
+import Sable.Text
+
+/// The statements a connection ran, by their SQL, and which of them are
+/// prepared on the server: those used often enough, and of them the ones
+/// used last, where there are more than the settings allow.
+///
+/// Names have a random part of the connection's. Behind a pooler that knows
+/// nothing of prepared statements a name may be asked of another session,
+/// which then has none of that name, and never another statement.
+struct StatementCache {
+    /// How many that are not prepared are remembered.
+    static const maximumCount: Int = 256
+
+    /// Longer ones, as with their values written in, are hardly run again.
+    static const maximumByteCount: Int = 16384
+
+    let capacity: Int
+    let threshold: Int
+    let prefix: String
+    var statements: [String: CachedStatement] = [:]
+    var preparedCount: Int = 0
+    var nameCount: Int = 0
+    var clock: Int = 0
+
+    /// Names the server is still to be told to forget, with the next
+    /// statement.
+    var closing: String[] = []
+
+    init(_ settings: PostgresSettings) {
+        capacity = settings.maximumPreparedStatements
+        threshold = settings.usesBeforePreparing
+        prefix = "sable_\(Hex.encode(SecureRandom.bytes(6)))_"
+    }
+
+    /// The statement, if it is known, its uses counted.
+    mutating fn use(_ sql: String, times: Int = 1) -> CachedStatement? {
+        guard var known = statements[sql] else {
+            return none
+        }
+
+        clock += 1
+        known.uses += times
+        known.lastUse = clock
+        statements[sql] = known
+        return known
+    }
+
+    /// Whether SQL used so often is to be prepared.
+    fn isDue(_ sql: String, uses: Int) -> Bool {
+        return capacity > 0 && uses >= threshold && sql.utf8Count <= StatementCache.maximumByteCount
+    }
+
+    mutating fn makeName() -> String {
+        nameCount += 1
+        return "\(prefix)\(nameCount)"
+    }
+
+    mutating fn insert(_ given: CachedStatement, for sql: String) {
+        remove(sql)
+        if sql.utf8Count > StatementCache.maximumByteCount {
+            close(given.name)
+            return
+        }
+
+        if given.name != none {
+            if preparedCount >= capacity {
+                evict()
+            }
+
+            preparedCount += 1
+        } else if statements.count - preparedCount >= StatementCache.maximumCount {
+            var prepared: [String: CachedStatement] = [:]
+            for (other, statement) in statements {
+                if statement.name != none {
+                    prepared[other] = statement
+                }
+            }
+
+            statements = prepared
+        }
+
+        clock += 1
+        var statement = given
+        statement.lastUse = clock
+        statements[sql] = statement
+    }
+
+    /// The prepared one not used for longest.
+    mutating fn evict() {
+        var oldest: (String, Int)? = none
+        for (sql, statement) in statements {
+            if statement.name != none && statement.lastUse < (oldest?.1 ?? .max) {
+                oldest = (sql, statement.lastUse)
+            }
+        }
+
+        if let oldest {
+            remove(oldest.0)
+        }
+    }
+
+    mutating fn remove(_ sql: String) {
+        guard let statement = statements[sql] else {
+            return
+        }
+
+        statements[sql] = none
+        if let name = statement.name {
+            preparedCount -= 1
+            close(name)
+        }
+    }
+
+    mutating fn removeAll() {
+        for (_, statement) in statements {
+            close(statement.name)
+        }
+
+        statements = [:]
+        preparedCount = 0
+    }
+
+    mutating fn close(_ name: String?) {
+        if let name {
+            closing.append(name)
+        }
+    }
+
+    mutating fn takeClosing() -> FrontendMessage[] {
+        let names = closing
+        closing = []
+        return names.map { .CloseStatement($0) }
+    }
+}

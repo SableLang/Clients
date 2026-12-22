@@ -19,8 +19,10 @@ import Wire
 /// `DataValue` has no case for is its text: an enum, JSON, a range, a network
 /// address, and an array, for which there is `PostgresArray`.
 ///
-/// A statement's first run on a connection asks the server for its types, one
-/// round trip more than the next runs take.
+/// A statement run again is prepared on the server, unless the settings say
+/// otherwise (`maximumPreparedStatements`), and is one round trip from then
+/// on. Before, one that gives rows is two, as the server is first asked for
+/// its types. `executeBatch` sends all its statements in one.
 ///
 /// ```sable
 /// import Sable.Data
@@ -34,13 +36,19 @@ public final class PostgresConnection: DriverConnection {
     let settings: PostgresSettings
     let canceller: StatementCanceller
     let catalog: TypeCatalog
-    var descriptions: DescriptionCache = DescriptionCache()
-    var statementCount: Int = 0
+    var statements: StatementCache
+
+    /// Counted up as what was prepared before is not to be used again.
+    var generation: Int = 0
+
+    /// Whether the server was sent a part of a pipeline, without its end.
+    var isOpenEnded: Bool = false
 
     init(_ session: PostgresSession<PostgresSocket>, _ settings: PostgresSettings, _ catalog: TypeCatalog) {
         self.session = session
         self.settings = settings
         self.catalog = catalog
+        statements = StatementCache(settings)
         canceller = StatementCanceller(session, settings)
     }
 
@@ -48,87 +56,215 @@ public final class PostgresConnection: DriverConnection {
 
     // MARK: Statements
 
-    /// The statement run: described first, on its first run, for the types
-    /// its values are written and read by.
+    /// The statement run: by its name, if it is prepared, and else described
+    /// first, for the types its values are written and read by.
+    ///
+    /// What was said of one that is not prepared is taken for true again only
+    /// if it gives no rows: the server does not tell that a column's type is
+    /// another now before it has run the statement. Of a prepared one it does.
     public async fn execute(_ statement: Statement) throws -> any DriverResult {
         try StatementDescription.check(statement.parameters)
         let sql = statement.sql
-        if let known = descriptions[sql] {
-            let isAlone = session.status == .Idle
-            let result = PostgresResult(self, [])
+        let known = statements.use(sql)
+        let uses = known?.uses ?? 1
+        let isDue = statements.isDue(sql, uses: uses)
+        if let known, known.name != none || known.description.fields.isEmpty && !isDue {
+            let result = PostgresResult(self, known.description.fields)
             do {
                 try await run(statement, known, result)
                 return result
             } catch {
-                // What it was described by may have changed. If nothing of it
-                // ran, and no transaction was failed by it, it is run anew.
-                descriptions.remove(sql)
-                guard let failure = error as? DataError, isAlone && !result.isBound && failure.kind != .Connection else {
+                if !result.isBound {
+                    statements.remove(sql)
+                }
+
+                if !canRunAgain(error, result) {
                     throw error
                 }
             }
         }
 
-        let description = try await describe(sql, as: "")
-        descriptions.insert(description, for: sql)
-        let result = PostgresResult(self, [])
-        try await run(statement, description, result)
+        let name = isDue ? statements.makeName() : ""
+        let described: StatementDescription
+        do {
+            described = try await describe(sql, as: name)
+        } catch {
+            statements.close(isDue ? name : none)
+            throw error
+        }
+
+        let fresh = CachedStatement(described, uses: uses, name: isDue ? name : none)
+        statements.insert(fresh, for: sql)
+        let result = PostgresResult(self, described.fields)
+        try await run(statement, fresh, result)
         return result
     }
 
-    async fn run(_ statement: Statement, _ description: StatementDescription, _ result: PostgresResult) throws {
-        let bind = try description.bind(statement.parameters, to: "", catalog)
+    /// Whether a statement failed before it ran, with its transaction
+    /// unharmed, so that it may be by what was remembered of it, and is to
+    /// be tried without.
+    fn canRunAgain(_ error: any Error, _ result: PostgresResult) -> Bool {
+        guard let failure = error as? DataError, !result.isBound else {
+            return false
+        }
 
-        // Parsed again, as a pooler between may have another session run it.
-        try await start([.Parse(name: "", sql: statement.sql, types: description.parameterTypes), bind, .DescribePortal(""), fetch, .Sync], isCancellable: true)
-        try await result.open(isDescribed: false)
+        // The table of one prepared was changed, or the server has it no
+        // more: so it may be with the others.
+        if failure.sqlState?.code == "0A000" || failure.sqlState?.code == "26000" {
+            forget()
+        }
 
-        // Its columns were altered since they were described, and so their
-        // formats asked for are of the types before.
-        let types = result.fields.map { $0.dataType }
-        if types != description.fields.map({ $0.dataType }) {
-            descriptions.remove(statement.sql)
-            try await result.close()
-            throw DataError(.Other, "the types of the statement's columns changed since it last ran here: it ran, and its rows were not read")
+        return failure.kind != .Connection && failure.kind != .Cancelled && session.status != .Failed
+    }
+
+    /// Nothing prepared so far is used again.
+    fn forget() {
+        statements.removeAll()
+        generation += 1
+    }
+
+    /// Told each command that ended: after some, what was prepared before
+    /// may be of other types, or gone.
+    fn notice(_ tag: String) {
+        let word = tag.split(" ")[0].toString()
+        if ["ALTER", "DROP", "DISCARD", "DEALLOCATE"].contains(word) || tag == "CREATE VIEW" {
+            forget()
         }
     }
 
+    async fn run(_ statement: Statement, _ known: CachedStatement, _ result: PostgresResult) throws {
+        if let name = known.name {
+            try await runPrepared(name, known.description, statement.parameters, result)
+            return
+        }
+
+        let bind = try known.description.bind(statement.parameters, to: "", catalog)
+
+        // Parsed again, as a pooler between may have another session run it.
+        try await start([.Parse(name: "", sql: statement.sql, types: known.description.parameterTypes), bind, .DescribePortal(""), fetch, .Sync], isCancellable: true)
+        try await result.open(isDescribed: false)
+
+        // Its columns were altered by another session since they were
+        // described, a moment ago.
+        let types = result.fields.map { $0.dataType }
+        if types != known.description.fields.map({ $0.dataType }) {
+            statements.remove(statement.sql)
+            try await result.close()
+            throw DataError(.Other, "the types of the statement's columns changed as it ran: it ran, and its rows were not read")
+        }
+    }
+
+    async fn runPrepared(_ name: String, _ description: StatementDescription, _ parameters: Parameter[], _ result: PostgresResult) throws {
+        let bind = try description.bind(parameters, to: name, catalog)
+        try await start([bind, fetch, .Sync], isCancellable: true)
+        try await result.open(isDescribed: true)
+    }
+
     public async fn prepare(_ sql: String) throws -> any DriverStatement {
-        statementCount += 1
-        let name = "sable\(statementCount)"
-        return PostgresStatement(self, name: name, try await describe(sql, as: name))
+        let (name, description) = try await prepareNamed(sql)
+        return PostgresStatement(self, sql, name: name, description)
+    }
+
+    async fn prepareNamed(_ sql: String) throws -> (String, StatementDescription) {
+        let name = statements.makeName()
+        do {
+            return (name, try await describe(sql, as: name))
+        } catch {
+            statements.close(name)
+            throw error
+        }
+    }
+
+    /// The statements sent together, in one round trip.
+    ///
+    /// Outside a transaction they are one of their own: if one fails, none is
+    /// done, where run one by one those before it would be. What PostgreSQL
+    /// runs in no transaction, as `VACUUM`, is not for a batch. An error says
+    /// which statement's it is.
+    public async fn executeBatch(_ given: Statement[]) throws -> Int[] {
+        if given.isEmpty {
+            return []
+        }
+
+        let batch = StatementBatch(self, given)
+        do {
+            return try await batch.run()
+        } catch {
+            if !batch.canRunAgain(error) {
+                throw batch.named(error)
+            }
+        }
+
+        // What was remembered may have changed: once more, without it.
+        forget()
+        let again = StatementBatch(self, given)
+        do {
+            return try await again.run()
+        } catch {
+            throw again.named(error)
+        }
     }
 
     /// The SQL parsed as the statement of the name, and what the server says
     /// of it. Types not seen before are looked up in the catalog.
     async fn describe(_ sql: String, as name: String) throws -> StatementDescription {
         let answer = try await finish([.Parse(name: name, sql: sql, types: []), .DescribeStatement(name), .Sync], isCancellable: true)
-        var given = answer.parameterTypes
-        given.append(contentsOf: answer.fields.map { $0.dataType })
-        var unknown = catalog.unknown(given)
+        let description = StatementDescription(parameterTypes: answer.parameterTypes, fields: answer.fields)
+        _ = try await learn(of: description, isOpenEnded: false)
+        return description
+    }
+
+    /// The types of the statement that are not known looked up, in the midst
+    /// of a pipeline or not: whether there were any.
+    async fn learn(of description: StatementDescription, isOpenEnded: Bool) throws -> Bool {
+        var unknown = catalog.unknown(description.types)
+        if unknown.isEmpty {
+            return false
+        }
+
         var depth = 0
         while !unknown.isEmpty && depth < TypeCatalog.maximumDepth {
             depth += 1
-            try await learn(unknown)
+            try await learn(unknown, isOpenEnded: isOpenEnded)
 
             // A domain may be over a domain.
             unknown = catalog.unknown(unknown.map { catalog.base(of: $0) })
         }
 
-        return StatementDescription(parameterTypes: answer.parameterTypes, fields: answer.fields)
+        return true
     }
 
-    async fn learn(_ types: U32[]) throws {
-        let lookup = StatementDescription(
-            parameterTypes: [PostgresConnection.textType],
-            fields: [PostgresType.oid, 19, PostgresType.oid].map { FieldDescription(name: "", table: 0, column: 0, dataType: $0, size: 0, modifier: -1, isBinary: false) }
-        )
-        let sql = "SELECT oid, typname, typbasetype FROM pg_catalog.pg_type WHERE oid = ANY($1::pg_catalog.text::pg_catalog.oid[])"
-        let result = PostgresResult(self, [])
-        try await run(Statement(sql, [PostgresArray.value(types.map { DataValue.Int(Int($0)) })]), lookup, result)
-        while let row = try await result.next() {
-            if case .Int(let type) = row[0], case .Int(let base) = row[2] {
-                catalog.insert(U32(type), AddedType { name: row[1].description(), base: U32(base) })
+    async fn learn(_ types: U32[], isOpenEnded: Bool) throws {
+        let sql = "SELECT oid::pg_catalog.int8, typname::pg_catalog.text, typbasetype::pg_catalog.int8 FROM pg_catalog.pg_type WHERE oid = ANY($1::pg_catalog.text::pg_catalog.oid[])"
+        let given = TextFormat.encode(PostgresArray.value(types.map { DataValue.Int(Int($0)) })).map { $0[0...] }
+        let messages: FrontendMessage[] = [
+            .Parse(name: "", sql: sql, types: []), .Bind(portal: "", statement: "", formats: [], values: [given], results: [true]),
+            .Execute(portal: "", maximumRowCount: 0), isOpenEnded ? .Flush : .Sync,
+        ]
+        if isOpenEnded {
+            try await send(messages)
+        } else {
+            try await start(messages, isCancellable: true)
+        }
+
+        var isRead = false
+        while !isRead {
+            match try await receive() {
+                case .DataRow(let row) => {
+                    guard row.count == 3, let type = row[0], let name = row[1], let base = row[2] else {
+                        throw await lost(.Malformed(what: "a type of the catalog that is not in its form"))
+                    }
+
+                    if case .Int(let type) = try BinaryFormat.decode(PostgresType.int8, type), case .Int(let base) = try BinaryFormat.decode(PostgresType.int8, base) {
+                        catalog.insert(U32(type & 0xFFFF_FFFF), AddedType { name: try TextFormat.decode(name).description(), base: U32(base & 0xFFFF_FFFF) })
+                    }
+                }
+                case .CommandComplete(_) => isRead = isOpenEnded
+                case .ReadyForQuery(_)   => isRead = true
+                case .ParseComplete      => { }
+                case .BindComplete       => { }
+                case .CloseComplete      => { }
+                default                  => throw await lost(.Malformed(what: "a message that has no place in the catalog's answer"))
             }
         }
 
@@ -137,8 +273,6 @@ public final class PostgresConnection: DriverConnection {
             catalog.insert(type, AddedType { name: "", base: 0 })
         }
     }
-
-    static const textType: U32 = 25
 
     /// The rows asked for: all, or, in a transaction, which alone keeps a
     /// portal from one message to the next, as many as the settings say.
@@ -243,7 +377,14 @@ public final class PostgresConnection: DriverConnection {
             throw CancellationError()
         }
 
-        try await send(messages)
+        // Before a Query nothing else may be sent without a Sync.
+        if case .Some(.Query(_)) = messages.first {
+            try await send(messages)
+        } else {
+            var all = statements.takeClosing()
+            all.append(contentsOf: messages)
+            try await send(all)
+        }
     }
 
     async fn send(_ messages: FrontendMessage[]) throws(DataError) {
@@ -280,6 +421,13 @@ public final class PostgresConnection: DriverConnection {
 
     async fn failure(_ given: DataError) -> DataError {
         var error = given
+        if isOpenEnded {
+            // Without its end, the server says no more.
+            isOpenEnded = false
+            try? await session.transport.settle()
+            try? await session.send([.Sync])
+        }
+
         while error.kind != .Connection {
             guard let message = try? await session.receive() else {
                 error.kind = .Connection

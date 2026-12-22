@@ -35,6 +35,7 @@ final class PostgresResult: DriverResult {
         while true {
             match try await receive() {
                 case .ParseComplete => { }
+                case .CloseComplete => { }
                 case .BindComplete => {
                     isBound = true
                     if isDescribed {
@@ -107,8 +108,11 @@ final class PostgresResult: DriverResult {
     /// The next row, or what is after the rows taken.
     async fn step() throws -> (U8[:]?)[]? {
         match try await receive() {
-            case .DataRow(let row)         => return row
-            case .CommandComplete(let tag) => count = PostgresResult.changed(by: tag)
+            case .DataRow(let row) => return row
+            case .CommandComplete(let tag) => {
+                count = PostgresResult.changed(by: tag)
+                connection.notice(tag)
+            }
             case .PortalSuspended => {
                 try await ready()
                 stage = .Suspended

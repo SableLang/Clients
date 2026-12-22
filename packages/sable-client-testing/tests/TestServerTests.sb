@@ -121,3 +121,19 @@ async fn itIsPreparedAndGivenItsEnvironment() throws {
     expect(try server.output().contains("hello there"))
     await server.stop()
 }
+
+@test
+async fn aServerBesideAnotherReachesIt() throws {
+    var image = redis
+    image.otherPorts = [6380]
+    let server = try await TestServer.start(image) { try await answersPing($0) }
+    var follower = TestServerImage("redis:8.12", port: 6380)
+    follower.arguments = ["sh", "-c", "redis-cli -p 6379 SET greeting hello; exec redis-server --port 6380"]
+    let other = try await TestServer.start(follower, beside: server) { try await answersPing($0) }
+    expect(other.address != server.address)
+    let connection = try await TcpStream.connect(server.address)
+    try await connection.write("GET greeting\r\n".utf8Bytes())
+    expect(try await connection.read(upTo: 11) == "$5\r\nhello\r\n".utf8Bytes())
+    await other.stop()
+    await server.stop()
+}

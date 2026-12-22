@@ -1,0 +1,131 @@
+module StatementBatchTests
+
+import ClientTesting
+import Postgres
+import Sable.Concurrency
+import Sable.Data
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+import Sable.Text
+
+// What a batch sends and when, by a script: the driver connects to a socket
+// that has a scripted peer behind it.
+
+fn bytes(_ messages: FrontendMessage[]) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    for message in messages {
+        message.encode(into: &buffer)
+    }
+
+    return buffer.bytes
+}
+
+/// A message of the server's.
+fn sent(_ letter: String, _ body: U8[] = []) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    buffer.writeUtf8(letter)
+    buffer.writeU32(U32(body.count + 4))
+    buffer.write(bytes: body)
+    return buffer.bytes
+}
+
+let parsed: U8[] = sent("1")
+let bound: U8[] = sent("2")
+let oneInt: U8[] = sent("t", [0, 1, 0, 0, 0, 20])
+let noRows: U8[] = sent("n")
+let inserted: U8[] = sent("C", "INSERT 0 1\0".utf8Bytes())
+let ready: U8[] = sent("Z", [0x49])
+let execute: FrontendMessage = .Execute(portal: "", maximumRowCount: 0)
+
+fn bind(_ value: String) -> FrontendMessage {
+    let bytes = value.utf8Bytes()
+    return .Bind(portal: "", statement: "", formats: [], values: [bytes[0...]], results: [])
+}
+
+/// What the work gives over a connection whose server plays the script,
+/// which is to be played to its end.
+async fn played<T: Sendable>(_ script: ScriptStep[], _ work: @Sendable async (Connection) throws -> T) throws -> T {
+    let login = bytes([.Startup([("user", "app"), ("database", "app"), ("client_encoding", "UTF8")])])
+    var steps: ScriptStep[] = [.Expect(login), .Send([sent("R", [0, 0, 0, 0]), ready].flatMap { $0 })]
+    steps.append(contentsOf: script)
+    let peer = ScriptedPeer(steps)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let relay = Task.spawn {
+        guard let socket = try? await listener.accept() else {
+            return
+        }
+
+        let answers = Task.spawn {
+            while let answer = try? await peer.read(upTo: 65536), !answer.isEmpty {
+                if (try? await socket.write(answer)) == none {
+                    return
+                }
+            }
+        }
+
+        // What is not the script's ends the connection, and is 'finish's.
+        while let given = try? await socket.read(upTo: 65536), !given.isEmpty {
+            if (try? await peer.write(given)) == none {
+                break
+            }
+        }
+
+        socket.close()
+        await answers.value
+    }
+
+    let connection = try await Connection.open(PostgresDriver(), try ConnectionString.parse("Host=127.0.0.1;Port=\(listener.port);Username=app;SSL Mode=Disable;Max Auto Prepare=0"))
+    let result = try await work(connection)
+    await connection.close()
+    await relay.value
+    try peer.finish()
+    return result
+}
+
+/// The peer answers nothing before it has all hundred, so that a client that
+/// waited for an answer between them would wait for ever.
+@test(arguments: [true, false])
+async fn aHundredStatementsAreOneRoundTrip(_ areAlike: Bool) throws {
+    var messages: FrontendMessage[] = []
+    var answers: U8[] = []
+    var statements: Statement[] = []
+    for i in 0..<100 {
+        let sql = areAlike ? "INSERT INTO t VALUES ($1)" : "INSERT INTO t\(i) VALUES ($1)"
+        statements.append(Statement(sql, [.Int(i)]))
+        if i == 0 || !areAlike {
+            messages.append(.Parse(name: "", sql: sql, types: []))
+            messages.append(.DescribeStatement(""))
+            answers.append(contentsOf: [parsed, oneInt, noRows].flatMap { $0 })
+        }
+
+        messages.append(bind("\(i)"))
+        messages.append(execute)
+        answers.append(contentsOf: [bound, inserted].flatMap { $0 })
+    }
+
+    messages.append(.Sync)
+    answers.append(contentsOf: ready)
+    let given = statements
+    let counts = try await played([.Expect(bytes(messages)), .Send(answers), .Expect(bytes([.Terminate]))]) { try await $0.executeBatch(given) }
+    assertEqual(counts, Int[](repeating: 1, count: 100))
+}
+
+/// A server that answers a batch as none does is left, and nothing traps.
+@test(arguments: [
+    [ready], [parsed, parsed], [oneInt], [parsed, noRows], [parsed, oneInt, noRows, bound, inserted, inserted], [parsed, oneInt, noRows, bound, ready], [sent("s")],
+])
+async fn anAnswerOutOfPlaceEndsTheConnection(_ answers: U8[][]) throws {
+    let sql = "INSERT INTO t VALUES ($1)"
+    let messages: FrontendMessage[] = [.Parse(name: "", sql: sql, types: []), .DescribeStatement(""), bind("1"), execute, .Sync]
+    let kind = try await played([.Expect(bytes(messages)), .Send(answers.flatMap { $0 })]) { connection -> DataErrorKind? in
+        do {
+            _ = try await connection.executeBatch([Statement(sql, [.Int(1)])])
+            return none
+        } catch {
+            return (error as? DataError)?.kind
+        }
+    }
+
+    expect(kind == .Connection)
+}

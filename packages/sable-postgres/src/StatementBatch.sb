@@ -1,0 +1,403 @@
+module Postgres
+
+import Sable.Concurrency
+import Sable.Data
+
+/// Statements sent together, as one pipeline with one `Sync` at its end:
+/// one round trip, and one transaction, unless the statements begin and end
+/// their own.
+///
+/// One the connection has not seen is described on the way, for the next
+/// time, and its values go as text of a type the server finds. Where a
+/// value cannot, as whether it fits depends on the type (`needsType`), the
+/// batch stops there for the server's answer, once for each such SQL.
+final class StatementBatch {
+    let connection: PostgresConnection
+    let statements: Statement[]
+    let beganIdle: Bool
+
+    /// Those not sent yet.
+    var messages: FrontendMessage[] = []
+    var hasSent: Bool = false
+
+    /// The SQL the unnamed statement has once the messages are run.
+    var unnamed: String? = none
+
+    /// How often each SQL is in the batch.
+    var occurrences: [String: Int] = [:]
+
+    /// The SQL parsed here, by its place in 'parses', which are answered in
+    /// their order.
+    var places: [String: Int] = [:]
+    var parses: BatchParse[] = []
+    var parsedCount: Int = 0
+
+    var counts: Int[] = []
+
+    /// The statement that is built or answered, by its place.
+    var index: Int = 0
+    var sentCount: Int = 0
+    var isBound: Bool = false
+    var usedCache: Bool[] = []
+
+    /// Whether all that ran is undone if the batch fails.
+    var isUndone: Bool = true
+    var refusal: DataError? = none
+
+    init(_ connection: PostgresConnection, _ statements: Statement[]) {
+        self.connection = connection
+        self.statements = statements
+        beganIdle = connection.session.status == .Idle
+        usedCache = Bool[](repeating: false, count: statements.count)
+    }
+
+    /// Whether the batch failed by what was remembered of a statement, which
+    /// may have changed, and left nothing done.
+    fn canRunAgain(_ error: any Error) -> Bool {
+        guard let failure = error as? DataError, failure.kind != .Connection && failure.kind != .Cancelled, refusal == none else {
+            return false
+        }
+
+        if index >= statements.count || !usedCache[index] || isBound {
+            return false
+        }
+
+        return !hasSent || beganIdle && isUndone && connection.session.status == .Idle
+    }
+
+    /// The error, saying which statement's it is: in its message, as it has
+    /// no other place for it (#90, a workaround).
+    fn named(_ error: any Error) -> any Error {
+        guard var failure = error as? DataError, failure.kind != .Connection else {
+            return error
+        }
+
+        let place = index < statements.count ? "statement \(index + 1) of \(statements.count)" : "the end of the batch"
+        failure.message = "\(place): \(failure.message)"
+        return failure
+    }
+
+    async fn run() throws -> Int[] {
+        let socket = connection.session.transport
+        socket.setWritingBehind(true)
+        do {
+            try await exchange()
+        } catch {
+            if (error as? DataError)?.kind == .Connection {
+                socket.close()
+            }
+
+            try? await socket.settle()
+            socket.setWritingBehind(false)
+            remember()
+            throw error
+        }
+
+        socket.setWritingBehind(false)
+        remember()
+        return counts
+    }
+
+    async fn exchange() throws {
+        do {
+            for statement in statements {
+                try StatementDescription.check(statement.parameters)
+                if statement.sql.contains("\0") {
+                    throw DataError(.Usage, "a statement with a zero in it")
+                }
+
+                occurrences[statement.sql] = (occurrences[statement.sql] ?? 0) + 1
+                index += 1
+            }
+
+            for i in 0..<statements.count {
+                index = i
+                try await add(statements[i])
+            }
+        } catch {
+            // Nothing is open once the server answered an error.
+            if connection.isOpenEnded {
+                await abandon()
+            }
+
+            throw error
+        }
+
+        index = counts.count
+        try await send(.Sync)
+        try await receive(isLast: true)
+        if counts.count != statements.count {
+            throw await connection.lost(.Malformed(what: "a batch's end before its statements'"))
+        }
+    }
+
+    // MARK: Building
+
+    async fn add(_ statement: Statement) throws {
+        let sql = statement.sql
+        var name = ""
+        var description: StatementDescription? = none
+        if let place = places[sql] {
+            name = parses[place].name
+            description = parses[place].description ?? parses[place].known
+            usedCache[index] = parses[place].known != none
+            if name.isEmpty && unnamed != sql {
+                messages.append(.Parse(name: "", sql: sql, types: description?.parameterTypes ?? []))
+                parses.append(BatchParse(sql, name: "", isDescribed: false))
+                unnamed = sql
+            }
+        } else {
+            let known = connection.statements.use(sql, times: occurrences[sql] ?? 1)
+            description = known?.description
+            usedCache[index] = known != none
+            if let prepared = known?.name {
+                name = prepared
+            } else {
+                name = connection.statements.isDue(sql, uses: known?.uses ?? occurrences[sql] ?? 1) ? connection.statements.makeName() : ""
+                places[sql] = parses.count
+                messages.append(.Parse(name: name, sql: sql, types: description?.parameterTypes ?? []))
+                messages.append(.DescribeStatement(name))
+                parses.append(BatchParse(sql, name: name, isDescribed: true, known: description))
+                if name.isEmpty {
+                    unnamed = sql
+                }
+            }
+        }
+
+        if let place = places[sql], description == none && statement.parameters.contains(where: { ParameterFormat.needsType($0.value) }) {
+            description = try await describe(place)
+            if name.isEmpty && unnamed != sql {
+                messages.append(.Parse(name: "", sql: sql, types: description!.parameterTypes))
+                parses.append(BatchParse(sql, name: "", isDescribed: false))
+                unnamed = sql
+            }
+        }
+
+        // What rows come is not looked at, and in what format neither.
+        if let description {
+            messages.append(try description.bind(statement.parameters, to: name, connection.catalog, readsRows: false))
+        } else {
+            messages.append(.Bind(portal: "", statement: name, formats: [], values: statement.parameters.map { TextFormat.encode($0.value).map { $0[0...] } }, results: []))
+        }
+
+        messages.append(.Execute(portal: "", maximumRowCount: 0))
+        sentCount += 1
+    }
+
+    /// The server's answer to the parse of the place, waited for with the
+    /// pipeline left open.
+    async fn describe(_ place: Int) throws -> StatementDescription {
+        let building = index
+        if parses[place].description == none {
+            index = counts.count
+            try await send(.Flush)
+            while parses[place].description == none {
+                try await receive(isLast: false)
+            }
+        }
+
+        index = building
+        let description = parses[place].description!
+        if try await connection.learn(of: description, isOpenEnded: true) {
+            unnamed = none
+        }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+
+        return description
+    }
+
+    async fn send(_ end: FrontendMessage) throws {
+        messages.append(end)
+        let given = messages
+        messages = []
+        let isLast = if case .Sync = end { true } else { false }
+        if hasSent {
+            connection.isOpenEnded = !isLast
+            try await connection.send(given)
+        } else {
+            try await connection.start(given, isCancellable: true)
+            connection.isOpenEnded = !isLast
+            hasSent = true
+        }
+    }
+
+    /// The pipeline ended by an error of this side's: what it did is undone,
+    /// if the transaction is its own.
+    async fn abandon() {
+        messages = []
+        if beganIdle {
+            messages = [
+                .Parse(name: "", sql: "ROLLBACK", types: []), .Bind(portal: "", statement: "", formats: [], values: [], results: []),
+                .Execute(portal: "", maximumRowCount: 0),
+            ]
+        }
+
+        messages.append(.Sync)
+        connection.isOpenEnded = false
+        do {
+            try await connection.send(messages)
+            while true {
+                if case .ReadyForQuery(_) = try await connection.receive() {
+                    return
+                }
+            }
+        } catch { }
+    }
+
+    // MARK: Reading
+
+    /// The answers read to the pipeline's end, or, before it, to the end of
+    /// the next description.
+    async fn receive(isLast: Bool) throws {
+        while true {
+            let message: BackendMessage
+            do {
+                message = try await connection.receive()
+            } catch {
+                guard let refusal else {
+                    throw error
+                }
+
+                // Given the next statement for the data, the server ends the
+                // session.
+                if error.kind == .Connection {
+                    throw DataError(.Connection, "statement \(counts.count + 1) of \(statements.count): \(refusal.message), and the session ended by it")
+                }
+
+                throw refusal
+            }
+
+            match message {
+                case .ParseComplete => {
+                    if parsedCount == parses.count {
+                        throw await outOfPlace()
+                    }
+
+                    parses[parsedCount].isParsed = true
+                    parsedCount += 1
+                }
+                case .ParameterDescription(let types) => {
+                    guard parsedCount > 0, parses[parsedCount - 1].isDescribed else {
+                        throw await outOfPlace()
+                    }
+
+                    parses[parsedCount - 1].parameterTypes = types
+                }
+                case .RowDescription(let fields) => {
+                    try await described(fields)
+                    if !isLast {
+                        return
+                    }
+                }
+                case .NoData => {
+                    try await described([])
+                    if !isLast {
+                        return
+                    }
+                }
+                case .BindComplete => isBound = true
+                case .CommandComplete(let tag) => {
+                    isUndone = isUndone && StatementBatch.isUndone(tag)
+                    connection.notice(tag)
+                    try await complete(PostgresResult.changed(by: tag))
+                }
+                case .EmptyQueryResponse => try await complete(-1)
+                case .ReadyForQuery(_) => {
+                    if !isLast {
+                        throw await outOfPlace()
+                    }
+
+                    return
+                }
+                case .CopyInResponse(_, _) => {
+                    refusal = DataError(.Usage, "COPY FROM STDIN has nothing to read here")
+
+                    // The server passed over the Sync after the last one. A
+                    // message of another it takes for an error itself.
+                    if isLast && counts.count == statements.count - 1 {
+                        try await connection.send([.CopyFail(reason: "not supported"), .Sync])
+                    }
+                }
+                case .DataRow(_)            => { }
+                case .CloseComplete         => { }
+                case .CopyOutResponse(_, _) => { }
+                case .CopyData(_)           => { }
+                case .CopyDone              => { }
+                default                     => throw await outOfPlace()
+            }
+        }
+    }
+
+    async fn described(_ fields: FieldDescription[]) throws {
+        guard parsedCount > 0, parses[parsedCount - 1].isDescribed, let types = parses[parsedCount - 1].parameterTypes else {
+            throw await outOfPlace()
+        }
+
+        parses[parsedCount - 1].description = StatementDescription(parameterTypes: types, fields: fields)
+    }
+
+    async fn complete(_ count: Int) throws {
+        if counts.count == sentCount {
+            throw await outOfPlace()
+        }
+
+        counts.append(count)
+        index = counts.count
+        isBound = false
+    }
+
+    async fn outOfPlace() -> DataError {
+        return await connection.lost(.Malformed(what: "a message that has no place in a batch's answer"))
+    }
+
+    /// Whether a failure after the command undoes it: PostgreSQL has a few
+    /// that end a transaction or are of none.
+    static fn isUndone(_ tag: String) -> Bool {
+        let word = tag.split(" ")[0].toString()
+        return ["INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "SET"].contains(word) || ["CREATE TABLE", "ALTER TABLE", "DROP TABLE"].contains(tag)
+    }
+
+    // MARK: Afterwards
+
+    /// What the server said of the statements kept for the next time.
+    fn remember() {
+        for parse in parses {
+            if !parse.isDescribed {
+                continue
+            }
+
+            guard parse.isParsed, let description = parse.description, connection.catalog.unknown(description.types).isEmpty else {
+                connection.statements.close(parse.name.isEmpty ? none : parse.name)
+                continue
+            }
+
+            let uses = connection.statements.statements[parse.sql]?.uses ?? occurrences[parse.sql] ?? 1
+            connection.statements.insert(CachedStatement(description, uses: uses, name: parse.name.isEmpty ? none : parse.name), for: parse.sql)
+        }
+    }
+}
+
+/// SQL a batch has the server parse.
+private struct BatchParse {
+    let sql: String
+    let name: String
+
+    /// Whether a description of it was asked for.
+    let isDescribed: Bool
+
+    /// What was remembered of it.
+    let known: StatementDescription?
+    var isParsed: Bool = false
+    var parameterTypes: U32[]? = none
+    var description: StatementDescription? = none
+
+    init(_ sql: String, name: String, isDescribed: Bool, known: StatementDescription? = none) {
+        self.sql = sql
+        self.name = name
+        self.isDescribed = isDescribed
+        self.known = known
+    }
+}

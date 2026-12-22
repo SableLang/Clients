@@ -63,6 +63,15 @@ public struct PostgresSettings: Sendable {
     /// query without parallel workers.
     public var rowsPerFetch: Int? = none
 
+    /// How many statements a connection keeps prepared on the server, those
+    /// used last; 0 for none, which a pooler that hands a session on after
+    /// each transaction may need: PgBouncer without its
+    /// `max_prepared_statements`.
+    public var maximumPreparedStatements: Int = 100
+
+    /// The use of a statement by which it is prepared, 1 being its first.
+    public var usesBeforePreparing: Int = 2
+
     /// The longest message taken from the server, a row being one.
     public var maximumMessageByteCount: Int = 64 << 20
 
@@ -150,10 +159,12 @@ public struct PostgresSettings: Sendable {
                     let count = try PostgresSettings.whole(value, "Fetch Size", 0...1_000_000_000)
                     rowsPerFetch = count == 0 ? none : count
                 }
-                case "sslmode"         => mode = try PostgresSettings.tlsMode(value)
-                case "rootcertificate" => roots = value
-                case "sslcertificate"  => certificate = value
-                case "sslkey"          => certificateKey = value
+                case "maxautoprepare"       => maximumPreparedStatements = try PostgresSettings.whole(value, "Max Auto Prepare", 0...10000)
+                case "autoprepareminusages" => usesBeforePreparing = try PostgresSettings.whole(value, "Auto Prepare Min Usages", 1...1_000_000)
+                case "sslmode"              => mode = try PostgresSettings.tlsMode(value)
+                case "rootcertificate"      => roots = value
+                case "sslcertificate"       => certificate = value
+                case "sslkey"               => certificateKey = value
                 case "sslnegotiation" => {
                     tlsNegotiation = match PostgresSettings.plain(value) {
                         case "postgres" => .Request

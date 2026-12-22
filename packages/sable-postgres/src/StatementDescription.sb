@@ -19,6 +19,9 @@ struct StatementDescription {
         }
     }
 
+    /// The types of its parameters and of its columns.
+    var types: U32[] => [parameterTypes, fields.map { $0.dataType }].flatMap { $0 }
+
     /// What no statement of PostgreSQL's takes.
     static fn check(_ parameters: Parameter[]) throws(DataError) {
         if parameters.count > 65535 {
@@ -33,7 +36,7 @@ struct StatementDescription {
     }
 
     /// The parameters bound to the statement of the name.
-    fn bind(_ parameters: Parameter[], to statement: String, _ catalog: TypeCatalog) throws(DataError) -> FrontendMessage {
+    fn bind(_ parameters: Parameter[], to statement: String, _ catalog: TypeCatalog, readsRows: Bool = true) throws(DataError) -> FrontendMessage {
         try StatementDescription.check(parameters)
         if parameters.count != parameterTypes.count {
             throw DataError(.Usage, "the statement has \(parameterTypes.count) parameters, and \(parameters.count) were given")
@@ -49,6 +52,6 @@ struct StatementDescription {
             values.append(bytes.map { $0[0...] })
         }
 
-        return .Bind(portal: "", statement: statement, formats: formats, values: values, results: fields.map { $0.isBinary })
+        return .Bind(portal: "", statement: statement, formats: formats, values: values, results: readsRows ? fields.map { $0.isBinary } : [])
     }
 }
