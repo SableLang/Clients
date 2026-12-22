@@ -1,0 +1,103 @@
+module Postgres
+
+import Sable.Concurrency
+import Wire
+
+/// Stops the statement a session runs, from any task: by a cancel request,
+/// which goes over a connection of its own and names the session, not the
+/// statement.
+///
+/// So that one never stops the statement after, a statement waits until the
+/// request made for the one before is over (`settle`): the server closes a
+/// request's connection once it has passed it on.
+@immutable
+final class StatementCanceller {
+    let settings: PostgresSettings
+    let socket: PostgresSocket
+    let process: I32
+    let key: U8[]
+    let state: Mutex<CancelState> = Mutex(CancelState())
+
+    init(_ session: PostgresSession<PostgresSocket>, _ settings: PostgresSettings) {
+        self.settings = settings
+        socket = session.transport
+        process = session.process
+        key = session.cancelKey
+    }
+
+    /// A statement is sent from here on, until `end`.
+    fn begin() {
+        state.withLock { (state: inout CancelState) in
+            state.serial += 1
+            state.isRunning = true
+        }
+    }
+
+    /// The server is ready for another statement.
+    fn end() {
+        state.withLock { $0.isRunning = false }
+    }
+
+    /// Waits until no request is on its way.
+    async fn settle() {
+        let request = state.withLock { (state: inout CancelState) in
+            let request = state.request
+            state.request = none
+            return request
+        }
+
+        await request?.value
+    }
+
+    /// Asks the server to stop the statement running, if one is. One still
+    /// running once `cancellationTimeout` is up, as the request or the
+    /// server's answer was lost, is ended by closing the connection.
+    fn cancel() {
+        state.withLock { (state: inout CancelState) in
+            if !state.isRunning || state.request != none {
+                return
+            }
+
+            let serial = state.serial
+            state.request = Task.detached { await self.request() }
+            _ = Task.detached {
+                try? await Task.sleep(for: self.settings.cancellationTimeout)
+                if self.state.withLock({ $0.isRunning && $0.serial == serial }) {
+                    self.socket.close()
+                }
+            }
+        }
+    }
+
+    async fn request() {
+        if key.isEmpty {
+            return
+        }
+
+        let timeout = settings.cancellationTimeout
+        guard let own = try? await WireSocket.connect(to: settings.endpoint, timeout: timeout) else {
+            return
+        }
+
+        let deadline = Deadline(after: timeout) { own.close() }
+        let session = PostgresSession(own, settings)
+        do {
+            try await session.secure(settings)
+            try await session.send([.CancelRequest(process: process, key: key)])
+
+            // Nothing comes but the end.
+            _ = try await session.receive()
+        } catch { }
+
+        _ = deadline.end()
+        own.close()
+    }
+}
+
+private struct CancelState {
+    var serial: Int = 0
+    var isRunning: Bool = false
+
+    /// The request made for the statement running, or for the last one.
+    var request: Task<()>? = none
+}

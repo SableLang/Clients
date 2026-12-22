@@ -1,0 +1,58 @@
+module Postgres
+
+import Sable.Concurrency
+import Sable.Time
+
+/// Something done once a time is up, unless what it is for ended before:
+/// a socket closed, on which what waits then throws.
+@immutable
+final class Deadline {
+    let state: Mutex<DeadlineState>
+    let timer: Task<()>?
+
+    init(after duration: Duration?, _ expire: @Sendable () -> ()) {
+        let state = Mutex<DeadlineState>(.Running)
+        self.state = state
+        timer = duration.map { duration in
+            // Not a child: cancelling what it is for is not its time's end.
+            Task.detached {
+                guard (try? await Task.sleep(for: duration)) != none else {
+                    return
+                }
+
+                let isLate = state.withLock { (state: inout DeadlineState) in
+                    if state == .Ended {
+                        return false
+                    }
+
+                    state = .Late
+                    return true
+                }
+
+                if isLate {
+                    expire()
+                }
+            }
+        }
+    }
+
+    /// Ended: whether it was in time.
+    fn end() -> Bool {
+        timer?.cancel()
+        return state.withLock { (state: inout DeadlineState) in
+            if state == .Late {
+                return false
+            }
+
+            state = .Ended
+            return true
+        }
+    }
+}
+
+@derive(Equatable)
+private enum DeadlineState: Sendable {
+    Running
+    Ended
+    Late
+}

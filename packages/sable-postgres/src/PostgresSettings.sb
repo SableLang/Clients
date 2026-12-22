@@ -53,6 +53,16 @@ public struct PostgresSettings: Sendable {
     /// How long until the connection is ready, all told; none to wait on.
     public var timeout: Duration? = .seconds(15)
 
+    /// How long a statement may take to stop once it is cancelled, before its
+    /// connection is closed.
+    public var cancellationTimeout: Duration = .seconds(2)
+
+    /// How many rows are asked for at a time in a transaction; none for all.
+    /// With it, rows closed early are not all read, and the server makes no
+    /// more of them; each fetch is a round trip, and PostgreSQL runs such a
+    /// query without parallel workers.
+    public var rowsPerFetch: Int? = none
+
     /// The longest message taken from the server, a row being one.
     public var maximumMessageByteCount: Int = 64 << 20
 
@@ -79,7 +89,7 @@ public struct PostgresSettings: Sendable {
     /// that could be of a password.
     public static fn parse(_ text: String) throws(DataError) -> PostgresSettings {
         if text.hasPrefix("postgresql:") || text.hasPrefix("postgres:") {
-            return try PostgresSettings(try keys(ofAddress: text))
+            return try PostgresSettings(try connectionString(ofAddress: text))
         }
 
         guard let settings = try? ConnectionString.parse(text) else {
@@ -134,6 +144,11 @@ public struct PostgresSettings: Sendable {
                 case "timeout" => {
                     let seconds = try PostgresSettings.whole(value, "Timeout", 0...86400)
                     timeout = seconds == 0 ? none : .seconds(seconds)
+                }
+                case "cancellationtimeout" => cancellationTimeout = .milliseconds(try PostgresSettings.whole(value, "Cancellation Timeout", 1...86_400_000))
+                case "fetchsize" => {
+                    let count = try PostgresSettings.whole(value, "Fetch Size", 0...1_000_000_000)
+                    rowsPerFetch = count == 0 ? none : count
                 }
                 case "sslmode"         => mode = try PostgresSettings.tlsMode(value)
                 case "rootcertificate" => roots = value
@@ -253,7 +268,13 @@ public struct PostgresSettings: Sendable {
         "sslcert": "SSL Certificate", "sslkey": "SSL Key", "channel_binding": "Channel Binding", "require_auth": "Require Auth",
     ]
 
-    static fn keys(ofAddress text: String) throws(DataError) -> ConnectionString {
+    /// The connection string of a `postgresql://` address, for a `DataSource`.
+    ///
+    /// ```sable
+    /// let settings = try! PostgresSettings.connectionString(ofAddress: "postgresql://app@db.example/parts?sslmode=require")
+    /// assert(settings.description() == "Host=db.example;Username=app;Database=parts;SSL Mode=require")
+    /// ```
+    public static fn connectionString(ofAddress text: String) throws(DataError) -> ConnectionString {
         guard let url = try? Url.parse(text), url.host != none, url.fragment == none else {
             throw DataError(.Usage, "the address is not of the form 'postgresql://user:password@host:port/database', what is special in a part of it being written as %XX")
         }

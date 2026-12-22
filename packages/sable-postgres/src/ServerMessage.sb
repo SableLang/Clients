@@ -74,14 +74,17 @@ public struct ServerMessage: Sendable {
     /// Whether it ended what was asked, and is no mere notice.
     public var isError: Bool => severity == "ERROR" || severity == "FATAL" || severity == "PANIC"
 
-    /// The error `Sable.Data` has for it, by its SQLSTATE. A server that is
-    /// starting up or shutting down, or has no connection left, is of the
-    /// kind `.Connection`, so that it is tried again.
+    /// The error `Sable.Data` has for it, by its SQLSTATE. Of the kind
+    /// `.Connection` is one that ends the session, or refuses it, whatever
+    /// its code, and no other: an `ERROR` leaves the session as it was.
     public var dataError: DataError {
         get {
             var error = DataError(sqlState: SqlState(code), message: message)
-            if ["57P01", "57P02", "57P03", "53300"].contains(code) {
+            if severity == "FATAL" || severity == "PANIC" || ["57P01", "57P02", "57P03", "53300"].contains(code) {
                 error.kind = .Connection
+            } else if severity == "ERROR" && error.kind == .Connection {
+                // 08P01: as many parameters as the statement does not have.
+                error.kind = code == "08P01" ? .Usage : .Other
             }
 
             return error

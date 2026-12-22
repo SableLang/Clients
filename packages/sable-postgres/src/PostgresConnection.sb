@@ -1,0 +1,264 @@
+module Postgres
+
+import Sable.Concurrency
+import Sable.Data
+import Sable.Transactions
+import Wire
+
+/// A PostgreSQL connection as `Sable.Data` drives it: open one with
+/// `PostgresDriver`, and use it through `Connection` or `DataSource`.
+///
+/// Parameters are `$1`, `$2` and so on, as PostgreSQL has them, their types
+/// found by the server; `$1::int8` says one where it cannot. Named ones are
+/// refused, as PostgreSQL has none and SQL is not rewritten here.
+///
+/// ```sable
+/// import Sable.Data
+///
+/// fn first(_ connection: Connection) async throws -> Int? {
+///     return try await connection.queryFirst(Int.self, "SELECT id FROM parts WHERE name = $1", [.Text("bolt")])
+/// }
+/// ```
+public final class PostgresConnection: DriverConnection {
+    let session: PostgresSession<PostgresSocket>
+    let settings: PostgresSettings
+    let canceller: StatementCanceller
+    var statementCount: Int = 0
+
+    init(_ session: PostgresSession<PostgresSocket>, _ settings: PostgresSettings) {
+        self.session = session
+        self.settings = settings
+        canceller = StatementCanceller(session, settings)
+    }
+
+    public var serverVersion: String => session.parameters["server_version"] ?? ""
+
+    // MARK: Statements
+
+    public async fn execute(_ statement: Statement) throws -> any DriverResult {
+        let bind = try PostgresConnection.bind(statement.parameters, to: "")
+        try await start([.Parse(name: "", sql: statement.sql, types: []), bind, .DescribePortal(""), fetch, .Sync], isCancellable: true)
+        let result = PostgresResult(self, [])
+        try await result.open(isDescribed: false)
+        return result
+    }
+
+    public async fn prepare(_ sql: String) throws -> any DriverStatement {
+        statementCount += 1
+        let name = "sable\(statementCount)"
+        let answer = try await finish([.Parse(name: name, sql: sql, types: []), .DescribeStatement(name), .Sync], isCancellable: true)
+        return PostgresStatement(self, name: name, parameterCount: answer.parameterCount, fields: answer.fields)
+    }
+
+    /// The rows asked for: all, or, in a transaction, which alone keeps a
+    /// portal from one message to the next, as many as the settings say.
+    var fetch: FrontendMessage {
+        get {
+            let count = session.status == .InTransaction ? settings.rowsPerFetch ?? 0 : 0
+            return .Execute(portal: "", maximumRowCount: I32(count))
+        }
+    }
+
+    static fn bind(_ parameters: Parameter[], to statement: String) throws(DataError) -> FrontendMessage {
+        if parameters.count > 65535 {
+            throw DataError(.Usage, "\(parameters.count) parameters, where PostgreSQL takes 65535")
+        }
+
+        var values: (U8[:]?)[] = []
+        values.reserveCapacity(parameters.count)
+        for parameter in parameters {
+            if let name = parameter.name {
+                throw DataError(.Usage, "the parameter '\(name)' has a name: PostgreSQL's are $1, $2 and so on, bound by their places")
+            }
+
+            values.append(TextFormat.encode(parameter.value).map { $0[0...] })
+        }
+
+        return .Bind(portal: "", statement: statement, formats: [], values: values, results: [])
+    }
+
+    // MARK: Transactions
+
+    public async fn begin(_ options: TransactionOptions) throws {
+        var sql = "BEGIN"
+        if let isolation = options.isolation {
+            sql = sql + " ISOLATION LEVEL " + match isolation {
+                case .Serializable    => "SERIALIZABLE"
+                case .RepeatableRead  => "REPEATABLE READ"
+                case .ReadCommitted   => "READ COMMITTED"
+                case .ReadUncommitted => "READ UNCOMMITTED"
+
+                // PostgreSQL's repeatable read is of a snapshot.
+                case .Snapshot => "REPEATABLE READ"
+            }
+        }
+
+        _ = try await run(options.readOnly ? sql + " READ ONLY" : sql, isCancellable: true)
+    }
+
+    public async fn commit() throws {
+        try await end("COMMIT")
+    }
+
+    public async fn rollback() throws {
+        _ = try await run("ROLLBACK", isCancellable: false)
+    }
+
+    public async fn prepareTransaction(_ id: String) throws {
+        try await end("PREPARE TRANSACTION \(try PostgresConnection.quoted(id))")
+    }
+
+    public async fn commitPrepared(_ id: String) throws {
+        _ = try await run("COMMIT PREPARED \(try PostgresConnection.quoted(id))", isCancellable: false)
+    }
+
+    public async fn rollbackPrepared(_ id: String) throws {
+        _ = try await run("ROLLBACK PREPARED \(try PostgresConnection.quoted(id))", isCancellable: false)
+    }
+
+    /// A transaction in which a statement failed is rolled back by its
+    /// COMMIT, which the server tells by its answer alone.
+    async fn end(_ sql: String) throws {
+        if try await run(sql, isCancellable: true) == "ROLLBACK" {
+            throw DataError(sqlState: .inFailedTransaction, message: "a statement of the transaction had failed: it was rolled back, not committed")
+        }
+    }
+
+    static fn quoted(_ text: String) throws(DataError) -> String {
+        if text.contains("\\") {
+            throw DataError(.Usage, "a transaction's id with a backslash")
+        }
+
+        return "'" + text.replacing("'", with: "''") + "'"
+    }
+
+    // MARK: The connection
+
+    public fn cancel() {
+        canceller.cancel()
+    }
+
+    public async fn ping() -> Bool {
+        let socket = session.transport
+        let deadline = Deadline(after: settings.timeout) { socket.close() }
+        let answer = try? await finish([.Sync], isCancellable: false)
+        return deadline.end() && answer != none
+    }
+
+    public async fn close() {
+        let socket = session.transport
+        let deadline = Deadline(after: settings.cancellationTimeout) { socket.close() }
+        await session.close()
+        _ = deadline.end()
+    }
+
+    // MARK: The exchange
+
+    /// Sends a statement's messages, once no cancel request is left that
+    /// could stop it.
+    async fn start(_ messages: FrontendMessage[], isCancellable: Bool) throws {
+        if messages.contains(where: { $0.hasZero }) {
+            throw DataError(.Usage, "a statement or a name with a zero in it")
+        }
+
+        await canceller.settle()
+        canceller.begin()
+
+        // Cancelled before, 'cancel' found nothing to stop; cancelled from
+        // here on, it finds the statement.
+        if isCancellable && Task.isCancelled {
+            canceller.end()
+            throw CancellationError()
+        }
+
+        try await send(messages)
+    }
+
+    async fn send(_ messages: FrontendMessage[]) throws(DataError) {
+        do {
+            try await session.send(messages)
+        } catch {
+            canceller.end()
+            throw error.dataError
+        }
+    }
+
+    /// The next message of the server's answer. An error is thrown once the
+    /// server is ready for another statement, and is of the kind
+    /// `.Connection` where it is not to be again.
+    async fn receive() throws(DataError) -> BackendMessage {
+        do {
+            let message = try await session.receive()
+            if case .ReadyForQuery(_) = message {
+                canceller.end()
+            }
+
+            guard case .Error(let error) = message else {
+                return message
+            }
+
+            throw await failure(error.dataError)
+        } catch let error as PostgresError {
+            canceller.end()
+            throw error.dataError
+        } catch let error as DataError {
+            throw error
+        }
+    }
+
+    async fn failure(_ given: DataError) -> DataError {
+        var error = given
+        while error.kind != .Connection {
+            guard let message = try? await session.receive() else {
+                error.kind = .Connection
+                break
+            }
+
+            if case .ReadyForQuery(_) = message {
+                break
+            }
+        }
+
+        canceller.end()
+        return error
+    }
+
+    /// The error of a server that broke the protocol, the connection closed,
+    /// as nothing more on it can be understood.
+    async fn lost(_ error: WireError) -> DataError {
+        canceller.end()
+        session.transport.close()
+        return PostgresError.Wire(error).dataError
+    }
+
+    /// Commands without parameters, by the simple protocol: the last one's
+    /// tag.
+    async fn run(_ sql: String, isCancellable: Bool) throws -> String {
+        return (try await finish([.Query(sql)], isCancellable: isCancellable)).tag
+    }
+
+    /// The messages sent, and their answer read to its end.
+    async fn finish(_ messages: FrontendMessage[], isCancellable: Bool) throws -> Answer {
+        try await start(messages, isCancellable: isCancellable)
+        var answer = Answer()
+        while true {
+            match try await receive() {
+                case .ReadyForQuery(_)                => return answer
+                case .CommandComplete(let tag)        => answer.tag = tag
+                case .ParameterDescription(let types) => answer.parameterCount = types.count
+                case .RowDescription(let fields)      => answer.fields = fields
+                case .ParseComplete                   => { }
+                case .CloseComplete                   => { }
+                case .NoData                          => { }
+                default                               => throw await lost(.Malformed(what: "a message that has no place in a command's answer"))
+            }
+        }
+    }
+}
+
+/// What the server answered to messages that give no rows.
+private struct Answer {
+    var tag: String = ""
+    var parameterCount: Int = 0
+    var fields: FieldDescription[] = []
+}

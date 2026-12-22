@@ -1,0 +1,111 @@
+module Postgres
+
+import Sable.IO
+import Wire
+
+/// A session's socket, which can be made steady: read and written to the
+/// end in a task that is cancelled too.
+///
+/// A plain socket throws at every read in such a task. A statement stopped
+/// midway is still to be read to its end, or the next would read its
+/// answers; the server is asked to stop it instead, which ends it soon.
+///
+/// ```sable
+/// fn opened(_ endpoint: WireEndpoint) async throws -> PostgresSocket {
+///     let socket = PostgresSocket(try await WireSocket.connect(to: endpoint))
+///     socket.makeSteady()
+///     return socket
+/// }
+/// ```
+@immutable
+public final class PostgresSocket: AsyncReader, AsyncWriter {
+    let socket: WireSocket
+    let isSteady: Atomic<Bool> = Atomic(false)
+
+    public init(_ socket: WireSocket) {
+        self.socket = socket
+    }
+
+    /// From now on a cancelled task reads and writes as any other does.
+    public fn makeSteady() {
+        isSteady.store(true)
+    }
+
+    // Sable has no way to wait in a cancelled task but in a task of its own
+    // (#88, a workaround until Rikarin/Sable#1666): a read makes one only once it
+    // was cancelled, by which no byte is lost. A write that is cancelled may
+    // have sent a part, and so is in one from the start.
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        do {
+            return try await socket.read(upTo: count)
+        } catch {
+            guard case .Cancelled = error, isSteady.load() else {
+                throw error
+            }
+        }
+
+        return try await readApart(upTo: count)
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        do {
+            return try await socket.read(into: &bytes)
+        } catch {
+            guard case .Cancelled = error, isSteady.load() else {
+                throw error
+            }
+        }
+
+        let got = try await readApart(upTo: bytes.count)
+        for i in 0..<got.count {
+            bytes[i] = got[i]
+        }
+
+        return got.count
+    }
+
+    async fn readApart(upTo count: Int) throws(IoError) -> U8[] {
+        let socket = self.socket
+        let (bytes, failure) = await Task.detached { () -> (U8[], IoError?) in
+            do {
+                return (try await socket.read(upTo: count), none)
+            } catch {
+                return ([], error)
+            }
+        }.value
+
+        if let failure {
+            throw failure
+        }
+
+        return bytes
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        if !isSteady.load() {
+            try await socket.write(bytes)
+            return
+        }
+
+        let socket = self.socket
+        let owned = bytes.toArray()
+        let failure = await Task.detached { () -> IoError? in
+            do {
+                try await socket.write(owned)
+                return none
+            } catch {
+                return error
+            }
+        }.value
+
+        if let failure {
+            throw failure
+        }
+    }
+
+    /// Closed both ways: a task waiting on it wakes and throws.
+    public fn close() {
+        socket.close()
+    }
+}

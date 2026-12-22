@@ -1,0 +1,61 @@
+module Postgres
+
+import Sable.Data
+import Wire
+
+/// PostgreSQL for `Sable.Data`. The connection string has Npgsql's keys,
+/// which `PostgresSettings` lists; that of a `postgresql://` address is
+/// `PostgresSettings.connectionString(ofAddress:)`.
+///
+/// A `DataSource` lends a connection with the session as the last borrower
+/// left it (#89): begin transactions by `transaction` or `begin` and not by
+/// SQL, and set what a session is to have in the connection string, or by
+/// `SET LOCAL`.
+///
+/// ```sable
+/// import Sable.Data
+///
+/// DataDrivers.register(PostgresDriver())
+///
+/// fn count(_ connectionString: String) async throws -> Int? {
+///     let source = DataSource(driver: DataDrivers.named("postgresql")!, connectionString: try ConnectionString.parse(connectionString))
+///     let counts = try await source.query(Int.self, "SELECT count(*) FROM parts")
+///     try await source.drain()
+///     return counts.first
+/// }
+/// ```
+public struct PostgresDriver: DataDriver {
+    let onNotice: @Sendable (ServerMessage) -> ()
+
+    /// The driver, which tells each notice of its servers to the closure.
+    public init(onNotice: @escaping @Sendable (ServerMessage) -> () = { _ in }) {
+        self.onNotice = onNotice
+    }
+
+    public var name: String => "postgresql"
+
+    public async fn connect(_ connectionString: ConnectionString) throws -> any DriverConnection {
+        var settings = try PostgresSettings(connectionString)
+        settings.onNotice = onNotice
+        return try await PostgresDriver.connect(settings)
+    }
+
+    /// A connection of settings no connection string has, for
+    /// `Connection(_:driverName:)`.
+    public static async fn connect(_ given: PostgresSettings) throws -> PostgresConnection {
+        // Read once, for a cancel request too.
+        var settings = given
+        settings.tls = given.tls ?? TlsSettings.standard(for: given.endpoint)
+        do {
+            let session = try await PostgresSession.connect(settings)
+            session.transport.makeSteady()
+            return PostgresConnection(session, settings)
+        } catch {
+            if case .Wire(.Io(.Cancelled)) = error {
+                throw CancellationError()
+            }
+
+            throw error.dataError
+        }
+    }
+}

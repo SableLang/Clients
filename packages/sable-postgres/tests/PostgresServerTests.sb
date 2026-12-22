@@ -3,6 +3,7 @@ module PostgresServerTests
 import ClientTesting
 import Postgres
 import Sable.Concurrency
+import Sable.Data
 import Sable.Net
 import Sable.Net.Tls
 import Sable.Testing
@@ -92,7 +93,7 @@ async fn login(_ settings: PostgresSettings) -> String {
 
 /// The letters of the messages up to the server being ready, and the rows'
 /// first values as text.
-async fn answer(_ session: PostgresSession<WireSocket>) throws -> (String[], String[]) {
+async fn answer(_ session: PostgresSession<PostgresSocket>) throws -> (String[], String[]) {
     var told: String[] = []
     var values: String[] = []
     while true {
@@ -228,12 +229,36 @@ async fn takesEveryMessage(_ server: TestServer) throws {
     await session.close()
 }
 
+/// A statement cancelled over TLS, by a request that goes over TLS too.
+async fn cancelsOverTls(_ server: TestServer, _ authority: TestAuthority) throws {
+    let secure = settings(server, "postgres", TlsSettings(.Verified, options: authority.clientOptions()))
+    let watcher = Connection(try await PostgresDriver.connect(secure), driverName: "postgresql")
+    let running = Task.spawn {
+        do {
+            let connection = Connection(try await PostgresDriver.connect(secure), driverName: "postgresql")
+            do {
+                _ = try await connection.execute("SELECT pg_sleep(600)")
+            } catch is CancellationError {
+                return connection.isOpen
+            }
+        } catch { }
+
+        return false
+    }
+
+    while try await watcher.queryFirst(Int.self, "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(600)' AND state = 'active'") == 0 { }
+    running.cancel()
+    expect(await running.value)
+    await watcher.close()
+}
+
 @test
 async fn aRealServer() throws {
     let authority = TestAuthority()
     let server = try await start(authority, script: users, isReady: takesLogins)
     try await logsInEachWay(server, authority)
     try await takesEveryMessage(server)
+    try await cancelsOverTls(server, authority)
     await server.stop()
 }
 

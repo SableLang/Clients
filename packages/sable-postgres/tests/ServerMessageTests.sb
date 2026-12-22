@@ -35,3 +35,10 @@ fn theCodeGivesTheKind(_ code: String, _ kind: DataErrorKind) {
     let error = ServerMessage([(0x43, code), (0x4D, "why"), (0x44, "a row's value")]).dataError
     expect(error.kind == kind && error.message == "why" && error.sqlState?.code == code)
 }
+
+/// An error that leaves the session as it was does not break the connection,
+/// and one that ends it does, whatever the codes.
+@test(arguments: [("ERROR", "08P01", DataErrorKind.Usage), ("ERROR", "08001", .Other), ("ERROR", "57014", .Cancelled), ("FATAL", "25P03", .Connection), ("PANIC", "XX000", .Connection)])
+fn theSeverityTellsWhetherTheSessionEnds(_ severity: String, _ code: String, _ kind: DataErrorKind) {
+    expect(ServerMessage([(0x56, severity), (0x43, code)]).dataError.kind == kind)
+}

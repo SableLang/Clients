@@ -1,0 +1,95 @@
+module Postgres
+
+import Sable.Data
+import Sable.Math
+import Sable.Text
+
+/// Values as PostgreSQL's text format has them, which the server reads by
+/// the type it finds a parameter to be of. Binary is planned in #12.
+package struct TextFormat {
+    /// The value as text; none for NULL.
+    package static fn encode(_ value: DataValue) -> U8[]? {
+        return match value {
+            case .Null             => none
+            case .Interval(let it) => "\(it.totalNanoseconds / 1000) microseconds".utf8Bytes()
+            default                => value.description().utf8Bytes()
+        }
+    }
+
+    /// The value of a column of the type. Types with no value of their own
+    /// here are their text.
+    package static fn decode(_ type: U32, _ bytes: U8[:]) throws(DataError) -> DataValue {
+        guard let text = try? String.fromUtf8(bytes) else {
+            throw DataError(.Data, "a value that is not in UTF-8: the session's client_encoding was changed")
+        }
+
+        let found: DataValue? = match type {
+            case 16   => .Bool(text == "t")
+            case 20   => (try? Int.parse(text)).map { .Int($0) }
+            case 21   => (try? Int.parse(text)).map { .Int($0) }
+            case 23   => (try? Int.parse(text)).map { .Int($0) }
+            case 26   => (try? Int.parse(text)).map { .Int($0) }
+            case 700  => float(text).map { .Float($0) }
+            case 701  => float(text).map { .Float($0) }
+            case 1700 => (try? Decimal.parse(text)).map { .Decimal($0) }
+            case 17   => hex(bytes).map { .Bytes($0) }
+            case 2950 => (try? UUID.parse(text)).map { .Uuid($0) }
+            default   => .Text(text)
+        }
+
+        guard let value = found else {
+            throw DataError(.Data, "a value of the type \(name(of: type) ?? "\(type)") that has no counterpart here")
+        }
+
+        return value
+    }
+
+    static fn float(_ text: String) -> F64? {
+        return match text {
+            case "NaN"       => .nan
+            case "Infinity"  => .infinity
+            case "-Infinity" => -F64.infinity
+            default          => try? F64.parse(text)
+        }
+    }
+
+    /// The bytes of `\x` and hexadecimal digits.
+    static fn hex(_ text: U8[:]) -> U8[]? {
+        if text.count % 2 != 0 || text.count < 2 || text[0] != 0x5C || text[1] != 0x78 {
+            return none
+        }
+
+        var bytes: U8[] = []
+        bytes.reserveCapacity(text.count / 2 - 1)
+        var i = 2
+        while i < text.count {
+            guard let high = digit(text[i]), let low = digit(text[i + 1]) else {
+                return none
+            }
+
+            bytes.append(high << 4 | low)
+            i += 2
+        }
+
+        return bytes
+    }
+
+    static fn digit(_ letter: U8) -> U8? {
+        if letter >= 0x30 && letter <= 0x39 {
+            return letter - 0x30
+        }
+
+        return letter >= 0x61 && letter <= 0x66 ? letter - 0x57 : none
+    }
+
+    /// The server's name for one of its own types.
+    static fn name(of type: U32) -> String? => names[type]
+
+    static let names: [U32: String] = [
+        16: "bool", 17: "bytea", 18: "char", 19: "name", 20: "int8", 21: "int2", 23: "int4", 25: "text", 26: "oid", 114: "json", 142: "xml",
+        600: "point", 650: "cidr", 700: "float4", 701: "float8", 790: "money", 829: "macaddr", 869: "inet", 1000: "_bool", 1005: "_int2",
+        1007: "_int4", 1009: "_text", 1016: "_int8", 1021: "_float4", 1022: "_float8", 1042: "bpchar", 1043: "varchar", 1082: "date",
+        1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval", 1231: "_numeric", 1266: "timetz", 1560: "bit", 1562: "varbit",
+        1700: "numeric", 2278: "void", 2950: "uuid", 2951: "_uuid", 3802: "jsonb",
+    ]
+}

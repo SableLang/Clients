@@ -27,11 +27,14 @@ public struct TlsSettings: Sendable {
 
     /// The mode, with the options given; with none, those of the library,
     /// which trust the system's certificates. They take a while to read, so
-    /// they are read only where the mode verifies the server.
+    /// they are read only where the mode verifies the server, and once: a
+    /// program sees a change to them when it is started again.
     public init(_ mode: TlsMode, options: TlsClientOptions? = none) {
         self.mode = mode
-        self.options = options ?? (mode.verifiesServer ? TlsClientOptions() : TlsClientOptions(trust: .Pinned([])))
+        self.options = options ?? (mode.verifiesServer ? TlsClientOptions(trust: TlsSettings.systemTrust) : TlsClientOptions(trust: .Pinned([])))
     }
+
+    static let systemTrust: TlsServerTrust = .system()
 
     /// What a connection to the endpoint uses if nothing is said:
     ///

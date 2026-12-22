@@ -1,0 +1,55 @@
+module TextFormatTests
+
+import Postgres
+import Sable.Data
+import Sable.Testing
+import Sable.Text
+
+fn decoded(_ type: U32, _ text: String) throws(DataError) -> DataValue {
+    let bytes = text.utf8Bytes()
+    return try TextFormat.decode(type, bytes[0...])
+}
+
+@test
+fn valuesAreReadByTheirTypes() throws {
+    expect(try decoded(16, "t") == .Bool(true) && try decoded(16, "f") == .Bool(false))
+    expect(try decoded(20, "-9223372036854775808") == .Int(Int.min) && try decoded(21, "7") == .Int(7))
+    expect(try decoded(23, "8") == .Int(8) && try decoded(26, "9") == .Int(9))
+    expect(try decoded(701, "1e+300") == .Float(1e300) && try decoded(700, "0.1") == .Float(0.1))
+    expect(try decoded(701, "Infinity") == .Float(F64.infinity) && try decoded(701, "-Infinity") == .Float(-F64.infinity))
+    expect(try decoded(1700, "12.340").description() == "12.340")
+    expect(try decoded(17, "\\x00fF".lowercased()) == .Bytes([0, 255]) && try decoded(17, "\\x") == .Bytes([]))
+    expect(try decoded(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").description() == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    expect(try decoded(25, "") == .Text("") && try decoded(99999, "any") == .Text("any"))
+    if case .Float(let value) = try decoded(701, "NaN") {
+        expect(value != value)
+    }
+}
+
+@test(arguments: [(20, "x"), (1700, "NaN"), (17, "a\\000"), (17, "\\x0"), (17, "\\xgg"), (2950, "x"), (701, "x")])
+fn whatHasNoValueIsAnError(_ type: Int, _ text: String) {
+    do {
+        _ = try decoded(U32(type), text)
+        fail("\(text) was read")
+    } catch {
+        expect(error.kind == .Data && !error.message.contains(text))
+    }
+}
+
+@test
+fn textNotInUtf8IsAnError() {
+    let bytes: U8[] = [0xFF]
+    do {
+        _ = try TextFormat.decode(25, bytes[0...])
+        fail("it was read")
+    } catch {
+        expect(error.kind == .Data)
+    }
+}
+
+@test
+fn valuesAreWrittenAsTheServerReadsThem() {
+    expect(TextFormat.encode(.Null) == none)
+    expect(TextFormat.encode(.Bytes([1, 255])) == "\\x01ff".utf8Bytes())
+    expect(TextFormat.encode(.Interval(.milliseconds(-1500))) == "-1500000 microseconds".utf8Bytes())
+}

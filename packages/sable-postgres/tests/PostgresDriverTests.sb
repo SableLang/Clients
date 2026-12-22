@@ -1,0 +1,428 @@
+module PostgresDriverTests
+
+import ClientTesting
+import Postgres
+import Sable.Concurrency
+import Sable.Data
+import Sable.IO
+import Sable.Math
+import Sable.Net
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Transactions
+import Wire
+
+// The driver through Sable.Data, against a real PostgreSQL.
+
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    var startup = ByteBuffer(endian: .Big)
+    FrontendMessage.Startup([("user", "postgres")]).encode(into: &startup)
+    try await connection.write(startup.bytes)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+async fn start() throws -> TestServer {
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = ["POSTGRES_PASSWORD": "pencil"]
+    image.arguments = ["postgres", "-c", "max_prepared_transactions=10", "-c", "fsync=off"]
+    return try await .start(image, isReady: takesLogins)
+}
+
+fn connectionString(_ server: TestServer, _ more: String = "") throws -> ConnectionString {
+    return try .parse("Host=127.0.0.1;Port=\(server.address.port);Username=postgres;Password=pencil;\(more)")
+}
+
+async fn open(_ server: TestServer, _ more: String = "") throws -> Connection {
+    return try await .open(PostgresDriver(), try connectionString(server, more))
+}
+
+/// The error the work ends with, which it must.
+async fn failure(_ work: async () throws -> ()) -> DataError {
+    do {
+        try await work()
+    } catch {
+        if let error = error as? DataError {
+            return error
+        }
+
+        return DataError(.Other, "\(error)")
+    }
+
+    return DataError(.Other, "no error")
+}
+
+/// Whether the connection runs a statement, and its answer is that one's.
+async fn works(_ connection: Connection) throws -> Bool {
+    return try await connection.queryFirst(Int.self, "SELECT 41 + 1") == 42
+}
+
+@test
+async fn statements() throws {
+    let server = try await start()
+    let connection = try await open(server)
+    expect(connection.driverName == "postgresql" && connection.serverVersion.hasPrefix("19"))
+
+    // Values there and back.
+    let rows = try await connection.query(
+        "SELECT $1::bool AS a, $2::int8 AS b, $3::float8 AS c, $4::numeric AS d, $5::text AS e, $6::bytea AS f, $7::uuid AS g, $8::text AS h, $9::interval = '1.5 seconds' AS i, $10::timestamptz = '2026-12-22T19:00:00Z' AS j",
+        [
+            .Bool(true), .Int(-7), .Float(0.5), .Decimal(try Decimal.parse("1.50")), .Text("é'\\"), .Bytes([0, 255]),
+            .Uuid(try UUID.parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")), .Null, .Interval(.milliseconds(1500)),
+            .Timestamp(UtcDateTime.of(year: 2026, month: 12, day: 22, hour: 19, minute: 0, second: 0)!),
+        ]
+    )
+    assertEqual(rows.columns.map { $0.typeName }, ["bool", "int8", "float8", "numeric", "text", "bytea", "uuid", "text", "bool", "bool"])
+    let row = (try await rows.next())!
+    expect(try row.get(Bool.self, "a") && try row.get(Int.self, "b") == -7 && try row.get(F64.self, "c") == 0.5)
+    expect(try row.get(String.self, "e") == "é'\\" && try row.get(String?.self, "h") == none)
+    expect(try row.get(Bool.self, "i") && try row.get(Bool.self, "j"))
+    expect(try await rows.next() == none && !connection.isReading)
+
+    // What was changed.
+    expect(try await connection.execute("CREATE TABLE parts (id int PRIMARY KEY, name text)") == -1)
+    expect(try await connection.execute("INSERT INTO parts VALUES ($1, $2), ($3, $4)", [.Int(1), .Text("bolt"), .Int(2), .Null]) == 2)
+    expect(try await connection.execute("UPDATE parts SET name = 'nut' WHERE id = $1", [.Int(2)]) == 1)
+    expect(try await connection.execute("DELETE FROM parts WHERE id = 9") == 0)
+    expect(try await connection.execute("") == -1 && try await connection.execute("SELECT 1") == -1)
+    expect(try await connection.executeBatch([Statement("DELETE FROM parts WHERE id = $1", [.Int(2)]), Statement("SELECT 1"), Statement("INSERT INTO parts VALUES (3, 'x')")]) == [1, -1, 1])
+
+    // Rows of a change closed early: all of it is done.
+    let returned = try await connection.query("INSERT INTO parts SELECT n, 'many' FROM generate_series(10, 5009) n RETURNING id")
+    _ = try await returned.next()
+    try await returned.close()
+    expect(returned.rowsAffected == 5000)
+    expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM parts WHERE name = 'many'") == 5000)
+
+    // Errors, after each of which the connection goes on.
+    let duplicate = await failure { _ = try await connection.execute("INSERT INTO parts VALUES (1, 'again')") }
+    expect(duplicate.kind == .Constraint && duplicate.sqlState == .uniqueViolation)
+    expect((await failure { _ = try await connection.execute("SELEC 1") }).kind == .Syntax)
+    expect((await failure { _ = try await connection.execute("SELECT $1::int", [.Text("x")]) }).kind == .Data)
+    expect((await failure { _ = try await connection.execute("SELECT $1::int") }).kind == .Usage)
+    expect((await failure { _ = try await connection.execute(Statement("SELECT 1", named: [Parameter("id", .Int(1))])) }).message.contains("'id' has a name"))
+    expect((await failure { _ = try await connection.execute("SELECT 1\0; DROP TABLE parts") }).kind == .Usage)
+    expect((await failure { _ = try await connection.execute("SELECT 1", DataValue[](repeating: .Null, count: 65536)) }).kind == .Usage)
+    expect((await failure { _ = try await connection.execute("COPY parts FROM STDIN") }).message.contains("COPY FROM"))
+    expect((await failure { _ = try await connection.execute("COPY parts TO STDOUT") }).message.contains("COPY TO"))
+    expect(try await works(connection))
+
+    // An error among the rows comes after those before it.
+    let part = try await connection.query("SELECT 100 / (1000 - n) FROM generate_series(1, 2000) n")
+    var count = 0
+    let midway = await failure {
+        while (try await part.next()) != none {
+            count += 1
+        }
+    }
+
+    expect(midway.sqlState == .divisionByZero && count == 999)
+    expect(try await works(connection) && connection.isOpen)
+
+    // Prepared.
+    let find = try await connection.prepare("SELECT name FROM parts WHERE id = $1")
+    for (id, name) in [(1, "bolt"), (3, "x"), (1, "bolt")] {
+        expect(try await find.query([.Int(id)]).decode(String.self) == [name])
+    }
+
+    expect((await failure { _ = try await find.execute([]) }).kind == .Usage)
+    let change = try await connection.prepare("UPDATE parts SET name = $2 WHERE id = $1")
+    expect(try await change.execute([.Int(1), .Text("screw")]) == 1)
+    expect((await failure { _ = try await connection.prepare("SELECT * FROM nowhere") }).sqlState == .undefinedTable)
+    await find.close()
+    await change.close()
+    expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM pg_prepared_statements WHERE name <> ''") == 0)
+
+    expect(await connection.ping())
+    await connection.close()
+    expect(!connection.isOpen)
+    expect((await failure { _ = try await open(server, "Database=nowhere") }).kind == .Connection)
+    await server.stop()
+}
+
+@test
+async fn transactions() throws {
+    let server = try await start()
+    let connection = try await open(server, "Fetch Size=10")
+    let other = try await open(server)
+    _ = try await connection.execute("CREATE TABLE t (n int UNIQUE DEFERRABLE INITIALLY DEFERRED); ".trimmingSuffix("; ").toString())
+    let count = "SELECT count(*) FROM t"
+
+    try await connection.transaction { transaction in
+        _ = try await connection.execute("INSERT INTO t VALUES (1)")
+        expect(try await other.queryFirst(Int.self, count) == 0)
+        try await transaction.savepoint("a")
+        _ = try await connection.execute("INSERT INTO t VALUES (2)")
+        try await transaction.rollback(toSavepoint: "a")
+        try await transaction.release(savepoint: "a")
+    }
+
+    expect(try await other.queryFirst(Int.self, count) == 1)
+
+    let undone = try await connection.begin()
+    _ = try await connection.execute("INSERT INTO t VALUES (3)")
+    try await undone.rollback()
+    expect(try await other.queryFirst(Int.self, count) == 1)
+
+    for (level, name) in [
+        (IsolationLevel.Serializable, "serializable"), (.RepeatableRead, "repeatable read"), (.ReadCommitted, "read committed"), (.ReadUncommitted, "read uncommitted"),
+        (.Snapshot, "repeatable read"),
+    ] {
+        try await connection.transaction(TransactionOptions(isolation: level, readOnly: true)) { _ in
+            expect(try await connection.queryFirst(String.self, "SHOW transaction_isolation") == name)
+            expect(try await connection.queryFirst(String.self, "SHOW transaction_read_only") == "on")
+        }
+    }
+
+    // A COMMIT that rolls back is no success.
+    let failed = try await connection.begin()
+    _ = try await connection.execute("INSERT INTO t VALUES (4)")
+    _ = await failure { _ = try await connection.execute("SELECT 1/0") }
+    expect((await failure { try await failed.commit() }).sqlState == .inFailedTransaction)
+    let deferred = try await connection.begin()
+    _ = try await connection.execute("INSERT INTO t VALUES (1)")
+    expect((await failure { try await deferred.commit() }).sqlState == .uniqueViolation)
+    expect(try await connection.queryFirst(Int.self, count) == 1)
+
+    // Rows fetched a few at a time, all of them; or closed, and the rest
+    // never made.
+    _ = try await connection.execute("CREATE SEQUENCE made")
+    try await connection.transaction { _ in
+        expect(try await connection.query(Int.self, "SELECT n FROM generate_series(1, 25) n") == (1...25).map { $0 })
+        expect(try await connection.query(Int.self, "SELECT n FROM generate_series(1, 20) n").count == 20)
+        let rows = try await connection.query("SELECT nextval('made') FROM generate_series(1, 100000)")
+        for _ in 0..<15 {
+            _ = try await rows.next()
+        }
+
+        try await rows.close()
+        let waiting = try await connection.query("SELECT nextval('made') FROM generate_series(1, 100000)")
+        for _ in 0..<10 {
+            _ = try await waiting.next()
+        }
+
+        try await waiting.close()
+    }
+
+    expect((try await connection.queryFirst(Int.self, "SELECT last_value FROM made"))! <= 40)
+
+    // Over two connections: both or neither.
+    try await Transaction.scope {
+        _ = try await connection.execute("INSERT INTO t VALUES (10)")
+        _ = try await other.execute("INSERT INTO t VALUES (11)")
+    }
+
+    expect(try await connection.queryFirst(Int.self, count) == 3)
+    _ = await failure {
+        try await Transaction.scope {
+            _ = try await connection.execute("INSERT INTO t VALUES (12)")
+            _ = try await other.execute("INSERT INTO t VALUES (10)")
+        }
+    }
+
+    expect(try await connection.queryFirst(Int.self, count) == 3 && try await other.queryFirst(Int.self, count) == 3)
+    expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM pg_prepared_xacts") == 0)
+
+    // The phases by themselves, as Sable.Data asks for them.
+    let link = try await PostgresDriver.connect(try PostgresSettings(try connectionString(server)))
+    try await link.begin(TransactionOptions())
+    try await link.execute(Statement("INSERT INTO t VALUES (20)")).close()
+    try await link.prepareTransaction("it's")
+    expect(try await connection.query(String.self, "SELECT gid FROM pg_prepared_xacts") == ["it's"])
+    try await link.commitPrepared("it's")
+    try await link.begin(TransactionOptions())
+    try await link.execute(Statement("INSERT INTO t VALUES (21)")).close()
+    try await link.prepareTransaction("b")
+    try await link.rollbackPrepared("b")
+    expect(try await connection.queryFirst(Int.self, count) == 4)
+    expect((await failure { try await link.commitPrepared("b\\") }).kind == .Usage)
+    expect((await failure { try await link.commitPrepared("none") }).kind == .Syntax)
+    await link.close()
+
+    await connection.close()
+    await other.close()
+    await server.stop()
+}
+
+/// Whether the task, cancelled, ended by that.
+async fn wasCancelled(_ task: Task<String>) -> Bool {
+    task.cancel()
+    return await task.value == "cancelled"
+}
+
+@test
+async fn cancellingAndLosing() throws {
+    let server = try await start()
+    let watcher = try await open(server)
+    let running = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1 AND pid <> pg_backend_pid()"
+    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server), options: PoolOptions(maximumCount: 1))
+    let backend = "SELECT pg_backend_pid()"
+    let first = try await source.query(Int.self, backend)
+
+    // A statement cancelled as it runs stops on the server, and the
+    // connection goes on.
+    let sleeping = Task.spawn {
+        do {
+            _ = try await source.execute("SELECT pg_sleep(600)")
+            return "ended"
+        } catch {
+            return error is CancellationError ? "cancelled" : "\(error)"
+        }
+    }
+
+    while try await watcher.queryFirst(Int.self, running, [.Text("%pg_sleep(600)%")]) == 0 { }
+    expect(await wasCancelled(sleeping))
+    expect(try await watcher.queryFirst(Int.self, running, [.Text("%pg_sleep(600)%")]) == 0)
+    expect(try await source.query(Int.self, backend) == first)
+
+    // Cancelled among the rows, in a transaction, which is rolled back in
+    // the cancelled task.
+    let begun = Oneshot<Bool>()
+    let reading = Task.spawn {
+        do {
+            try await source.transaction { transaction in
+                let rows = try await transaction.connection.query("SELECT generate_series(1, 2000000000)")
+                _ = try await rows.next()
+                begun.send(true)
+                while (try await rows.next()) != none { }
+            }
+
+            return "ended"
+        } catch {
+            return error is CancellationError ? "cancelled" : "\(error)"
+        }
+    }
+
+    _ = await begun.receive()
+    expect(await wasCancelled(reading))
+    expect(try await source.query(Int.self, "SELECT 1") == [1])
+
+    // Cancelled at any moment, about when the statement ends by itself: the
+    // one after is never the one stopped.
+    let survivor = try await source.query(Int.self, backend)
+    for turn in 0..<150 {
+        let short = Task.spawn {
+            _ = try? await source.execute("SELECT pg_sleep(0.001)")
+            return ""
+        }
+
+        try await Task.sleep(for: .microseconds(turn * 20))
+        short.cancel()
+        _ = await short.value
+        expect(try await source.query(Int.self, backend) == survivor)
+    }
+
+    // Rows let go of before their end.
+    try await source.withConnection { connection in
+        let rows = try await connection.query("SELECT n FROM generate_series(1, 5000) n")
+        _ = try await rows.next()
+    }
+
+    expect(try await source.query(Int.self, "SELECT 7") == [7])
+
+    // A connection lost: as it runs a statement, among rows, and while no
+    // one uses it.
+    let pid = (try await source.query(Int.self, backend))[0]
+    let ending = Task.spawn {
+        do {
+            _ = try await source.execute("SELECT pg_sleep(601)")
+            return "ended"
+        } catch let error as DataError {
+            return "\(error.kind)"
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    while try await watcher.queryFirst(Int.self, running, [.Text("%pg_sleep(601)%")]) == 0 { }
+    _ = try await watcher.execute("SELECT pg_terminate_backend($1)", [.Int(pid)])
+    expect((await ending.value).contains("Connection"))
+    expect(try await source.query(Int.self, "SELECT 8") == [8] && source.count == 1)
+
+    try await source.withConnection { connection in
+        let own = (try await connection.queryFirst(Int.self, backend))!
+        let rows = try await connection.query("SELECT generate_series(1, 2000000000)")
+        _ = try await rows.next()
+        _ = try await watcher.execute("SELECT pg_terminate_backend($1)", [.Int(own)])
+        let lost = await failure {
+            while (try await rows.next()) != none { }
+        }
+
+        expect(lost.kind == .Connection && lost.isTransient && !connection.isOpen)
+    }
+
+    expect(try await source.query(Int.self, "SELECT 9") == [9])
+
+    let idle = try await open(server)
+    let own = (try await idle.queryFirst(Int.self, backend))!
+    _ = try await watcher.execute("SELECT pg_terminate_backend($1, 5000)", [.Int(own)])
+    expect(!(await idle.ping()) && !idle.isOpen)
+    await idle.close()
+
+    try await source.drain()
+    await watcher.close()
+    await server.stop()
+}
+
+/// Lets a client in, takes its statement, and answers nothing more; nor to
+/// the cancel request, which it gives.
+async fn stall(_ listener: TcpListener, _ taken: Oneshot<Bool>) throws -> U8[] {
+    let session = try await listener.accept()
+    _ = try await session.read(upTo: 4096)
+    try await session.write([0x52, 0, 0, 0, 8, 0, 0, 0, 0, 0x4B, 0, 0, 0, 12, 0, 0, 0, 7, 1, 2, 3, 4, 0x5A, 0, 0, 0, 5, 0x49])
+    _ = try await session.read(upTo: 4096)
+    taken.send(true)
+    let request = try await listener.accept()
+    let bytes = try await request.read(upTo: 64)
+    _ = try await session.readAll()
+    return bytes
+}
+
+/// A server that does not stop a statement loses the connection, and the
+/// task its wait.
+@test
+async fn aServerThatDoesNotStopIsLeft() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let taken = Oneshot<Bool>()
+    let server = Task.spawn { try? await stall(listener, taken) }
+    let settings = try ConnectionString.parse("Host=127.0.0.1;Port=\(listener.port);Username=app;SSL Mode=Disable;Cancellation Timeout=50")
+    let running = Task.spawn {
+        do {
+            _ = try await Connection.open(PostgresDriver(), settings).execute("SELECT 1")
+            return "ended"
+        } catch {
+            return error is CancellationError ? "cancelled" : "\(error)"
+        }
+    }
+
+    _ = await taken.receive()
+    expect(await wasCancelled(running))
+    assertEqual(await server.value ?? [], [0, 0, 0, 16, 4, 0xD2, 0x16, 0x2E, 0, 0, 0, 7, 1, 2, 3, 4])
+}
+
+/// A cancelled task opens no connection.
+@test
+async fn aCancelledLoginLeavesNoConnection() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let settings = try ConnectionString.parse("Host=127.0.0.1;Port=\(listener.port);Username=app;SSL Mode=Disable")
+    let opening = Task.spawn {
+        do {
+            _ = try await PostgresDriver().connect(settings)
+            return "ended"
+        } catch {
+            return error is CancellationError ? "cancelled" : "\(error)"
+        }
+    }
+
+    let session = try await listener.accept()
+    _ = try await session.read(upTo: 4096)
+    expect(await wasCancelled(opening))
+    expect(try await session.readAll().isEmpty)
+}
+
+@test
+fn isFoundByItsName() {
+    DataDrivers.register(PostgresDriver())
+    expect(DataDrivers.named("PostgreSQL")?.name == "postgresql")
+}

@@ -1,0 +1,177 @@
+module Postgres
+
+import Sable.Data
+
+/// What a statement gave: its rows as they come off the wire, then how many
+/// it changed.
+///
+/// Rows not read are read past by `close`, all of them, unless the settings
+/// have a `rowsPerFetch` and the statement runs in a transaction: the server
+/// then waits after so many, and the rest are never made.
+final class PostgresResult: DriverResult {
+    let connection: PostgresConnection
+    var fields: FieldDescription[]
+    var stage: ResultStage = .Reading
+    var count: Int = -1
+
+    /// Why what the server did is an error here all the same.
+    var refusal: DataError? = none
+
+    init(_ connection: PostgresConnection, _ fields: FieldDescription[]) {
+        self.connection = connection
+        self.fields = fields
+    }
+
+    var columns: Column[] => fields.map { Column($0.name, typeName: TextFormat.name(of: $0.dataType) ?? "") }
+
+    var rowsAffected: Int => count
+
+    /// The answers read to where rows begin: to the end, if none do, so that
+    /// a statement without rows has succeeded once this returns.
+    async fn open(isDescribed: Bool) throws {
+        while true {
+            match try await receive() {
+                case .ParseComplete => { }
+                case .BindComplete => {
+                    if isDescribed {
+                        if fields.isEmpty {
+                            try await close()
+                        }
+
+                        return
+                    }
+                }
+                case .RowDescription(let columns) => {
+                    fields = columns
+                    return
+                }
+                case .NoData => {
+                    try await close()
+                    return
+                }
+                default => throw await connection.lost(.Malformed(what: "a message that has no place before a statement's rows"))
+            }
+        }
+    }
+
+    async fn next() throws -> DataValue[]? {
+        while true {
+            if stage == .Ended {
+                return none
+            }
+
+            if stage == .Suspended {
+                stage = .Reading
+                try await connection.start([connection.fetch, .Sync], isCancellable: true)
+            }
+
+            if let row = try await step() {
+                if row.count != fields.count {
+                    throw await connection.lost(.Malformed(what: "a row of \(row.count) values for \(fields.count) columns"))
+                }
+
+                var values: DataValue[] = []
+                values.reserveCapacity(row.count)
+                for i in 0..<row.count {
+                    values.append(match row[i] {
+                        case .Some(let bytes) => try TextFormat.decode(fields[i].dataType, bytes)
+                        case .None            => .Null
+                    })
+                }
+
+                return values
+            }
+        }
+    }
+
+    async fn close() throws {
+        if stage == .Suspended {
+            stage = .Reading
+            try await connection.start([.ClosePortal(""), .Sync], isCancellable: false)
+        }
+
+        while stage == .Reading {
+            _ = try await step()
+        }
+
+        // Of a portal closed, or suspended while it was read past.
+        if stage == .Suspended {
+            try await close()
+        }
+    }
+
+    /// The next row, or what is after the rows taken.
+    async fn step() throws -> (U8[:]?)[]? {
+        match try await receive() {
+            case .DataRow(let row)         => return row
+            case .CommandComplete(let tag) => count = PostgresResult.changed(by: tag)
+            case .PortalSuspended => {
+                try await ready()
+                stage = .Suspended
+            }
+            case .ReadyForQuery(_) => {
+                stage = .Ended
+                if let refusal {
+                    throw refusal
+                }
+            }
+            case .EmptyQueryResponse    => { }
+            case .CloseComplete         => { }
+            case .CopyData(_)           => { }
+            case .CopyDone              => { }
+            case .CopyOutResponse(_, _) => refusal = DataError(.Usage, "COPY TO STDOUT is not a statement with rows")
+            case .CopyInResponse(_, _) => {
+                refusal = DataError(.Usage, "COPY FROM STDIN has nothing to read here")
+
+                // The server passed over the Sync sent with the statement.
+                try await connection.send([.CopyFail(reason: "not supported"), .Sync])
+            }
+            default => throw await connection.lost(.Malformed(what: "a message that has no place in a statement's answer"))
+        }
+
+        return none
+    }
+
+    async fn ready() throws {
+        guard case .ReadyForQuery(_) = try await receive() else {
+            throw await connection.lost(.Malformed(what: "no end of a statement's answer"))
+        }
+    }
+
+    /// The next message; an error thrown once the server is ready again.
+    async fn receive() throws(DataError) -> BackendMessage {
+        do {
+            return try await connection.receive()
+        } catch {
+            stage = .Ended
+            if let refusal, error.kind != .Connection {
+                throw refusal
+            }
+
+            throw error
+        }
+    }
+
+    /// How many rows the command says it changed; -1 for one that changes
+    /// none, a SELECT too.
+    static fn changed(by tag: String) -> Int {
+        let words = tag.split(" ")
+        guard ["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"].contains(words[0].toString()) else {
+            return -1
+        }
+
+        return (try? Int.parse(words[words.count - 1])) ?? -1
+    }
+}
+
+@derive(Equatable)
+private enum ResultStage {
+    /// The server's answer is not read to its end.
+    Reading
+
+    /// The server waits with more rows, in a portal.
+    Suspended
+
+    /// The server is ready, or the connection lost.
+    Ended
+}

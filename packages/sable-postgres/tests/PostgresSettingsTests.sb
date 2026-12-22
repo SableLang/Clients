@@ -22,13 +22,13 @@ fn refusal(_ text: String) -> String {
 @test
 fn everyKeyIsRead() throws {
     let settings = try PostgresSettings.parse(
-        "Host=db.example;Port=5433;Username=app;Password='a;b';Database=parts;Application Name=tests;Search Path=one,two;Timezone=UTC;Options=-c a=b;Timeout=3;SSL Mode=Require;SSL Negotiation=Direct;Channel Binding=Require;Require Auth=ScramSHA256, MD5;Maximum Pool Size=5"
+        "Host=db.example;Port=5433;Username=app;Password='a;b';Database=parts;Application Name=tests;Search Path=one,two;Timezone=UTC;Options=-c a=b;Timeout=3;SSL Mode=Require;SSL Negotiation=Direct;Channel Binding=Require;Require Auth=ScramSHA256, MD5;Maximum Pool Size=5;Cancellation Timeout=500;Fetch Size=100"
     )
     expect(settings.host == "db.example" && settings.port == 5433 && settings.userName == "app" && settings.password == "a;b")
     expect(settings.database == "parts" && settings.applicationName == "tests" && settings.timeout == .seconds(3))
     expect(settings.parameters["search_path"] == "one,two" && settings.parameters["TimeZone"] == "UTC" && settings.parameters["options"] == "-c a=b")
     expect(settings.tls?.mode == .Required && settings.tlsNegotiation == .Direct && settings.channelBinding == .Required)
-    expect(settings.authentication == [.ScramSha256, .Md5])
+    expect(settings.authentication == [.ScramSha256, .Md5] && settings.cancellationTimeout == .milliseconds(500) && settings.rowsPerFetch == 100)
 }
 
 @test
@@ -65,7 +65,7 @@ fn theModeOfTlsIsRead(_ text: String, _ mode: TlsMode) throws {
 fn whatIsWrongIsSaid() {
     for (text, expected) in [
         ("Username=u", "no Host"), ("Host=h", "no Username"), ("Host=h;Username=u;Port=0", "Port"), ("Host=h;Username=u;Port=x", "Port"),
-        ("Host=h;Username=u;Timeout=-1", "Timeout"), ("Host=h;Username=u;SSL Mode=Allow", "SSL Mode"), ("Host=h;Username=u;SSL Mode=VerifyCA", "SSL Mode"),
+        ("Host=h;Username=u;Timeout=-1", "Timeout"), ("Host=h;Username=u;Cancellation Timeout=0", "Cancellation Timeout"), ("Host=h;Username=u;Fetch Size=x", "Fetch Size"), ("Host=h;Username=u;SSL Mode=Allow", "SSL Mode"), ("Host=h;Username=u;SSL Mode=VerifyCA", "SSL Mode"),
         ("Host=h;Username=u;SSL Negotiation=x", "SSL Negotiation"), ("Host=h;Username=u;Channel Binding=x", "Channel Binding"),
         ("Host=h;Username=u;Require Auth=gss", "Require Auth"), ("Host=localhost;Username=u;SSL Negotiation=Direct", "needs SSL Mode"),
         ("Host=h;Username=u;Kerberos=x", "after 'Username'"), ("Host", "key=value"), ("postgresql://u@a,b/x", "several hosts"),

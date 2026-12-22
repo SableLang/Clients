@@ -1,6 +1,5 @@
 module Postgres
 
-import Sable.Concurrency
 import Sable.Crypto
 import Sable.IO
 import Sable.Text
@@ -11,7 +10,7 @@ import Wire.Sasl
 /// A session with a server, logged in and ready for a statement: messages
 /// sent and received, and what the server says of itself on the way.
 ///
-/// It is over any stream, a `WireSocket` in a program and a scripted peer in
+/// It is over any stream, a `PostgresSocket` in a program and a scripted peer in
 /// a test. One task uses it at a time.
 ///
 /// ```sable
@@ -351,10 +350,10 @@ public final class PostgresSession<S: AsyncReader & AsyncWriter> {
     }
 }
 
-extension PostgresSession where S == WireSocket {
+extension PostgresSession where S == PostgresSocket {
     /// A session with the server the settings say, ready within their
     /// timeout, or none and the socket closed.
-    public static async fn connect(_ settings: PostgresSettings) throws(PostgresError) -> PostgresSession<WireSocket> {
+    public static async fn connect(_ settings: PostgresSettings) throws(PostgresError) -> PostgresSession<PostgresSocket> {
         let began = MonotonicClock().now()
         var opened: WireSocket? = none
         do {
@@ -367,59 +366,22 @@ extension PostgresSession where S == WireSocket {
             throw .Wire(error)
         }
 
-        let socket = opened!
-
-        // The time being up closes the socket, on which what waits throws.
-        let ending = Mutex<LoginEnding>(.Open)
-        var timer: Task<()>? = none
-        if let timeout = settings.timeout {
-            let left = timeout - (MonotonicClock().now() - began)
-            timer = Task.spawn {
-                try? await Task.sleep(for: left)
-                let isLate = ending.withLock { (ending: inout LoginEnding) in
-                    if ending == .Open {
-                        ending = .Late
-                        return true
-                    }
-
-                    return false
-                }
-
-                if isLate {
-                    socket.close()
-                }
-            }
-        }
-
-        defer {
-            timer?.cancel()
-        }
-
+        let socket = PostgresSocket(opened!)
+        let left = settings.timeout.map { $0 - (MonotonicClock().now() - began) }
+        let deadline = Deadline(after: left) { socket.close() }
         do {
             let session = try await PostgresSession.begin(over: socket, settings)
-            if PostgresSession.end(ending) {
+            if deadline.end() {
                 return session
             }
         } catch {
             socket.close()
-            if PostgresSession.end(ending) {
+            if deadline.end() {
                 throw error
             }
         }
 
         throw .TimedOut
-    }
-
-    /// Whether the login ended before its time was up.
-    static fn end(_ ending: Mutex<LoginEnding>) -> Bool {
-        return ending.withLock { (ending: inout LoginEnding) in
-            if ending == .Late {
-                return false
-            }
-
-            ending = .Done
-            return true
-        }
     }
 
     /// The server told goodbye, if it still listens, and the socket closed.
@@ -428,12 +390,4 @@ extension PostgresSession where S == WireSocket {
         try? await connection.finishTls()
         transport.close()
     }
-}
-
-/// How a login ended: by itself, or by its time.
-@derive(Equatable)
-private enum LoginEnding: Sendable {
-    Open
-    Done
-    Late
 }
