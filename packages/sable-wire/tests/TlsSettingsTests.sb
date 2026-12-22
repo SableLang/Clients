@@ -1,0 +1,12 @@
+module TlsSettingsTests
+
+import Sable.Testing
+import Wire
+
+@test
+fn aHostThatIsNotLocalIsVerified() {
+    expect(TlsSettings.standard(for: .Tcp(host: "db.example", port: 1)).mode == .Verified)
+    expect(TlsSettings.standard(for: .Tcp(host: "10.0.0.1", port: 1)).mode == .Verified)
+    expect(TlsSettings.standard(for: .Tcp(host: "localhost", port: 1)).mode == .Preferred)
+    expect(TlsSettings.standard(for: .Unix(path: "/s")).mode == .Off)
+}

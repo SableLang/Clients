@@ -1,0 +1,217 @@
+module Wire
+
+import Sable.IO
+import Sable.Text
+
+/// Frames read off a stream, through one buffer kept from each to the next.
+///
+/// Bytes are given as slices of the buffer, without a copy. A slice stays
+/// as it is however long it is kept, but one still kept when more is read
+/// costs a copy of the buffer: decode it, or take `toArray()` of it, first.
+///
+/// Lengths are the server's to say, so none is believed: a frame longer than
+/// the limit is refused before any of it is read, and room is made for one
+/// within it only as its bytes come.
+///
+/// A read that throws takes nothing, so one cancelled may be made again.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// // A length of two bytes, the high one first, then so many bytes.
+/// fn frame<R: AsyncReader>(_ reader: WireReader<R>) async throws(WireError) -> U8[] {
+///     let count = Int(try await reader.readU16(.Big))
+///     return (try await reader.readBytes(count)).toArray()
+/// }
+/// ```
+public final class WireReader<R: AsyncReader> {
+    let source: R
+
+    /// The most bytes one read may ask for: a frame's.
+    public var maximumByteCount: Int
+
+    /// What was read of the source and not yet taken is
+    /// buffer[start..<end].
+    var buffer: U8[]
+    var start = 0
+    var end = 0
+    let capacity: Int
+
+    /// Reading the source, with frames of at most so many bytes, through a
+    /// buffer of 'capacity' bytes, which grows for a frame that needs it.
+    public init(_ source: R, maximumByteCount: Int, capacity: Int = 8192) {
+        precondition(maximumByteCount > 0 && capacity >= 16, "a reader of \(maximumByteCount) bytes by \(capacity)")
+        self.source = source
+        self.maximumByteCount = maximumByteCount
+        self.capacity = capacity
+        buffer = U8[](repeating: 0, count: capacity)
+    }
+
+    /// How many bytes have come and were not yet taken.
+    public var bufferedByteCount: Int => end - start
+
+    // Reads once more of the source, for a buffer that is to hold 'count'
+    // bytes: false at its end.
+    fn pull(for count: Int) async throws(WireError) -> Bool {
+        // Taken out while it is changed, so that it is no other's to copy.
+        var bytes = buffer
+        buffer = []
+        if start == end {
+            start = 0
+            end = 0
+        }
+
+        // Only when room is short, or a server that sends a long frame a byte
+        // at a time has all of it moved for each.
+        if end == bytes.count || (start > 0 && start + count > bytes.count) {
+            // No more room than twice what came, whatever a length says.
+            let held = end - start
+            let wanted = count.max(other: held + 1).min(other: (held * 2).max(other: capacity))
+            if wanted > bytes.count {
+                var larger = U8[](repeating: 0, count: wanted)
+                larger[0..<held].copy(from: bytes[start..<end])
+                bytes = larger
+            } else {
+                for i in 0..<held {
+                    bytes[i] = bytes[start + i]
+                }
+            }
+
+            start = 0
+            end = held
+        }
+
+        var got = 0
+        do {
+            got = try await source.read(into: &bytes[end...])
+        } catch {
+            buffer = bytes
+            throw .Io(error)
+        }
+
+        buffer = bytes
+        end += got
+        return got > 0
+    }
+
+    /// Whether another frame begins: waits for a byte of it, and is false
+    /// where the server closed the connection between two.
+    public fn hasMore() async throws(WireError) -> Bool {
+        return start < end ? true : try await pull(for: 1)
+    }
+
+    /// The next so many bytes, not taken: they are read again by the next
+    /// read. `TooLong` for more than the limit.
+    public fn peekBytes(_ count: Int) async throws(WireError) -> U8[:] {
+        if count < 0 {
+            throw .Malformed(what: "a length below zero")
+        }
+
+        if count > maximumByteCount {
+            throw .TooLong(byteCount: count, maximum: maximumByteCount)
+        }
+
+        while end - start < count {
+            if !(try await pull(for: count)) {
+                throw .ClosedMidway
+            }
+        }
+
+        return buffer[start..<start + count]
+    }
+
+    /// The next so many bytes. `TooLong` for more than the limit.
+    public fn readBytes(_ count: Int) async throws(WireError) -> U8[:] {
+        let bytes = try await peekBytes(count)
+        start += count
+        return bytes
+    }
+
+    public fn readU8() async throws(WireError) -> U8 {
+        return (try await readBytes(1))[0]
+    }
+
+    public fn readU16(_ endian: Endian) async throws(WireError) -> U16 {
+        return (try await readBytes(2)).readU16(at: 0, endian: endian)
+    }
+
+    public fn readU32(_ endian: Endian) async throws(WireError) -> U32 {
+        return (try await readBytes(4)).readU32(at: 0, endian: endian)
+    }
+
+    public fn readU64(_ endian: Endian) async throws(WireError) -> U64 {
+        return (try await readBytes(8)).readU64(at: 0, endian: endian)
+    }
+
+    /// An unsigned LEB128 variable-length integer of at most so many bytes:
+    /// four for MQTT, five for 32 bits, ten for 64.
+    public fn readVarUInt(maximumByteCount most: Int = 10) async throws(WireError) -> U64 {
+        precondition(most >= 1 && most <= 10, "an integer of \(most) bytes")
+        var value: U64 = 0
+        for i in 0..<most {
+            let byte = (try await peekBytes(i + 1))[i]
+            // The tenth byte holds the 64th bit alone.
+            if i == 9 && byte > 1 {
+                break
+            }
+
+            value |= U64(byte & 0x7F) << U64(7 * i)
+            if byte < 0x80 {
+                start += i + 1
+                return value
+            }
+        }
+
+        throw .Malformed(what: "a variable-length integer that is too long")
+    }
+
+    /// The next so many bytes as text; `Malformed` where they are not
+    /// UTF-8.
+    public fn readUtf8(byteCount: Int) async throws(WireError) -> String {
+        let bytes = try await peekBytes(byteCount)
+        guard let text = try? String.fromUtf8(bytes) else {
+            throw .Malformed(what: "text that is not UTF-8")
+        }
+
+        start += byteCount
+        return text
+    }
+
+    /// The bytes before the delimiter, which is taken too and is not among
+    /// them. `TooLong` once the limit is passed without it.
+    public fn readUntil(_ delimiter: U8[:]) async throws(WireError) -> U8[:] {
+        precondition(!delimiter.isEmpty, "no delimiter")
+        var searched = 0
+        while true {
+            let held = end - start
+            while searched + delimiter.count <= held {
+                guard let found = buffer[start + searched..<end - delimiter.count + 1].firstIndex(of: delimiter[0]) else {
+                    searched = held - delimiter.count + 1
+                    break
+                }
+
+                searched += found
+                let at = start + searched
+                if buffer[at..<at + delimiter.count] == delimiter {
+                    if searched > maximumByteCount {
+                        throw .TooLong(byteCount: searched, maximum: maximumByteCount)
+                    }
+
+                    let bytes = buffer[start..<at]
+                    start = at + delimiter.count
+                    return bytes
+                }
+
+                searched += 1
+            }
+
+            if searched > maximumByteCount {
+                throw .TooLong(byteCount: searched, maximum: maximumByteCount)
+            }
+
+            if !(try await pull(for: held + 1)) {
+                throw .ClosedMidway
+            }
+        }
+    }
+}

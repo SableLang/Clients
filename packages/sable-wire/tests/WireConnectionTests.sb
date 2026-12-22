@@ -1,0 +1,196 @@
+module WireConnectionTests
+
+import ClientTesting
+import Sable.Concurrency
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Testing
+import Wire
+
+// A protocol that starts in clear text, as PostgreSQL's does: the client
+// asks for TLS with '?', and the server answers 'S' and changes to it.
+
+/// Serves one client: takes its '?', and after the change sends back what it
+/// is sent. Gives the name on the client's certificate.
+async fn serve(_ listener: TcpListener, _ options: TlsServerOptions) throws -> String {
+    let tcp = try await listener.accept()
+    expect(try await tcp.read(upTo: 1) == [0x3F])
+    try await tcp.write([0x53])
+    let tls = try await TlsStream.accept(tcp, options: options)
+    try await tls.write(try await tls.read(upTo: 64))
+    let name = tls.peerCertificates.first?.subject.first(.commonName) ?? "nobody"
+    _ = try? await tls.read(upTo: 1)
+    return name
+}
+
+/// Agrees to TLS and then sends clear text where its handshake is to be.
+async fn inject(_ listener: TcpListener) throws {
+    let tcp = try await listener.accept()
+    _ = try await tcp.read(upTo: 1)
+    try await tcp.write([0x53])
+    _ = try await tcp.read(upTo: 4096)
+    try await tcp.write([0x45, 0x56, 0x49, 0x4C, 0x21, 0x21, 0x21, 0x21])
+    _ = try await tcp.readAll()
+}
+
+async fn connect(_ listener: TcpListener) throws -> WireConnection<WireSocket> {
+    let socket = try await WireSocket.connect(to: .Tcp(host: "127.0.0.1", port: listener.port), timeout: .seconds(10))
+    let connection = WireConnection(socket, maximumByteCount: 1024)
+    try await connection.write([0x3F])
+    expect(try await connection.reader.readU8() == 0x53)
+    return connection
+}
+
+@test
+async fn changesToTlsMidway() throws {
+    let authority = TestAuthority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = authority.serverOptions(host: "db.example")
+    let server = Task.spawn { try? await serve(listener, options) }
+    let connection = try await connect(listener)
+    expect(!connection.isEncrypted && connection.peerCertificates.isEmpty && connection.applicationProtocol == none)
+    try await connection.finishTls()
+    try await connection.startTls(host: "db.example", TlsSettings(.Verified, options: authority.clientOptions()))
+    expect(connection.isEncrypted)
+    expect(connection.peerCertificates[0].isFor(host: "db.example"))
+    try await connection.write([1, 2, 3])
+    assertEqual((try await connection.reader.readBytes(3)).toArray(), [1, 2, 3])
+    try await connection.finishTls()
+    expect(await server.value == "nobody")
+    connection.transport.close()
+}
+
+/// Bytes put after the server's answer by someone between, before TLS
+/// (CVE-2021-23222): refused, and not read as if they came through it.
+@test
+async fn clearTextBeforeTlsIsRefused() throws {
+    let peer = ScriptedPeer([.Expect([0x3F]), .Send([0x53, 0x45, 0x56, 0x49, 0x4C])])
+    let connection = WireConnection(peer, maximumByteCount: 1024)
+    try await connection.write([0x3F])
+    expect(try await connection.reader.readU8() == 0x53)
+    do {
+        try await connection.startTls(host: "db.example", TlsSettings(.Required))
+        fail("the change went on over injected bytes")
+    } catch WireError.ClearTextBeforeTls(let count) {
+        expect(count == 4)
+    }
+
+    // Not a byte of a handshake was sent.
+    expect(!connection.isEncrypted && peer.writtenByteCount == 1)
+}
+
+/// The same bytes a moment later: they come where the server's handshake
+/// is to, and are none.
+@test
+async fn clearTextInPlaceOfTheHandshakeIsRefused() throws {
+    let authority = TestAuthority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await inject(listener) }
+
+    let connection = try await connect(listener)
+    do {
+        try await connection.startTls(host: "db.example", TlsSettings(.Verified, options: authority.clientOptions()))
+        fail("clear text was taken for a handshake")
+    } catch WireError.Tls(_) { }
+
+    expect(!connection.isEncrypted)
+    connection.transport.close()
+    _ = await server.value
+}
+
+/// What each mode makes of a certificate of another host, and of one that
+/// nobody trusted signed.
+@test(arguments: [(.Verified, false), (.Required, true), (.Preferred, true)])
+async fn onlyVerifiedAsksWhoTheServerIs(_ mode: TlsMode, _ connects: Bool) throws {
+    let trusted = TestAuthority()
+    for options in [trusted.serverOptions(host: "other.example"), TestAuthority().serverOptions(host: "db.example")] {
+        let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+        let server = Task.spawn { try? await serve(listener, options) }
+        let connection = try await connect(listener)
+        do {
+            try await connection.startTls(host: "db.example", TlsSettings(mode, options: trusted.clientOptions()))
+            expect(connects)
+            try await connection.finishTls()
+        } catch WireError.Tls(.UntrustedCertificate(_)) {
+            expect(!connects)
+        }
+
+        connection.transport.close()
+        _ = await server.value
+    }
+}
+
+/// With no options said, whose trust would be the system's.
+@test
+async fn requiredNeedsNoCertificateTrusted() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = TestAuthority().serverOptions(host: "db.example")
+    let server = Task.spawn { try? await serve(listener, options) }
+    let connection = try await connect(listener)
+    try await connection.startTls(host: "db.example", TlsSettings(.Required))
+    expect(connection.isEncrypted)
+    try await connection.finishTls()
+    connection.transport.close()
+    _ = await server.value
+}
+
+@test
+async fn theServersNameMayBeGiven() throws {
+    let authority = TestAuthority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = authority.serverOptions(host: "db.example")
+    let server = Task.spawn { try? await serve(listener, options) }
+    let connection = try await connect(listener)
+    var settings = TlsSettings(.Verified, options: authority.clientOptions())
+    settings.serverName = "db.example"
+    try await connection.startTls(host: "127.0.0.1", settings)
+    expect(connection.isEncrypted)
+    try await connection.finishTls()
+    connection.transport.close()
+    _ = await server.value
+}
+
+@test
+async fn aClientShowsItsCertificate() throws {
+    let authority = TestAuthority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = authority.serverOptions(host: "db.example", demandsClientCertificate: true)
+    let server = Task.spawn { try? await serve(listener, options) }
+    let connection = try await connect(listener)
+    var settings = TlsSettings(.Verified, options: authority.clientOptions())
+    let (certificate, key) = authority.issue(client: "ada")
+    settings.options.certificateChain = [certificate]
+    settings.options.privateKey = key
+    try await connection.startTls(host: "db.example", settings)
+    try await connection.write([1])
+    expect(try await connection.reader.readU8() == 1)
+    try await connection.finishTls()
+    expect(await server.value == "ada")
+    connection.transport.close()
+}
+
+@test
+async fn aMessageIsWrittenAndItsBufferKept() throws {
+    let peer = ScriptedPeer([.Expect([0, 1, 2]), .Expect([0, 3])])
+    let connection = WireConnection(peer, maximumByteCount: 64)
+    var message = ByteBuffer(endian: .Big)
+    message.writeU16(1)
+    message.writeU8(2)
+    let room = message.capacity
+    try await connection.write(draining: &message)
+    expect(message.isEmpty && message.capacity == room && message.endian == .Big)
+    message.writeU16(3)
+    try await connection.write(draining: &message)
+    try peer.finish()
+}
+
+@test
+async fn aFailedWriteIsAnError() throws {
+    let connection = WireConnection(ScriptedPeer([.Lose]), maximumByteCount: 64)
+    do {
+        try await connection.write([1])
+        fail("it wrote to no one")
+    } catch WireError.Io(_) { }
+}

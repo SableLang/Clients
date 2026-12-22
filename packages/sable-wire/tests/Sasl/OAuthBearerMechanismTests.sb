@@ -1,0 +1,59 @@
+module OAuthBearerMechanismTests
+
+import Sable.Testing
+import Sable.Text
+import Wire.Sasl
+
+struct Failure: Error {
+    fn description() -> String => "it held secret-token"
+}
+
+/// RFC 7628 §4.1's example, but for the order of its token.
+@test
+async fn sendsTheToken() throws {
+    var bearer = try OAuthBearerMechanism(authorizationIdentity: "user@example.com", extensions: [("host", "server.example.com"), ("port", "143")], isEncrypted: true) { "vF9dft4qmTc2Nvb3RlckBhbHRhdmlzdGEuY29tCg==" }
+    expect(bearer.name == "OAUTHBEARER" && !bearer.isComplete)
+    let sent = String.fromUtf8Lossy(try await bearer.start())
+    assertEqual(sent, "n,a=user@example.com,\u{1}host=server.example.com\u{1}port=143\u{1}auth=Bearer vF9dft4qmTc2Nvb3RlckBhbHRhdmlzdGEuY29tCg==\u{1}\u{1}")
+    expect(try bearer.respond(to: []) == none)
+    expect(bearer.isComplete)
+}
+
+@test
+async fn aRefusalIsAnsweredAndNeverComplete() throws {
+    var bearer = try OAuthBearerMechanism(isEncrypted: true) { "t" }
+    expectThrows(SaslError.OutOfOrder) { _ = try bearer.respond(to: []) }
+    _ = try await bearer.start()
+    expect(try bearer.respond(to: "{\"status\":\"invalid_token\"}".utf8Bytes()) == [1])
+    expect(!bearer.isComplete)
+    expectThrows(SaslError.OutOfOrder) { _ = try bearer.respond(to: []) }
+    await expectThrows(SaslError.OutOfOrder) { _ = try await bearer.start() }
+}
+
+@test
+fn isRefusedInClearTextUnlessAllowed() throws {
+    expectThrows(SaslError.ClearText(mechanism: "OAUTHBEARER")) { _ = try OAuthBearerMechanism(isEncrypted: false) { "t" } }
+    _ = try OAuthBearerMechanism(isEncrypted: false, allowsClearText: true) { "t" }
+}
+
+@test
+async fn aTokenThatIsNoneIsRefusedAndNotShown() throws {
+    for token in ["", "secret token", "secret\u{1}auth=Bearer other", "secret,"] {
+        var bearer = try OAuthBearerMechanism(isEncrypted: true) { token }
+        let error = await expectThrows(SaslError.self) { _ = try await bearer.start() }
+        expect(error == .Unusable(what: "token", why: "is not a bearer token"))
+        expect(!error!.description().contains("secret"))
+    }
+
+    var failing = try OAuthBearerMechanism(isEncrypted: true) {
+        throw Failure()
+    }
+
+    let error = await expectThrows(SaslError.self) { _ = try await failing.start() }
+    expect(error == .NoToken && !error!.description().contains("secret"))
+}
+
+@test(arguments: [("", "v"), ("auth", "v"), ("a b", "v"), ("host", "x\u{1}y")])
+fn anExtensionOutOfFormIsRefused(_ key: String, _ value: String) {
+    expectThrows(SaslError.self) { _ = try OAuthBearerMechanism(extensions: [(key, value)], isEncrypted: true) { "t" } }
+}

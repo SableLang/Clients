@@ -1,0 +1,83 @@
+module Wire.Sasl
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Serialize.Asn1
+
+/// How a login by SCRAM is bound to the TLS connection it is made over, so
+/// that someone between, with a TLS connection to each end, cannot pass it
+/// on.
+///
+/// ```sable
+/// let binding = ScramChannelBinding.choose(.Sha256, offered: ["SCRAM-SHA-256"], serverCertificate: none)
+/// assert(binding == .Unsupported)
+/// ```
+@derive(Equatable, Debug)
+public union ScramChannelBinding: Sendable {
+    /// The client has none: the connection is in clear text, or the
+    /// server's certificate gives none.
+    Unsupported
+
+    /// The client could, and the server did not offer to. A server that did
+    /// offer finds by this that someone took its offer out, and refuses.
+    NotOffered
+
+    /// Bound to the server's certificate by its hash: `tls-server-end-point`
+    /// (RFC 5929 §4).
+    TlsServerEndPoint(U8[])
+
+    /// The binding for a server that offers these mechanisms over a
+    /// connection where it showed this certificate, if any: the strongest
+    /// both have.
+    public static fn choose(_ hash: ScramHash, offered mechanisms: String[], serverCertificate: Certificate?) -> ScramChannelBinding {
+        guard let certificate = serverCertificate, let bytes = endPoint(of: certificate) else {
+            return .Unsupported
+        }
+
+        return mechanisms.contains("\(hash.mechanism)-PLUS") ? .TlsServerEndPoint(bytes) : .NotOffered
+    }
+
+    /// The certificate's hash by the function its signature uses, SHA-256
+    /// in place of MD5 and SHA-1. None where the signature has no one hash
+    /// function, as Ed25519's has not, for which RFC 5929 says nothing.
+    public static fn endPoint(of certificate: Certificate) -> U8[]? {
+        let hash: HashAlgorithm? = match certificate.signatureAlgorithm {
+            case .Ecdsa(let hash)         => hash
+            case .RsaPkcs1(let hash)      => hash
+            case .RsaPss(let hash, _, _)  => hash
+            case .Unknown(let identifier) => weakSignatures.contains(identifier) ? .Sha256 : none
+            default                       => none
+        }
+
+        return hash.map { certificate.fingerprint($0 == .Sha1 ? .Sha256 : $0).bytes }
+    }
+
+    /// RSA with MD5 and with SHA-1, and ECDSA with SHA-1.
+    static let weakSignatures: ObjectIdentifier[] = [
+        ObjectIdentifier([1, 2, 840, 113549, 1, 1, 4]),
+        ObjectIdentifier([1, 2, 840, 113549, 1, 1, 5]),
+        ObjectIdentifier([1, 2, 840, 10045, 4, 1]),
+    ]
+
+    var isBound: Bool {
+        get {
+            if case .TlsServerEndPoint(_) = self {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    /// The first part of the client's first message.
+    var header: String => match self {
+        case .Unsupported          => "n,,"
+        case .NotOffered           => "y,,"
+        case .TlsServerEndPoint(_) => "p=tls-server-end-point,,"
+    }
+
+    var data: U8[] => match self {
+        case .TlsServerEndPoint(let bytes) => bytes
+        default                            => []
+    }
+}

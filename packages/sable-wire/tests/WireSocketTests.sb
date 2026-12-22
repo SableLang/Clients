@@ -1,0 +1,62 @@
+module WireSocketTests
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+import Wire
+
+@test
+async fn connectsOverTcp() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    async let accepted = listener.accept()
+    let socket = try await WireSocket.connect(to: .Tcp(host: "127.0.0.1", port: listener.port), timeout: .seconds(10))
+    let server = try await accepted
+    try await socket.write([1, 2, 3])
+    assertEqual(try await server.read(upTo: 3), [1, 2, 3])
+    try await server.write([4])
+    assertEqual(try await socket.read(upTo: 8), [4])
+    try await server.write([5])
+    var room = U8[](repeating: 0, count: 4)
+    expect(try await socket.read(into: &room[0...]) == 1 && room[0] == 5)
+    socket.close()
+    assertEqual(try await server.read(upTo: 8), [])
+}
+
+/// A name with an address of each family, where only IPv4 is listened on.
+@test
+async fn triesEveryAddressOfAHost() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    async let accepted = listener.accept()
+    let socket = try await WireSocket.connect(to: .Tcp(host: "localhost", port: listener.port), timeout: .seconds(10))
+    _ = try await accepted
+    socket.close()
+}
+
+@test(skip(if: Platform.os == "windows", "Windows' Unix sockets are not tested"))
+async fn connectsOverAUnixSocket() throws {
+    let directory = try Temp.directory()
+    let path = "\(directory.path)/s"
+    let listener = try UnixListener.bind(path)
+    async let accepted = listener.accept()
+    let socket = try await WireSocket.connect(to: .Unix(path: path))
+    let server = try await accepted
+    try await socket.write([1])
+    assertEqual(try await server.read(upTo: 8), [1])
+    try await server.write([2, 3])
+    assertEqual(try await socket.read(upTo: 1), [2])
+    var room = U8[](repeating: 0, count: 4)
+    expect(try await socket.read(into: &room[0...]) == 1 && room[0] == 3)
+    socket.close()
+}
+
+@test
+async fn nothingListeningIsSaid() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let port = listener.port
+    listener.close()
+    do {
+        _ = try await WireSocket.connect(to: .Tcp(host: "127.0.0.1", port: port), timeout: .seconds(10))
+        fail("it connected to no one")
+    } catch WireError.Io(.ConnectionRefused(_)) { }
+}

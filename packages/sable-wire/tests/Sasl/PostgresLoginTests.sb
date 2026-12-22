@@ -1,0 +1,115 @@
+module PostgresLoginTests
+
+import ClientTesting
+import Sable.Net
+import Sable.Testing
+import Sable.Text
+import Wire
+import Wire.Sasl
+
+// The wire layer and SCRAM against a real PostgreSQL, by as much of its
+// protocol as a login needs: the change to TLS midway, the channel binding
+// and the password's preparation are what a server judges best. The client
+// is sable-postgres's to have (#10).
+
+/// PostgreSQL with the password, and TLS by the authority's certificate.
+async fn start(_ authority: TestAuthority, password: String) throws -> TestServer {
+    let (certificate, key) = authority.issue(host: "db.example")
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = [
+        "POSTGRES_PASSWORD": password, "POSTGRES_HOST_AUTH_METHOD": "scram-sha-256",
+        "TLS_CERTIFICATE": certificate.pem, "TLS_KEY": key.pem(),
+    ]
+    image.preparation = """
+        echo "$TLS_CERTIFICATE" > /tmp/server.crt
+        echo "$TLS_KEY" > /tmp/server.key
+        chown postgres /tmp/server.key
+        chmod 600 /tmp/server.key
+        """
+    image.arguments = ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tmp/server.crt", "-c", "ssl_key_file=/tmp/server.key", "-c", "fsync=off"]
+    return try await .start(image) { address in
+        let connection = try await TcpStream.connect(address)
+        try await connection.write([0, 0, 0, 8, 4, 0xD2, 0x16, 0x2F])
+        return try await connection.read(upTo: 1) == [0x53]
+    }
+}
+
+/// The next message: its letter, and what is in it.
+async fn receive(_ connection: WireConnection<WireSocket>) throws(WireError) -> (U8, U8[]) {
+    let letter = try await connection.reader.readU8()
+    let count = Int(try await connection.reader.readU32(.Big))
+    return (letter, (try await connection.reader.readBytes(count - 4)).toArray())
+}
+
+/// A message with its length, after its letter if it has one.
+async fn send(_ connection: WireConnection<WireSocket>, _ letter: U8?, _ body: U8[]) throws(WireError) {
+    var message = ByteBuffer(endian: .Big)
+    if let letter {
+        message.writeU8(letter)
+    }
+
+    message.writeU32(U32(body.count + 4))
+    message.write(bytes: body)
+    try await connection.write(draining: &message)
+}
+
+/// Logs in, and gives the mechanism used, or 'refused' with the server's
+/// SQLSTATE.
+async fn login(_ server: TestServer, _ tls: TlsSettings, password: String, bound: Bool) throws -> String {
+    let socket = try await WireSocket.connect(to: .Tcp(host: "127.0.0.1", port: server.address.port), timeout: .seconds(10))
+    let connection = WireConnection(socket, maximumByteCount: 65536)
+    if tls.mode.asksForTls {
+        try await send(connection, none, [4, 0xD2, 0x16, 0x2F])
+        require(try await connection.reader.readU8() == 0x53)
+        try await connection.startTls(host: "db.example", tls)
+    }
+
+    try await send(connection, none, "\0\u{3}\0\0user\0postgres\0\0".utf8Bytes())
+    let (_, offer) = try await receive(connection)
+    require(offer.readU32(at: 0, endian: .Big) == 10)
+    let offered = String.fromUtf8Lossy(offer[4...]).split("\0", omittingEmpty: true)
+    let binding: ScramChannelBinding = bound ? .choose(.Sha256, offered: offered, serverCertificate: connection.peerCertificates.first) : .Unsupported
+    var scram = try ScramMechanism(.Sha256, userName: "", password: password, binding: binding, allowsUnprepared: true)
+    let first = try await scram.start()
+    var message = ByteBuffer(endian: .Big)
+    message.writeUtf8("\(scram.name)\0")
+    message.writeU32(U32(first.count))
+    message.write(bytes: first)
+    try await send(connection, 0x70, message.bytes)
+    while true {
+        let (letter, body) = try await receive(connection)
+        if letter == 0x45 {
+            for field in String.fromUtf8Lossy(body).split("\0") where field.hasPrefix("C") {
+                return "refused \(field.dropFirst(1))"
+            }
+        }
+
+        require(letter == 0x52)
+        let kind = body.readU32(at: 0, endian: .Big)
+        if kind == 0 {
+            require(scram.isComplete)
+            socket.close()
+            return scram.name
+        }
+
+        require(kind == 11 || kind == 12)
+        if let answer = try scram.respond(to: body[4...]) {
+            try await send(connection, 0x70, answer)
+        }
+    }
+}
+
+/// Each password with a form PostgreSQL has of it: plain; changed by
+/// SASLprep, and so typed otherwise too; and refused by it, and used raw.
+@test(arguments: [("pencil", "pencil"), ("p\u{AA}ss \u{2168}", "pass IX"), ("sm\u{1F600}le\u{2168}", "sm\u{1F600}le\u{2168}")])
+async fn aRealServerTakesTheLogin(_ password: String, _ typed: String) throws {
+    let authority = TestAuthority()
+    let server = try await start(authority, password: password)
+    let verified = TlsSettings(.Verified, options: authority.clientOptions())
+    expect(try await login(server, verified, password: password, bound: true) == "SCRAM-SHA-256-PLUS")
+    expect(try await login(server, verified, password: typed, bound: true) == "SCRAM-SHA-256-PLUS")
+    expect(try await login(server, verified, password: typed, bound: false) == "SCRAM-SHA-256")
+    expect(try await login(server, TlsSettings(.Off), password: typed, bound: true) == "SCRAM-SHA-256")
+    expect(try await login(server, verified, password: "wrong", bound: true) == "refused 28P01")
+    await server.stop()
+}

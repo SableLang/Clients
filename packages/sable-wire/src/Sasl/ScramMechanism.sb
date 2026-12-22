@@ -1,0 +1,185 @@
+module Wire.Sasl
+
+import Sable.Crypto
+import Sable.Text
+
+/// SCRAM (RFC 5802, RFC 7677): a login by a password that is never sent,
+/// in which the server shows that it knows the password too.
+///
+/// ```sable
+/// var scram = try! ScramMechanism(.Sha256, userName: "user", password: "pencil")
+/// assert(scram.name == "SCRAM-SHA-256")
+/// assert(String.fromUtf8Lossy(try! await scram.start()).hasPrefix("n,,n=user,r="))
+/// assert(!scram.isComplete)
+/// ```
+public struct ScramMechanism: SaslMechanism {
+    /// The fewest iterations accepted: RFC 7677 §4's least. Fewer make the
+    /// password easy to guess for someone who poses as the server.
+    public static const leastIterations: Int = 4096
+
+    /// The most iterations accepted unless the caller says otherwise, over
+    /// what OWASP recommends: well under a second's work.
+    public static const mostIterations: Int = 1_000_000
+
+    let hash: ScramHash
+    let userName: String
+    let password: SymmetricKey
+    let binding: ScramChannelBinding
+    let iterations: ClosedRange<Int>
+    let nonce: String
+    var state: ScramState = .New
+
+    /// The login of the user by the password. It fails if the server asks
+    /// for an iteration count out of the range, before any work is done.
+    ///
+    /// The password is prepared by SASLprep. One that SASLprep refuses is an
+    /// error, or, with 'allowsUnprepared', used as it is, as PostgreSQL has
+    /// it on both ends. PostgreSQL also takes the user's name from elsewhere:
+    /// give it an empty one.
+    public init(
+        _ hash: ScramHash,
+        userName: String,
+        password: String,
+        binding: ScramChannelBinding = .Unsupported,
+        iterations: ClosedRange<Int> = ScramMechanism.leastIterations...ScramMechanism.mostIterations,
+        allowsUnprepared: Bool = false
+    ) throws(SaslError) {
+        self = try ScramMechanism(hash, userName, password, binding, iterations, allowsUnprepared, nonce: Base64.encode(SecureRandom.bytes(24)))
+    }
+
+    /// The same with the nonce given, for the tests of what is published.
+    package init(_ hash: ScramHash, _ userName: String, _ password: String, _ binding: ScramChannelBinding, _ iterations: ClosedRange<Int>, _ allowsUnprepared: Bool, nonce: String) throws(SaslError) {
+        self.hash = hash
+        self.userName = try SaslPrep.prepare(userName, what: "user name")
+        self.binding = binding
+        self.iterations = iterations
+        self.nonce = nonce
+        var prepared = password
+        do {
+            prepared = try SaslPrep.prepare(password, what: "password")
+        } catch {
+            if !allowsUnprepared {
+                throw error
+            }
+        }
+
+        var bytes = prepared.utf8Bytes()
+        self.password = SymmetricKey(bytes)
+        secureZero(&bytes[0...])
+    }
+
+    public var name: String => binding.isBound ? "\(hash.mechanism)-PLUS" : hash.mechanism
+
+    /// Whether the server has shown that it knows the password.
+    public var isComplete: Bool {
+        get {
+            if case .Verified = state {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    var firstBare: String => "n=\(ScramMessage.escaped(userName)),r=\(nonce)"
+
+    public mutating async fn start() throws(SaslError) -> U8[] {
+        guard case .New = state else {
+            throw .OutOfOrder
+        }
+
+        state = .Started
+        return "\(binding.header)\(firstBare)".utf8Bytes()
+    }
+
+    public mutating fn respond(to message: U8[:]) throws(SaslError) -> U8[]? {
+        let now = state
+
+        // One that throws is not to be gone on with.
+        state = .Failed
+        match now {
+            case .Started => return try prove(ScramMessage(message))
+            case .Proved(let expected) => {
+                try verify(ScramMessage(message), expected)
+                state = .Verified
+                return none
+            }
+            default => throw .OutOfOrder
+        }
+    }
+
+    /// The answer to the server's nonce, salt and iteration count: the proof
+    /// that the client knows the password.
+    mutating fn prove(_ message: ScramMessage) throws(SaslError) -> U8[] {
+        // An 'm' first is an extension that must be understood: none is.
+        let whole = try message.value('r', at: 0)
+        if !whole.hasPrefix(nonce) || whole.utf8.count == nonce.utf8.count {
+            throw .Malformed(what: "a nonce that is not the client's and more")
+        }
+
+        guard let salt = try? Base64.decode(try message.value('s', at: 1), padding: .Required), !salt.isEmpty else {
+            throw .Malformed(what: "no salt")
+        }
+
+        let digits = try message.value('i', at: 2)
+        guard !digits.contains(where: { !$0.isAsciiDigit }), let count = try? Int.parse(digits) else {
+            throw .Malformed(what: "no iteration count")
+        }
+
+        if !iterations.contains(count) {
+            throw .IterationCount(count, least: iterations.lowerBound, most: iterations.upperBound)
+        }
+
+        guard let salted = try? hash.salted(password, salt: salt, iterations: count) else {
+            throw .Malformed(what: "no iteration count")
+        }
+
+        var bound = binding.header.utf8Bytes()
+        bound.append(contentsOf: binding.data)
+        let final = "c=\(Base64.encode(bound)),r=\(whole)"
+        let signed = "\(firstBare),\(message.text),\(final)".utf8Bytes()
+        var clientKey = hash.code("Client Key".utf8Bytes(), salted)
+        let signature = hash.code(signed, SymmetricKey(hash.digest(clientKey)))
+        var proof = clientKey
+        for i in 0..<proof.count {
+            proof[i] ^= signature[i]
+        }
+
+        secureZero(&clientKey[0...])
+        state = .Proved(hash.code(signed, SymmetricKey(hash.code("Server Key".utf8Bytes(), salted))))
+        return "\(final),p=\(Base64.encode(proof))".utf8Bytes()
+    }
+
+    fn verify(_ message: ScramMessage, _ expected: U8[]) throws(SaslError) {
+        if let (letter, code) = message.attributes.first, letter == 'e' {
+            // Only a code that is one: the rest could be anything.
+            throw .Rejected(code: ScramMechanism.codes.contains(code) ? code : "other-error")
+        }
+
+        guard let signature = try? Base64.decode(try message.value('v', at: 0), padding: .Required) else {
+            throw .Malformed(what: "no signature")
+        }
+
+        if !constantTimeEquals(signature, expected) {
+            throw .WrongServerSignature
+        }
+    }
+
+    /// RFC 5802 §7's server-error-value.
+    static const codes: String[] = [
+        "invalid-encoding", "extensions-not-supported", "invalid-proof", "channel-bindings-dont-match",
+        "server-does-support-channel-binding", "channel-binding-not-supported", "unsupported-channel-binding-type",
+        "unknown-user", "invalid-username-encoding", "no-resources", "other-error",
+    ]
+}
+
+/// How far a login by SCRAM has come.
+union ScramState: Sendable {
+    New
+    Started
+
+    /// The proof was sent; the server is to answer with this signature.
+    Proved(U8[])
+    Verified
+    Failed
+}

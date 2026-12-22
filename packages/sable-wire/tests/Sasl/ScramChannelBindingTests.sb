@@ -1,0 +1,39 @@
+module ScramChannelBindingTests
+
+import ClientTesting
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Testing
+import Sable.Text
+import Wire.Sasl
+
+fn certificate(_ key: PrivateKey, _ algorithm: SignatureAlgorithm? = none) throws -> Certificate {
+    return try CertificateBuilder(subject: DistinguishedName(commonName: "db"), host: "db").selfSigned(with: key, algorithm: algorithm)
+}
+
+@test
+fn theStrongestBothHaveIsChosen() throws {
+    let (leaf, _) = TestAuthority().issue(host: "db")
+    let bytes = leaf.fingerprint(.Sha256).bytes
+    expect(ScramChannelBinding.choose(.Sha256, offered: ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"], serverCertificate: leaf) == .TlsServerEndPoint(bytes))
+    expect(ScramChannelBinding.choose(.Sha512, offered: ["SCRAM-SHA-512", "SCRAM-SHA-256-PLUS"], serverCertificate: leaf) == .NotOffered)
+    expect(ScramChannelBinding.choose(.Sha256, offered: ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"], serverCertificate: none) == .Unsupported)
+}
+
+/// The hash is the signature's own.
+@test
+fn theHashIsTheSignatures() throws {
+    let wide = try certificate(EcdsaPrivateKey<P384>.generate().anyKey)
+    expect(ScramChannelBinding.endPoint(of: wide) == wide.fingerprint(.Sha384).bytes)
+    let edwards = try certificate(.Ed25519(.generate()))
+    expect(ScramChannelBinding.endPoint(of: edwards) == none)
+    expect(ScramChannelBinding.choose(.Sha256, offered: ["SCRAM-SHA-256-PLUS"], serverCertificate: edwards) == .Unsupported)
+}
+
+/// The server is told which it is: 'y' lets one that did offer see that its
+/// offer was taken out.
+@test(arguments: [(.Unsupported, "n,,"), (.NotOffered, "y,,"), (.TlsServerEndPoint([1]), "p=tls-server-end-point,,")])
+async fn theFirstMessageSaysWhich(_ binding: ScramChannelBinding, _ header: String) throws {
+    var scram = try ScramMechanism(.Sha256, userName: "", password: "p", binding: binding)
+    expect(String.fromUtf8Lossy(try await scram.start()).hasPrefix("\(header)n=,r="))
+}

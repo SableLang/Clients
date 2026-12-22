@@ -1,0 +1,59 @@
+module WireReaderBench
+
+import Sable.IO
+import Sable.Testing
+import Wire
+
+// Reading frames off a stream that has them in memory: a length of four
+// bytes and so many more, 1,000 of them an iteration. A frame is a slice of
+// the reader's buffer, so that none may allocate: `sable bench --counters`
+// shows how many allocations the whole iteration has (#6).
+
+let frameCount = 1000
+
+/// Gives the same bytes over and over, as many as are asked for.
+final class Endless: AsyncReader {
+    let bytes: U8[]
+    var at = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        var room = U8[](repeating: 0, count: count)
+        let got = try await read(into: &room[0...])
+        return room.prefix(got).toArray()
+    }
+
+    fn read(into room: inout U8[:]) async throws(IoError) -> Int {
+        let count = room.count.min(other: bytes.count - at)
+        room[0..<count].copy(from: bytes[at..<at + count])
+        at = at + count == bytes.count ? 0 : at + count
+        return count
+    }
+}
+
+@bench(arguments: [16, 1000])
+async fn frames(_ b: Bencher, _ size: Int) {
+    var bytes: U8[] = []
+    for i in 0..<frameCount {
+        var length = U8[](repeating: 0, count: 4)
+        length.writeU32(U32(size), at: 0, endian: .Big)
+        bytes.append(contentsOf: length)
+        bytes.append(repeating: U8(i % 256), count: size)
+    }
+
+    let reader = WireReader(Endless(bytes), maximumByteCount: 65536)
+    b.itemsPerIteration = frameCount
+    b.bytesPerIteration = bytes.count
+    await b.iterateAsync {
+        var sum = 0
+        for _ in 0..<frameCount {
+            let count = Int(try! await reader.readU32(.Big))
+            sum += Int((try! await reader.readBytes(count))[0])
+        }
+
+        return sum
+    }
+}

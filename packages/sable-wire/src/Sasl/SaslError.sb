@@ -1,0 +1,55 @@
+module Wire.Sasl
+
+/// Why a login by SASL failed. None holds a password, a token, or text of
+/// the server's, which could be either sent back.
+///
+/// ```sable
+/// let error = SaslError.Rejected(code: "invalid-proof")
+/// assert(error.description() == "the server refused the login: invalid-proof")
+/// ```
+@derive(Equatable)
+public union SaslError: Error {
+    /// The password, or the token, would go in clear text, and the caller
+    /// did not allow that.
+    ClearText(mechanism: String)
+
+    /// The text given cannot be sent: 'what' is the user name, the password
+    /// or the token.
+    Unusable(what: String, why: String)
+
+    /// The closure that gives the token threw. What it threw is left out,
+    /// as it may hold a secret.
+    NoToken
+
+    /// The server's message is not in the mechanism's form.
+    Malformed(what: String)
+
+    /// The server asked for fewer iterations than are safe, or more than
+    /// the client is ready to spend on it.
+    IterationCount(Int, least: Int, most: Int)
+
+    /// The server did not show that it knows the password: it is not the
+    /// server it says it is.
+    WrongServerSignature
+
+    /// The server refused the login, for the reason the mechanism has a
+    /// code for.
+    Rejected(code: String)
+
+    /// The server sent a message where none was to come, or the mechanism
+    /// was begun twice.
+    OutOfOrder
+
+    public fn description() -> String {
+        return match self {
+            case .ClearText(let mechanism)                       => "\(mechanism) sends a secret in clear text, and the connection is not encrypted"
+            case .Unusable(let what, let why)                    => "the \(what) \(why)"
+            case .NoToken                                        => "no token was given"
+            case .Malformed(let what)                            => "the server's login message has \(what)"
+            case .IterationCount(let count, let least, let most) => "the server asked for \(count) iterations, where \(least) to \(most) are allowed"
+            case .WrongServerSignature                           => "the server did not prove that it knows the password"
+            case .Rejected(let code)                             => "the server refused the login: \(code)"
+            case .OutOfOrder                                     => "a login message came out of order"
+        }
+    }
+}

@@ -1,0 +1,36 @@
+module SaslPrepTests
+
+import Sable.Testing
+import Wire.Sasl
+
+/// RFC 4013 §3's examples, and one of each step.
+@test(arguments: [
+    ("I\u{AD}X", "IX"), ("user", "user"), ("USER", "USER"), ("\u{AA}", "a"), ("\u{2168}", "IX"),
+    ("a\u{A0}b\u{3000}c", "a b c"), ("e\u{301}", "\u{E9}"), ("", ""), ("a b", "a b"),
+    ("\u{627}1\u{628}", "\u{627}1\u{628}"), ("\u{200B}x", " x"),
+])
+fn preparesText(_ given: String, _ prepared: String) throws {
+    assertEqual(try SaslPrep.prepare(given, what: "password"), prepared)
+}
+
+@test(arguments: [
+    // RFC 4013 §3's two.
+    ("\u{7}", "has a character that is not allowed"), ("\u{627}1", "mixes text of both directions"),
+    ("\u{627}a\u{628}", "mixes text of both directions"), ("a\u{7F}", "has a character that is not allowed"),
+    ("\u{E000}", "has a character that is not allowed"), ("\u{FFFD}", "has a character that is not allowed"),
+    // Unassigned in Unicode 3.2: U+0221, and an emoji of 6.0.
+    ("\u{221}", "has a character that is not allowed"), ("\u{1F600}", "has a character that is not allowed"),
+    ("\u{10FFFF}", "has a character that is not allowed"), ("\u{AD}", "has nothing that is seen"),
+])
+fn refusesText(_ given: String, _ why: String) {
+    expectThrows(SaslError.Unusable(what: "password", why: why)) { _ = try SaslPrep.prepare(given, what: "password") }
+}
+
+@test
+fn whatIsPreparedStaysAsItIs() {
+    forAll { (text: String) in
+        if let prepared = try? SaslPrep.prepare(text, what: "text") {
+            assertEqual(try SaslPrep.prepare(prepared, what: "text"), prepared)
+        }
+    }
+}

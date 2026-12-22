@@ -1,0 +1,42 @@
+module Wire.Sasl
+
+import Sable.Text
+
+/// A message of SCRAM's (RFC 5802 §5.1), taken apart: attributes of one
+/// letter, separated by commas.
+struct ScramMessage {
+    let text: String
+    let attributes: (Char, String)[]
+
+    init(_ bytes: U8[:]) throws(SaslError) {
+        guard let text = try? String.fromUtf8(bytes) else {
+            throw .Malformed(what: "text that is not UTF-8")
+        }
+
+        var attributes: (Char, String)[] = []
+        for part in text.split(",") {
+            guard let letter = part.first, letter.isAsciiLetter, part.dropFirst(1).hasPrefix("=") else {
+                throw .Malformed(what: "something that is no attribute")
+            }
+
+            attributes.append((letter, part.dropFirst(2).toString()))
+        }
+
+        self.text = text
+        self.attributes = attributes
+    }
+
+    /// The value of the attribute, which must be at the place.
+    fn value(_ letter: Char, at index: Int) throws(SaslError) -> String {
+        guard index < attributes.count, attributes[index].0 == letter else {
+            throw .Malformed(what: "no '\(letter)' where one is to be")
+        }
+
+        return attributes[index].1
+    }
+
+    /// A name as an attribute's value: '=' and ',' written another way.
+    static fn escaped(_ name: String) -> String {
+        return name.replacing("=", with: "=3D").replacing(",", with: "=2C")
+    }
+}

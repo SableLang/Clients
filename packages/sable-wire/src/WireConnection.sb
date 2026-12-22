@@ -1,0 +1,116 @@
+module Wire
+
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net.Tls
+
+/// A connection to a server: frames read, messages written, and the change
+/// to TLS where a protocol makes it midway. It is over any stream: a
+/// `WireSocket` in a program, a scripted peer in a test.
+///
+/// Read it from one task at a time, and write it from one at a time: a read
+/// and a write may run together, but not with `startTls`.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// // PostgreSQL's way to TLS: a request, and an answer of one letter.
+/// fn secure<S: AsyncReader & AsyncWriter>(_ connection: WireConnection<S>, host: String, _ tls: TlsSettings) async throws(WireError) {
+///     try await connection.write([0, 0, 0, 8, 4, 0xD2, 0x16, 0x2F])
+///     if try await connection.reader.readU8() == 0x53 {
+///         try await connection.startTls(host: host, tls)
+///     } else if !tls.mode.allowsClearText {
+///         throw .TlsRefused
+///     }
+/// }
+/// ```
+public final class WireConnection<S: AsyncReader & AsyncWriter> {
+    /// The stream under it, to be closed. Reading or writing it goes around
+    /// the buffer and TLS.
+    public let transport: S
+
+    /// What the server sends.
+    public let reader: WireReader<WireStream<S>>
+    let stream: WireStream<S>
+
+    /// Over the stream, reading frames of at most so many bytes.
+    public init(_ transport: S, maximumByteCount: Int) {
+        self.transport = transport
+        stream = WireStream(transport)
+        reader = WireReader(stream, maximumByteCount: maximumByteCount)
+    }
+
+    /// Whether what is sent is encrypted.
+    public var isEncrypted: Bool => stream.tls != none
+
+    /// The server's certificates, its own first; none in clear text. What
+    /// channel binding is of.
+    public var peerCertificates: Certificate[] => stream.tls?.peerCertificates ?? []
+
+    /// The application protocol agreed on in the TLS handshake, if any.
+    public var applicationProtocol: String? => stream.tls?.applicationProtocol
+
+    /// All of the bytes written. Of a write that throws some may have gone,
+    /// and the connection is then of no more use.
+    public fn write(_ bytes: U8[:]) async throws(WireError) {
+        do {
+            try await stream.write(bytes)
+        } catch {
+            throw .Io(error)
+        }
+    }
+
+    /// All the buffer holds written, and the buffer emptied, its room kept
+    /// for the next message.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// fn ping<S: AsyncReader & AsyncWriter>(_ connection: WireConnection<S>, _ message: inout ByteBuffer) async throws(WireError) {
+    ///     message.writeU8(0x50)
+    ///     try await connection.write(draining: &message)
+    ///     assert(message.isEmpty)
+    /// }
+    /// ```
+    public fn write(draining message: inout ByteBuffer) async throws(WireError) {
+        let endian = message.endian
+        let bytes = message.takeBytes()
+        try await write(bytes)
+        message = ByteBuffer(reusing: move bytes, endian: endian)
+    }
+
+    /// The change to TLS, once the server has agreed to it: everything read
+    /// and written after goes through it. The host is the one connected to,
+    /// which the server's certificate must be of in the mode `Verified`.
+    ///
+    /// Bytes that came already are refused (`ClearTextBeforeTls`), as they
+    /// came in clear text, and anyone between could have sent them. The
+    /// connection is of no use after this throws.
+    public fn startTls(host: String, _ settings: TlsSettings) async throws(WireError) {
+        precondition(settings.mode.asksForTls, "TLS begun with settings that turn it off")
+        precondition(!isEncrypted, "TLS begun twice")
+        if reader.bufferedByteCount > 0 {
+            throw .ClearTextBeforeTls(byteCount: reader.bufferedByteCount)
+        }
+
+        do {
+            stream.tls = try await .connect(transport, host: settings.serverName ?? host, options: settings.effectiveOptions)
+        } catch {
+            throw .Tls(error)
+        }
+    }
+
+    /// The server told that no more is written, where the connection is
+    /// encrypted (TLS's close_notify). The transport is still to be closed.
+    public fn finishTls() async throws(WireError) {
+        guard let tls = stream.tls else {
+            return
+        }
+
+        do {
+            try await tls.close()
+        } catch {
+            throw .Io(error)
+        }
+    }
+}

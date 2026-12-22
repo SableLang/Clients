@@ -1,0 +1,220 @@
+module WireReaderTests
+
+import ClientTesting
+import Sable.IO
+import Sable.Testing
+import Wire
+
+/// A source of the bytes that is cancelled once, after so many of them, and
+/// keeps the most it was asked for in one read.
+final class Faulty: AsyncReader {
+    var bytes: U8[]
+    var failsAfter: Int?
+    var mostAsked = 0
+
+    init(_ bytes: U8[], failsAfter: Int? = none) {
+        self.bytes = bytes
+        self.failsAfter = failsAfter
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        mostAsked = mostAsked.max(other: count)
+        if failsAfter == 0 {
+            failsAfter = none
+            throw .Cancelled
+        }
+
+        let given = bytes.prefix(count.min(other: failsAfter ?? count)).toArray()
+        bytes = bytes[given.count...].toArray()
+        failsAfter = failsAfter.map { $0 - given.count }
+        return given
+    }
+}
+
+/// One of everything a frame is made of, read and checked.
+async fn readEverything(_ reader: WireReader<ScriptedPeer>) throws {
+    expect(try await reader.readU8() == 0x01)
+    expect(try await reader.readU16(.Big) == 0x0203)
+    expect(try await reader.readU16(.Little) == 0x0302)
+    expect(try await reader.readU32(.Big) == 0x0405_0607)
+    expect(try await reader.readU32(.Little) == 0x0706_0504)
+    expect(try await reader.readU64(.Big) == 0x0102_0304_0506_0708)
+    expect(try await reader.readU64(.Little) == 0x0807_0605_0403_0201)
+    expect(try await reader.readVarUInt() == 300)
+    assertEqual((try await reader.readBytes(3)).toArray(), [9, 8, 7])
+    expect(try await reader.readUtf8(byteCount: 3) == "hé")
+    assertEqual((try await reader.readUntil([13, 10])).toArray(), [0x61, 13, 0x62])
+    assertEqual((try await reader.readUntil([0])).toArray(), [])
+    expect(!(try await reader.hasMore()))
+}
+
+let everything: U8[] = [
+    0x01,
+    0x02, 0x03, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x04, 0x05, 0x06, 0x07,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0xAC, 0x02,
+    9, 8, 7,
+    0x68, 0xC3, 0xA9,
+    0x61, 13, 0x62, 13, 10,
+    0,
+]
+
+@test
+async fn readsFramesSplitAtEveryByte() throws {
+    for split in 0...everything.count {
+        let peer = ScriptedPeer([.Send(everything)], split: split)
+        try await readEverything(WireReader(peer, maximumByteCount: 64, capacity: 16))
+        try peer.finish()
+    }
+}
+
+@test(arguments: [1, 2, 3, 5, 7, 16, 100])
+async fn readsFramesInPiecesOfAnySize(_ fragment: Int) throws {
+    let peer = ScriptedPeer([.Send(everything)], fragment: fragment)
+    try await readEverything(WireReader(peer, maximumByteCount: 64, capacity: 16))
+}
+
+/// The connection lost, or closed, at every byte of a frame is an error,
+/// and never a shorter frame.
+@test
+async fn aFrameCutShortAtEveryByteIsAnError() throws {
+    for cut in 0..<8 {
+        let closed = WireReader(ScriptedPeer([.Send(U8[](repeating: 7, count: cut))]), maximumByteCount: 64)
+        do {
+            _ = try await closed.readBytes(8)
+            fail("a frame of \(cut) bytes was read as one of 8")
+        } catch WireError.ClosedMidway { }
+
+        let lost = WireReader(ScriptedPeer([.Send(U8[](repeating: 7, count: 8))], lostAfter: cut), maximumByteCount: 64)
+        do {
+            _ = try await lost.readBytes(8)
+            fail("a frame lost after \(cut) bytes was read")
+        } catch WireError.Io(let error) {
+            expect(error.description() == IoError.Disconnected.description())
+        }
+    }
+}
+
+@test
+async fn aFrameLongerThanTheLimitIsRefusedUnread() throws {
+    let peer = ScriptedPeer([.Send([1, 2, 3])])
+    let reader = WireReader(peer, maximumByteCount: 16)
+    await expectThrows(saying: "the server sent 17 bytes where 16 is the most") { _ = try await reader.readBytes(17) }
+    await expectThrows(saying: "the server sent a length below zero") { _ = try await reader.readBytes(-1) }
+    expect(peer.readByteCount == 0)
+    reader.maximumByteCount = 32
+    await expectThrows(saying: "the server closed the connection within a message") { _ = try await reader.readBytes(17) }
+}
+
+/// A length within a generous limit makes no room for bytes that have not
+/// come.
+@test
+async fn aLengthAloneMakesNoRoom() throws {
+    let source = Faulty(U8[](repeating: 1, count: 100))
+    let reader = WireReader(source, maximumByteCount: 1 << 40, capacity: 16)
+    await expectThrows(saying: "the server closed the connection within a message") { _ = try await reader.readBytes(1 << 40) }
+    expect(reader.bufferedByteCount == 100)
+    expect(source.mostAsked <= 256)
+}
+
+@test
+async fn aLongFrameIsReadThroughASmallBuffer() throws {
+    let bytes = U8[].init((0..<100_000).map { U8($0 % 251) })
+    let reader = WireReader(ScriptedPeer([.Send([1, 2, 3]), .Send(bytes), .Send([4])], fragment: 777), maximumByteCount: 1 << 20, capacity: 16)
+    assertEqual((try await reader.readBytes(3)).toArray(), [1, 2, 3])
+    expect((try await reader.readBytes(bytes.count)) == bytes[0...])
+    expect(try await reader.readU8() == 4)
+}
+
+/// A slice is still what was read after the buffer was read into again.
+@test
+async fn aSliceKeptIsNotOverwritten() throws {
+    let reader = WireReader(ScriptedPeer([.Send([1, 2, 3, 4]), .Send([5, 6, 7, 8])]), maximumByteCount: 64, capacity: 16)
+    let first = try await reader.readBytes(4)
+    let second = try await reader.readBytes(4)
+    assertEqual(first.toArray(), [1, 2, 3, 4])
+    assertEqual(second.toArray(), [5, 6, 7, 8])
+}
+
+@test
+async fn peekingTakesNothing() throws {
+    let reader = WireReader(ScriptedPeer([.Send([1, 2, 3])]), maximumByteCount: 64)
+    assertEqual((try await reader.peekBytes(2)).toArray(), [1, 2])
+    assertEqual((try await reader.readBytes(3)).toArray(), [1, 2, 3])
+}
+
+@test
+async fn aVariableLengthIntegerHasALimit() throws {
+    let largest = WireReader(ScriptedPeer([.Send([0xFF, 0xFF, 0xFF, 0x7F])]), maximumByteCount: 64)
+    expect(try await largest.readVarUInt(maximumByteCount: 4) == 268_435_455)
+    let wide = WireReader(ScriptedPeer([.Send(U8[](repeating: 0xFF, count: 9)), .Send([1])]), maximumByteCount: 64)
+    expect(try await wide.readVarUInt() == U64.max)
+    for (bytes, most) in [([0xFF, 0xFF, 0xFF, 0xFF, 1], 4), ([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2], 10)] as (U8[], Int)[] {
+        let reader = WireReader(ScriptedPeer([.Send(bytes)]), maximumByteCount: 64)
+        await expectThrows(saying: "the server sent a variable-length integer that is too long") { _ = try await reader.readVarUInt(maximumByteCount: most) }
+    }
+}
+
+@test
+async fn textMustBeUtf8() throws {
+    let reader = WireReader(ScriptedPeer([.Send([0x61, 0xFF])]), maximumByteCount: 64)
+    await expectThrows(saying: "the server sent text that is not UTF-8") { _ = try await reader.readUtf8(byteCount: 2) }
+}
+
+@test
+async fn aDelimiterThatNeverComesIsGivenUpAtTheLimit() throws {
+    let reader = WireReader(ScriptedPeer([.Send(U8[](repeating: 0x61, count: 1000))], fragment: 10), maximumByteCount: 50, capacity: 16)
+    do {
+        _ = try await reader.readUntil([10])
+        fail("a line without an end was read")
+    } catch WireError.TooLong(let count, let maximum) {
+        expect(count <= 60 && maximum == 50)
+    }
+}
+
+@test
+async fn aLineOverTheLimitIsRefusedThoughItsEndCame() throws {
+    let reader = WireReader(ScriptedPeer([.Send([1, 1, 1, 1, 10])]), maximumByteCount: 3)
+    await expectThrows(saying: "the server sent 4 bytes where 3 is the most") { _ = try await reader.readUntil([10]) }
+}
+
+/// The first byte of a delimiter, over and over, before it.
+@test
+async fn aDelimiterIsFoundAfterAFalseStart() throws {
+    let reader = WireReader(ScriptedPeer([.Send([13, 13, 13, 10, 1])], fragment: 1), maximumByteCount: 64)
+    assertEqual((try await reader.readUntil([13, 10])).toArray(), [13, 13])
+    expect(try await reader.readU8() == 1)
+}
+
+/// What a cancelled read, or any that throws, had got is not lost.
+@test
+async fn aReadThatFailedMayBeMadeAgain() throws {
+    let source = Faulty([1, 2, 3, 4], failsAfter: 2)
+    let reader = WireReader(source, maximumByteCount: 64)
+    await expectThrows(saying: IoError.Cancelled.description()) { _ = try await reader.readBytes(4) }
+    assertEqual((try await reader.readBytes(4)).toArray(), [1, 2, 3, 4])
+}
+
+/// However the bytes come, the same frames are read.
+@test
+async fn anyFramesInAnyPiecesAreReadBack() throws {
+    await forAll(cases: 60) { (frames: U8[][]) in
+        var sent: U8[] = []
+        for frame in frames {
+            sent.append(U8(frame.count >> 8))
+            sent.append(U8(frame.count & 0xFF))
+            sent.append(contentsOf: frame)
+        }
+
+        for fragment in [1, 3, 4096] {
+            let reader = WireReader(ScriptedPeer([.Send(sent)], fragment: fragment), maximumByteCount: 65535, capacity: 16)
+            for frame in frames {
+                let count = Int(try await reader.readU16(.Big))
+                assertEqual((try await reader.readBytes(count)).toArray(), frame)
+            }
+
+            expect(!(try await reader.hasMore()))
+        }
+    }
+}

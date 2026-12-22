@@ -1,0 +1,65 @@
+module Wire
+
+import Sable.Crypto.X509
+import Sable.Net.Tls
+
+/// The one TLS setting of every client: whether it is used, and how.
+///
+/// ```sable
+/// let remote = TlsSettings.standard(for: .Tcp(host: "db.example", port: 5432))
+/// assert(remote.mode == .Verified)
+/// let local = TlsSettings.standard(for: .Unix(path: "/tmp/db"))
+/// assert(local.mode == .Off)
+/// ```
+public struct TlsSettings: Sendable {
+    /// Whether TLS is used, and whether the server is verified.
+    public let mode: TlsMode
+
+    /// Everything else of the connection: the certificates trusted, the
+    /// client's own certificate and its key, the versions and the
+    /// application protocols. Its `trust` counts in the mode `Verified`
+    /// alone.
+    public var options: TlsClientOptions
+
+    /// The name the server's certificate is to be of, where it is not the
+    /// host connected to.
+    public var serverName: String? = none
+
+    /// The mode, with the options given; with none, those of the library,
+    /// which trust the system's certificates. They take a while to read, so
+    /// they are read only where the mode verifies the server.
+    public init(_ mode: TlsMode, options: TlsClientOptions? = none) {
+        self.mode = mode
+        self.options = options ?? (mode.verifiesServer ? TlsClientOptions() : TlsClientOptions(trust: .Pinned([])))
+    }
+
+    /// What a connection to the endpoint uses if nothing is said:
+    ///
+    /// - `Verified` for any host that is not this machine.
+    /// - `Preferred` for this machine's own over TCP. Whoever could stand
+    ///   between is on the machine already, and a server for development
+    ///   has a certificate nobody signed, or none.
+    /// - `Off` for a Unix socket, which no server here encrypts.
+    public static fn standard(for endpoint: WireEndpoint) -> TlsSettings {
+        if case .Unix(_) = endpoint {
+            return TlsSettings(.Off)
+        }
+
+        return TlsSettings(endpoint.isLocal ? .Preferred : .Verified)
+    }
+
+    /// The options a connection is made with: those given, trusting any
+    /// certificate where the mode does not verify the server.
+    var effectiveOptions: TlsClientOptions {
+        get {
+            if mode.verifiesServer {
+                return options
+            }
+
+            var lenient = options
+            let verifier = options.trust.verifier ?? CertificateVerifier(roots: TrustStore([]))
+            lenient.trust = .Validated(verifier: verifier, check: { _ in })
+            return lenient
+        }
+    }
+}

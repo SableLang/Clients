@@ -10,8 +10,9 @@ only that one. No client wraps a C library but SQLite's, as SQLite is one.
 
 ## Status
 
-The workspace is set up and every client is planned: the packages below are
-empty, and none is published (`publish: false` in each `package.sb`).
+What the clients share is written: the wire layer, SASL and the test support.
+Every client is still planned: its package is empty. None is published
+(`publish: false` in each `package.sb`).
 [#1](https://github.com/SableLang/Clients/issues/1) tracks the work client by
 client, in the order it has to happen.
 
@@ -29,13 +30,20 @@ client, in the order it has to happen.
 | `sable-kafka` | `Kafka` | Kafka | planned | [#48](https://github.com/SableLang/Clients/issues/48), [#57](https://github.com/SableLang/Clients/issues/57)–[#62](https://github.com/SableLang/Clients/issues/62) |
 | `sable-kubernetes` | `Kubernetes` | the Kubernetes API | planned | [#73](https://github.com/SableLang/Clients/issues/73)–[#87](https://github.com/SableLang/Clients/issues/87) |
 
+And what they share, which is not for programs:
+
+| Package | Module | What it is | State | Issues |
+|---|---|---|---|---|
+| `sable-wire` | `Wire` | framed reading, TCP and Unix sockets, and changing to TLS midway | written | [#6](https://github.com/SableLang/Clients/issues/6) |
+| | `Wire.Sasl` | PLAIN, SCRAM and OAUTHBEARER | written | [#7](https://github.com/SableLang/Clients/issues/7) |
+| `sable-client-testing` | `ClientTesting` | for the clients' tests, never published: servers in containers, a scripted peer, certificates | written | [#5](https://github.com/SableLang/Clients/issues/5) |
+
 These are decided to be packages of their own too, and are added by the
 issues that choose the rest of their names:
 
 | Package | What it is | Issues |
 |---|---|---|
 | `sable-db` | the query layer and `sable db migrate`, without the drivers | [#29](https://github.com/SableLang/Clients/issues/29)–[#38](https://github.com/SableLang/Clients/issues/38) |
-| not named yet | what the clients share: the wire layer and SASL; published for them, not for programs | [#6](https://github.com/SableLang/Clients/issues/6), [#7](https://github.com/SableLang/Clients/issues/7) |
 | not named yet | a `DistributedCache` for `Sable.Caching` on `sable-redis`, which then does not need `Sable.Caching` | [#46](https://github.com/SableLang/Clients/issues/46) |
 | not named yet | hubs compatible with SignalR: the server and the client apart, over a shared protocol | [#63](https://github.com/SableLang/Clients/issues/63)–[#72](https://github.com/SableLang/Clients/issues/72) |
 

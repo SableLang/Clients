@@ -1,0 +1,9 @@
+module ScramHashTests
+
+import Sable.Testing
+import Wire.Sasl
+
+@test
+fn namesItsMechanism() {
+    expect(ScramHash.Sha256.mechanism == "SCRAM-SHA-256" && ScramHash.Sha512.mechanism == "SCRAM-SHA-512")
+}

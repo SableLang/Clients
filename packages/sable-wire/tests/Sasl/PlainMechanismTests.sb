@@ -1,0 +1,31 @@
+module PlainMechanismTests
+
+import Sable.Testing
+import Sable.Text
+import Wire.Sasl
+
+@test
+async fn sendsTheNameAndThePassword() throws {
+    var plain = try PlainMechanism(userName: "Kurt", password: "xipj3plmq", authorizationIdentity: "Ursel", isEncrypted: true)
+    expect(plain.name == "PLAIN" && !plain.isComplete)
+    assertEqual(try await plain.start(), "Ursel\0Kurt\0xipj3plmq".utf8Bytes())
+    expect(plain.isComplete)
+    expect(try plain.respond(to: []) == none)
+    expectThrows(SaslError.OutOfOrder) { _ = try plain.respond(to: [1]) }
+    await expectThrows(SaslError.OutOfOrder) { _ = try await plain.start() }
+}
+
+@test
+async fn isRefusedInClearTextUnlessAllowed() throws {
+    expectThrows(SaslError.ClearText(mechanism: "PLAIN")) { _ = try PlainMechanism(userName: "u", password: "secret", isEncrypted: false) }
+    var plain = try PlainMechanism(userName: "u", password: "p", isEncrypted: false, allowsClearText: true)
+    assertEqual(try await plain.start(), "\0u\0p".utf8Bytes())
+}
+
+/// A zero would end the field, and what follows be taken for the next.
+@test(arguments: [("a\0b", "p", "", "user name"), ("u", "p\0secret", "", "password"), ("u", "p", "a\0b", "authorization identity")])
+fn aZeroIsRefusedAndNotShown(_ user: String, _ password: String, _ identity: String, _ what: String) {
+    let error = expectThrows(SaslError.self) { _ = try PlainMechanism(userName: user, password: password, authorizationIdentity: identity, isEncrypted: true) }
+    expect(error == .Unusable(what: what, why: "has a character of code zero"))
+    expect(!error!.description().contains("secret"))
+}

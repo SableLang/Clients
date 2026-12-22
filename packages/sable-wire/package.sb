@@ -1,0 +1,25 @@
+import Sable.Build
+
+// Published for the clients that depend on it, not for programs. `publish`
+// stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-wire",
+    version: "0.1.0",
+    edition: 2027,
+    description: "What the Sable clients share: framed streams, TLS and SASL. For the clients, not for programs.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Wire"),
+        .core("Wire.Sasl"),
+    ],
+    dependencies: [],
+    devDependencies: [
+        .path("sable-client-testing", "../sable-client-testing"),
+    ],
+}

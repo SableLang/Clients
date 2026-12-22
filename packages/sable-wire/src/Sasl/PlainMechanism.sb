@@ -1,0 +1,59 @@
+module Wire.Sasl
+
+import Sable.Crypto
+import Sable.Text
+
+/// PLAIN (RFC 4616): the user name and the password as they are, so only
+/// over TLS, unless the caller allows clear text.
+///
+/// ```sable
+/// var plain = try! PlainMechanism(userName: "tim", password: "tanstaaftanstaaf", isEncrypted: true)
+/// assert(try! await plain.start() == "\0tim\0tanstaaftanstaaf".utf8.toArray())
+/// assert((try? PlainMechanism(userName: "tim", password: "x", isEncrypted: false)) == none)
+/// ```
+public struct PlainMechanism: SaslMechanism {
+    let message: SymmetricKey
+    var hasStarted = false
+
+    /// The login of the user, over a connection that is encrypted or not:
+    /// `ClearText` where it is not, unless that is allowed. An authorization
+    /// identity is for a user who acts as another.
+    public init(userName: String, password: String, authorizationIdentity: String = "", isEncrypted: Bool, allowsClearText: Bool = false) throws(SaslError) {
+        if !isEncrypted && !allowsClearText {
+            throw .ClearText(mechanism: "PLAIN")
+        }
+
+        for (what, text) in [("authorization identity", authorizationIdentity), ("user name", userName), ("password", password)] {
+            if text.contains("\0") {
+                throw .Unusable(what: what, why: "has a character of code zero")
+            }
+        }
+
+        var bytes = "\(authorizationIdentity)\0\(userName)\0\(password)".utf8Bytes()
+        message = SymmetricKey(bytes)
+        secureZero(&bytes[0...])
+    }
+
+    public var name: String => "PLAIN"
+
+    public var isComplete: Bool => hasStarted
+
+    public mutating async fn start() throws(SaslError) -> U8[] {
+        if hasStarted {
+            throw .OutOfOrder
+        }
+
+        hasStarted = true
+        return message.bytes()
+    }
+
+    /// Nothing: the server has all there is. A message that is not empty is
+    /// out of order.
+    public mutating fn respond(to message: U8[:]) throws(SaslError) -> U8[]? {
+        if !hasStarted || !message.isEmpty {
+            throw .OutOfOrder
+        }
+
+        return none
+    }
+}

@@ -1,0 +1,16 @@
+module SaslErrorTests
+
+import Sable.Testing
+import Wire.Sasl
+
+@test(arguments: [
+    (.ClearText(mechanism: "PLAIN"), "PLAIN sends a secret in clear text, and the connection is not encrypted"),
+    (.IterationCount(1, least: 2, most: 3), "the server asked for 1 iterations, where 2 to 3 are allowed"),
+    (.WrongServerSignature, "the server did not prove that it knows the password"),
+    (.Malformed(what: "no salt"), "the server's login message has no salt"),
+    (.OutOfOrder, "a login message came out of order"),
+    (.NoToken, "no token was given"),
+])
+fn saysWhatWentWrong(_ error: SaslError, _ text: String) {
+    assertEqual(error.description(), text)
+}

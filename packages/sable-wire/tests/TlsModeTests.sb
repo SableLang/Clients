@@ -1,0 +1,9 @@
+module TlsModeTests
+
+import Sable.Testing
+import Wire
+
+@test(arguments: [(.Off, true, false, false), (.Preferred, true, true, false), (.Required, false, true, false), (.Verified, false, true, true)])
+fn saysWhatItAllows(_ mode: TlsMode, _ clear: Bool, _ asks: Bool, _ verifies: Bool) {
+    expect(mode.allowsClearText == clear && mode.asksForTls == asks && mode.verifiesServer == verifies)
+}

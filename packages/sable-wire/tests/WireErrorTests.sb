@@ -1,0 +1,12 @@
+module WireErrorTests
+
+import Sable.Testing
+import Wire
+
+@test
+fn saysWhatWentWrong() {
+    assertEqual(WireError.Io(.TimedOut).description(), "it took too long")
+    assertEqual(WireError.TlsRefused.description(), "the server refused TLS, which the settings require")
+    assertEqual(WireError.ClearTextBeforeTls(byteCount: 3).description(), "3 bytes came in clear text before the change to TLS")
+    assertEqual(WireError.Tls(.Closed).description(), "TLS failed: the connection is closed")
+}

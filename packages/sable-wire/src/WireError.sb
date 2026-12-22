@@ -1,0 +1,48 @@
+module Wire
+
+import Sable.IO
+import Sable.Net.Tls
+
+/// Why a connection could not be made, or could not be read or written on.
+/// None holds what the server sent, which may be a secret sent back.
+///
+/// ```sable
+/// let error = WireError.TooLong(byteCount: 5000, maximum: 1024)
+/// assert(error.description() == "the server sent 5000 bytes where 1024 is the most")
+/// ```
+public union WireError: Error {
+    /// The stream under it failed.
+    Io(IoError)
+
+    /// The server closed the connection within a frame.
+    ClosedMidway
+
+    /// The server sent, or announced, more than the limit.
+    TooLong(byteCount: Int, maximum: Int)
+
+    /// What the server sent is not in the protocol's form.
+    Malformed(what: String)
+
+    /// The server refused TLS, and the settings ask for it.
+    TlsRefused
+
+    /// Bytes came in clear text after the server agreed to TLS and before
+    /// the handshake: whoever is between could have put them there, so
+    /// they are not to be taken for what came through TLS.
+    ClearTextBeforeTls(byteCount: Int)
+
+    /// The change to TLS failed: the certificate, or the handshake.
+    Tls(TlsError)
+
+    public fn description() -> String {
+        return match self {
+            case .Io(let error)                   => error.description()
+            case .ClosedMidway                    => "the server closed the connection within a message"
+            case .TooLong(let count, let maximum) => "the server sent \(count) bytes where \(maximum) is the most"
+            case .Malformed(let what)             => "the server sent \(what)"
+            case .TlsRefused                      => "the server refused TLS, which the settings require"
+            case .ClearTextBeforeTls(let count)   => "\(count) bytes came in clear text before the change to TLS"
+            case .Tls(let error)                  => "TLS failed: \(error.description())"
+        }
+    }
+}

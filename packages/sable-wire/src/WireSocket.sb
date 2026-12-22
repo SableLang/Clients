@@ -1,0 +1,61 @@
+module Wire
+
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+/// A socket connected to a server, over TCP or a Unix domain socket.
+///
+/// ```sable
+/// fn ping(_ endpoint: WireEndpoint) async throws -> U8[] {
+///     let socket = try await WireSocket.connect(to: endpoint, timeout: .seconds(5))
+///     try await socket.write([1])
+///     return try await socket.read(upTo: 16)
+/// }
+/// ```
+public union WireSocket: AsyncReader, AsyncWriter, Sendable {
+    Tcp(TcpStream)
+    Unix(UnixStream)
+
+    /// A connection to the endpoint. Every address of a host is tried, as
+    /// RFC 8305 has it, and the timeout is for all of them together.
+    public static fn connect(to endpoint: WireEndpoint, timeout: Duration? = none) async throws(WireError) -> WireSocket {
+        do {
+            return match endpoint {
+                case .Tcp(let host, let port) => .Tcp(try await TcpStream.connect(host: host, port: port, timeout: timeout))
+                case .Unix(let path)          => .Unix(try await UnixStream.connect(path, timeout: timeout))
+            }
+        } catch {
+            throw .Io(error)
+        }
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return match self {
+            case .Tcp(let stream)  => try await stream.read(upTo: count)
+            case .Unix(let stream) => try await stream.read(upTo: count)
+        }
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        return match self {
+            case .Tcp(let stream)  => try await stream.read(into: &bytes)
+            case .Unix(let stream) => try await stream.read(into: &bytes)
+        }
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        match self {
+            case .Tcp(let stream)  => try await stream.write(bytes)
+            case .Unix(let stream) => try await stream.write(bytes)
+        }
+    }
+
+    /// Closed both ways: a task waiting on it wakes and throws.
+    public fn close() {
+        match self {
+            case .Tcp(let stream)  => stream.close()
+            case .Unix(let stream) => stream.close()
+        }
+    }
+}

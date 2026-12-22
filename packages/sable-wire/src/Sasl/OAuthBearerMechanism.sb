@@ -1,0 +1,87 @@
+module Wire.Sasl
+
+import Sable.Text
+
+/// OAUTHBEARER (RFC 7628): a bearer token, which the closure gives anew for
+/// each login. Whoever has the token has the login, so it goes only over
+/// TLS, unless the caller allows clear text.
+///
+/// ```sable
+/// var bearer = try! OAuthBearerMechanism(isEncrypted: true) { "abc123" }
+/// assert(try! await bearer.start() == "n,,\u{1}auth=Bearer abc123\u{1}\u{1}".utf8.toArray())
+/// ```
+public struct OAuthBearerMechanism: SaslMechanism {
+    let token: @Sendable async () throws -> String
+    let authorizationIdentity: String
+    let extensions: (String, String)[]
+    var hasStarted = false
+    var isRefused = false
+
+    /// The login by the token the closure gives. The extensions are keys and
+    /// values sent beside it: `host` and `port`, or Kafka's own.
+    public init(
+        authorizationIdentity: String = "",
+        extensions: (String, String)[] = [],
+        isEncrypted: Bool,
+        allowsClearText: Bool = false,
+        token: @escaping @Sendable async () throws -> String
+    ) throws(SaslError) {
+        if !isEncrypted && !allowsClearText {
+            throw .ClearText(mechanism: "OAUTHBEARER")
+        }
+
+        for (key, value) in extensions {
+            let isKey = !key.isEmpty && !key.contains(where: { !$0.isAsciiLetter })
+            if !isKey || key == "auth" || value.contains(where: { $0.codePoint < 0x20 && $0 != '\t' && $0 != '\r' && $0 != '\n' }) {
+                throw .Unusable(what: "extension", why: "is not one RFC 7628 allows")
+            }
+        }
+
+        self.authorizationIdentity = authorizationIdentity
+        self.extensions = extensions
+        self.token = token
+    }
+
+    public var name: String => "OAUTHBEARER"
+
+    public var isComplete: Bool => hasStarted && !isRefused
+
+    public mutating async fn start() throws(SaslError) -> U8[] {
+        if hasStarted {
+            throw .OutOfOrder
+        }
+
+        guard let token = try? await self.token() else {
+            throw .NoToken
+        }
+
+        // RFC 6750's b64token: anything else could begin a field of its own.
+        if token.isEmpty || token.contains(where: { !$0.isAsciiLetter && !$0.isAsciiDigit && !"-._~+/=".contains($0) }) {
+            throw .Unusable(what: "token", why: "is not a bearer token")
+        }
+
+        hasStarted = true
+        let identity = authorizationIdentity.isEmpty ? "" : "a=\(ScramMessage.escaped(authorizationIdentity))"
+        var message = "n,\(identity),\u{1}"
+        for (key, value) in extensions {
+            message += "\(key)=\(value)\u{1}"
+        }
+
+        return "\(message)auth=Bearer \(token)\u{1}\u{1}".utf8Bytes()
+    }
+
+    /// The answer to the server's refusal, which it waits for before it
+    /// says that the login failed: from then on this is never complete.
+    public mutating fn respond(to message: U8[:]) throws(SaslError) -> U8[]? {
+        if !hasStarted || isRefused {
+            throw .OutOfOrder
+        }
+
+        if message.isEmpty {
+            return none
+        }
+
+        isRefused = true
+        return [1]
+    }
+}

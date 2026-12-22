@@ -1,0 +1,39 @@
+module Wire.Sasl
+
+/// The client's side of a login by SASL: what to send, message by message.
+/// How the messages are carried is the protocol's own.
+///
+/// A server that says the login succeeded is believed only once
+/// `isComplete` is true: with SCRAM, a server that says so early has not
+/// shown that it knows the password.
+///
+/// ```sable
+/// /// The answers a login sends to the server's messages.
+/// async fn login<M: SaslMechanism>(_ given: M, _ messages: U8[][]) throws(SaslError) -> U8[][] {
+///     var mechanism = given
+///     var sent = [try await mechanism.start()]
+///     for message in messages {
+///         if let answer = try mechanism.respond(to: message) {
+///             sent.append(answer)
+///         }
+///     }
+///
+///     assert(mechanism.isComplete)
+///     return sent
+/// }
+/// ```
+public protocol SaslMechanism: Sendable {
+    /// The mechanism's name, as servers list it.
+    var name: String { get }
+
+    /// Whether the client has what it needs to believe the server's word
+    /// that the login succeeded.
+    var isComplete: Bool { get }
+
+    /// The first message to the server.
+    mutating async fn start() throws(SaslError) -> U8[]
+
+    /// The answer to the server's message; none where there is nothing to
+    /// send.
+    mutating fn respond(to message: U8[:]) throws(SaslError) -> U8[]?
+}

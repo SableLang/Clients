@@ -1,0 +1,21 @@
+module WireEndpointTests
+
+import Sable.Testing
+import Wire
+
+@test(arguments: ["localhost", "LOCALHOST.", "db.localhost", "127.0.0.1", "127.8.9.1", "::1"])
+fn thisMachineIsLocal(_ host: String) {
+    expect(WireEndpoint.Tcp(host: host, port: 1).isLocal)
+}
+
+@test(arguments: ["db.example", "localhost.example", "notlocalhost", "10.0.0.1", "192.168.1.1", "0.0.0.0", "2001:db8::1", ""])
+fn anotherMachineIsNot(_ host: String) {
+    expect(!WireEndpoint.Tcp(host: host, port: 1).isLocal)
+}
+
+@test
+fn saysWhereItIs() {
+    assertEqual(WireEndpoint.Tcp(host: "db", port: 5432).description(), "db:5432")
+    assertEqual(WireEndpoint.Tcp(host: "::1", port: 5432).description(), "[::1]:5432")
+    assertEqual(WireEndpoint.Unix(path: "/tmp/s").description(), "/tmp/s")
+}

@@ -1,0 +1,167 @@
+module ScramMechanismTests
+
+import Sable.Testing
+import Sable.Text
+import Wire.Sasl
+
+let allowed: ClosedRange<Int> = ScramMechanism.leastIterations...ScramMechanism.mostIterations
+
+/// The client of RFC 7677 §3's example.
+fn example(_ password: String = "pencil") throws(SaslError) -> ScramMechanism {
+    return try ScramMechanism(.Sha256, "user", password, .Unsupported, allowed, false, nonce: "rOprNGfwEbeRWgbNEkqO")
+}
+
+let serverFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+let serverFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+
+fn text(_ bytes: U8[]?) -> String => bytes.map { String.fromUtf8Lossy($0) } ?? "nothing"
+
+@test
+async fn theExampleOfRfc7677Passes() throws {
+    var scram = try example()
+    assertEqual(text(try await scram.start()), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+    let answer = try scram.respond(to: serverFirst.utf8Bytes())
+    assertEqual(text(answer), "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    expect(!scram.isComplete)
+    expect(try scram.respond(to: serverFinal.utf8Bytes()) == none)
+    expect(scram.isComplete && scram.name == "SCRAM-SHA-256")
+}
+
+/// Worked out by Python's hashlib and hmac: SHA-512, a name to be escaped,
+/// and a channel binding of the bytes 0 to 31.
+@test
+async fn sha512BoundToAChannelPasses() throws {
+    let binding = ScramChannelBinding.TlsServerEndPoint((0..<32).map { U8($0) })
+    var scram = try ScramMechanism(.Sha512, "a=b,c", "pencil", binding, allowed, false, nonce: "abcdef")
+    expect(scram.name == "SCRAM-SHA-512-PLUS")
+    assertEqual(text(try await scram.start()), "p=tls-server-end-point,,n=a=3Db=2Cc,r=abcdef")
+    let answer = try scram.respond(to: "r=abcdefXYZ,s=MDEyMzQ1Njc4OWFiY2RlZg==,i=4096".utf8Bytes())
+    assertEqual(text(answer), "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=,r=abcdefXYZ,p=3UbHlUrTSFn+/4oD7auHw7/5m50hupyHA4at3q7JKh4zecPfd9BV+TGNp6mEbM2z9cn5PkgGa+LROGaAYPPQbA==")
+    _ = try scram.respond(to: "v=UeAd20TQY6QBZ8mu2OpQBo4jzLF5MqVj7d8dSLaTUVTzC7gYfI0GmNQ4kEKxMUtwF/iyTVrqlheQD07hmlWOeA==".utf8Bytes())
+    expect(scram.isComplete)
+}
+
+@test
+async fn aWrongServerSignatureFailsTheLogin() throws {
+    for wrong in ["v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", "v=AAAA", "v="] {
+        var scram = try example()
+        _ = try await scram.start()
+        _ = try scram.respond(to: serverFirst.utf8Bytes())
+        expectThrows(SaslError.WrongServerSignature) { _ = try scram.respond(to: wrong.utf8Bytes()) }
+        expect(!scram.isComplete)
+
+        // Nor does the right one after it.
+        expectThrows(SaslError.OutOfOrder) { _ = try scram.respond(to: serverFinal.utf8Bytes()) }
+        expect(!scram.isComplete)
+    }
+}
+
+@test(arguments: [
+    ("r=somethingElse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "a nonce that is not the client's and more"),
+    ("r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "a nonce that is not the client's and more"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=,i=4096", "no salt"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=***,i=4096", "no salt"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=QUJD,i=-4096", "no iteration count"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=QUJD,i=99999999999999999999999", "no iteration count"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=QUJD,i=", "no iteration count"),
+    ("r=rOprNGfwEbeRWgbNEkqOx,s=QUJD", "no 'i' where one is to be"),
+    ("m=ext,r=rOprNGfwEbeRWgbNEkqOx,s=QUJD,i=4096", "no 'r' where one is to be"),
+    ("", "something that is no attribute"),
+    ("r", "something that is no attribute"),
+    ("é=1", "something that is no attribute"),
+])
+async fn aServerMessageOutOfFormIsRefused(_ message: String, _ what: String) throws {
+    var scram = try example()
+    _ = try await scram.start()
+    expectThrows(SaslError.Malformed(what: what)) { _ = try scram.respond(to: message.utf8Bytes()) }
+}
+
+@test
+async fn bytesThatAreNoTextAreRefused() throws {
+    var scram = try example()
+    _ = try await scram.start()
+    expectThrows(SaslError.Malformed(what: "text that is not UTF-8")) { _ = try scram.respond(to: [0xFF]) }
+}
+
+/// However a server's message is damaged, the answer is an error.
+@test
+async fn anyBytesOfAServerAreAnErrorAndNoTrap() throws {
+    await forAll { (bytes: U8[]) in
+        var scram = try example()
+        _ = try await scram.start()
+        expectThrows(SaslError.self) { _ = try scram.respond(to: bytes) }
+    }
+}
+
+@test(arguments: [1, 4095, 1_000_001, 2_000_000_000])
+async fn anIterationCountOutOfRangeIsRefused(_ count: Int) throws {
+    var scram = try example()
+    _ = try await scram.start()
+    expectThrows(SaslError.IterationCount(count, least: 4096, most: 1_000_000)) {
+        _ = try scram.respond(to: "r=rOprNGfwEbeRWgbNEkqOx,s=QUJD,i=\(count)".utf8Bytes())
+    }
+}
+
+@test
+async fn aRefusalIsToldByItsCodeAlone() throws {
+    for (sent, code) in [("e=invalid-proof", "invalid-proof"), ("e=pencil", "other-error")] {
+        var scram = try example()
+        _ = try await scram.start()
+        _ = try scram.respond(to: serverFirst.utf8Bytes())
+        expectThrows(SaslError.Rejected(code: code)) { _ = try scram.respond(to: sent.utf8Bytes()) }
+    }
+}
+
+@test
+async fn messagesOutOfOrderAreRefused() throws {
+    var early = try example()
+    expectThrows(SaslError.OutOfOrder) { _ = try early.respond(to: serverFirst.utf8Bytes()) }
+    var twice = try example()
+    _ = try await twice.start()
+    await expectThrows(SaslError.OutOfOrder) { _ = try await twice.start() }
+}
+
+@test
+fn aPasswordSaslPrepRefusesIsUsedOnlyWhenAllowed() throws {
+    expectThrows(SaslError.Unusable(what: "password", why: "has a character that is not allowed")) {
+        _ = try ScramMechanism(.Sha256, userName: "u", password: "bell\u{7}")
+    }
+
+    _ = try ScramMechanism(.Sha256, userName: "u", password: "bell\u{7}", allowsUnprepared: true)
+}
+
+@test
+async fn eachLoginHasANonceOfItsOwn() throws {
+    var one = try ScramMechanism(.Sha256, userName: "u", password: "p")
+    var other = one
+    var third = try ScramMechanism(.Sha256, userName: "u", password: "p")
+    expect(try await one.start() != (try await third.start()))
+    _ = try await other.start()
+}
+
+/// The password in no error, and in no description of what holds it.
+@test
+async fn thePasswordIsNeverShown() throws {
+    let secret = "correct-horse-battery"
+    var shown: String[] = []
+    var scram = try example(secret)
+    shown.append(text(try await scram.start()))
+    shown.append(text(try scram.respond(to: serverFirst.utf8Bytes())))
+    do {
+        _ = try scram.respond(to: "e=\(secret)".utf8Bytes())
+    } catch {
+        shown.append(error.description())
+        shown.append("\(error)")
+    }
+
+    do {
+        _ = try ScramMechanism(.Sha256, userName: "u", password: "\(secret)\u{7}")
+    } catch {
+        shown.append(error.description())
+    }
+
+    expect(shown.count == 5)
+    for text in shown {
+        expect(!text.contains(secret))
+    }
+}

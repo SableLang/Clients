@@ -1,0 +1,36 @@
+module Wire
+
+/// Whether a connection is encrypted, and what is asked of the server for
+/// it. Only `Verified` keeps out someone between: the others may be talked
+/// out of TLS, or into another server's.
+///
+/// ```sable
+/// assert(TlsMode.Preferred.allowsClearText && !TlsMode.Required.allowsClearText)
+/// assert(!TlsMode.Required.verifiesServer)
+/// ```
+@derive(Equatable, Debug)
+public enum TlsMode: Sendable {
+    /// Never encrypted.
+    Off
+
+    /// Encrypted where the server takes TLS, by whatever certificate it
+    /// has, and in clear text where it does not.
+    Preferred
+
+    /// Encrypted or not made, by whatever certificate the server has.
+    Required
+
+    /// Encrypted or not made, the server's certificate being trusted and of
+    /// its host.
+    Verified
+
+    /// Whether the connection goes on in clear text if the server takes no
+    /// TLS.
+    public var allowsClearText: Bool => self == .Off || self == .Preferred
+
+    /// Whether the server is asked for TLS at all.
+    public var asksForTls: Bool => self != .Off
+
+    /// Whether the server must show that it is the host connected to.
+    public var verifiesServer: Bool => self == .Verified
+}

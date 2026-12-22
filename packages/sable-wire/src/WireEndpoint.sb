@@ -1,0 +1,46 @@
+module Wire
+
+import Sable.Net
+
+/// Where a server listens.
+///
+/// ```sable
+/// assert(WireEndpoint.Tcp(host: "::1", port: 5432).description() == "[::1]:5432")
+/// assert(WireEndpoint.Unix(path: "/tmp/.s.PGSQL.5432").isLocal)
+/// assert(!WireEndpoint.Tcp(host: "db.example", port: 5432).isLocal)
+/// ```
+@derive(Equatable, Debug)
+public union WireEndpoint: Sendable {
+    /// A host, by name or by address, and its port.
+    Tcp(host: String, port: Int)
+
+    /// A Unix domain socket.
+    Unix(path: String)
+
+    /// Whether what is sent there stays on this machine: a Unix socket, a
+    /// loopback address, or `localhost` and the names under it, which are
+    /// loopback's alone (RFC 6761 §6.3). A name that only happens to resolve
+    /// to loopback is not: who answers for the name decides that.
+    public var isLocal: Bool {
+        get {
+            match self {
+                case .Unix(_) => return true
+                case .Tcp(let host, _) => {
+                    if let address = try? IpAddress.parse(host) {
+                        return address.isLoopback
+                    }
+
+                    let name = host.lowercased().trimmingSuffix(".")
+                    return name == "localhost" || name.hasSuffix(".localhost")
+                }
+            }
+        }
+    }
+
+    public fn description() -> String {
+        return match self {
+            case .Tcp(let host, let port) => host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+            case .Unix(let path)          => path
+        }
+    }
+}

@@ -1,0 +1,42 @@
+module Wire.Sasl
+
+import Sable.Crypto
+
+/// The hash function of a SCRAM mechanism.
+///
+/// ```sable
+/// assert(ScramHash.Sha256.mechanism == "SCRAM-SHA-256")
+/// ```
+@derive(Equatable, Debug)
+public enum ScramHash: Sendable {
+    Sha256
+    Sha512
+
+    /// The name of the mechanism, without channel binding.
+    public var mechanism: String => match self {
+        case .Sha256 => "SCRAM-SHA-256"
+        case .Sha512 => "SCRAM-SHA-512"
+    }
+
+    fn digest(_ bytes: U8[:]) -> U8[] {
+        return match self {
+            case .Sha256 => Sha256.hash(bytes).bytes
+            case .Sha512 => Sha512.hash(bytes).bytes
+        }
+    }
+
+    fn code(_ bytes: U8[:], _ key: SymmetricKey) -> U8[] {
+        return match self {
+            case .Sha256 => Hmac<Sha256>.authenticationCode(for: bytes, using: key).bytes
+            case .Sha512 => Hmac<Sha512>.authenticationCode(for: bytes, using: key).bytes
+        }
+    }
+
+    /// RFC 5802's SaltedPassword.
+    fn salted(_ password: SymmetricKey, salt: U8[:], iterations: Int) throws(CryptoError) -> SymmetricKey {
+        return match self {
+            case .Sha256 => try Pbkdf2<Sha256>.deriveKey(from: password, salt: salt, iterations: iterations, byteCount: 32)
+            case .Sha512 => try Pbkdf2<Sha512>.deriveKey(from: password, salt: salt, iterations: iterations, byteCount: 64)
+        }
+    }
+}

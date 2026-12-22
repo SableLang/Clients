@@ -1,0 +1,15 @@
+module Wire
+
+// What every client does with a connection before its own protocol begins
+// (#6): connecting over TCP or a Unix socket, reading frames off a stream
+// without allocating for each or without bound, and changing to TLS midway.
+//
+// Messages are built with the library's `ByteBuffer` and their contents read
+// with its `ByteReader`; there is no other spelling of either here. SASL is
+// the module Wire.Sasl. What belongs to one protocol belongs to its client.
+//
+// It is for the clients, not for programs: what a program may see of it, a
+// client says in types of its own or names itself.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

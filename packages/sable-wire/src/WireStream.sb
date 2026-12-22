@@ -1,0 +1,41 @@
+module Wire
+
+import Sable.IO
+import Sable.Net.Tls
+
+/// A stream that begins in clear text and may change to TLS: what is read
+/// and written goes through TLS from then on. Read it from one task at a
+/// time and write it from one at a time; a read and a write may run
+/// together, but not while it changes.
+public final class WireStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWriter {
+    let transport: S
+    var tls: TlsStream<S>? = none
+
+    init(_ transport: S) {
+        self.transport = transport
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if let tls {
+            return try await tls.read(upTo: count)
+        }
+
+        return try await transport.read(upTo: count)
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if let tls {
+            return try await tls.read(into: &bytes)
+        }
+
+        return try await transport.read(into: &bytes)
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        if let tls {
+            try await tls.write(bytes)
+        } else {
+            try await transport.write(bytes)
+        }
+    }
+}
