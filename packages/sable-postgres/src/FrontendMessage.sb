@@ -1,0 +1,194 @@
+module Postgres
+
+import Sable.Text
+
+/// A message of the client's (PostgreSQL's documentation, "Message
+/// Formats").
+///
+/// ```sable
+/// var buffer = ByteBuffer(endian: .Big)
+/// FrontendMessage.Sync.encode(into: &buffer)
+/// assert(buffer.bytes == [0x53, 0, 0, 0, 4])
+/// ```
+public union FrontendMessage {
+    /// Asks for TLS, before anything else.
+    SslRequest
+
+    /// Begins a session of protocol 3.0: `user`, `database` and settings.
+    Startup((String, String)[])
+
+    /// Asks, on a connection of its own, that a session's statement stop.
+    CancelRequest(process: I32, key: U8[])
+
+    /// The password, or its hash, ended by a zero.
+    Password(String)
+    SaslInitialResponse(mechanism: String, U8[])
+    SaslResponse(U8[])
+
+    /// A statement, or several, by the simple protocol.
+    Query(String)
+
+    /// A statement prepared, with its parameters' types; 0 for one the
+    /// server is to infer. The empty name is the unnamed one's.
+    Parse(name: String, sql: String, types: U32[])
+
+    /// Values bound to a statement's parameters, none being NULL. The
+    /// formats are whether each value, and each column, is in binary: none
+    /// for all in text, one for all alike.
+    Bind(portal: String, statement: String, formats: Bool[], values: (U8[:]?)[], results: Bool[])
+    DescribeStatement(String)
+    DescribePortal(String)
+
+    /// A portal run for at most so many rows; 0 for all.
+    Execute(portal: String, maximumRowCount: I32)
+    CloseStatement(String)
+    ClosePortal(String)
+    Flush
+    Sync
+    CopyData(U8[:])
+    CopyDone
+    CopyFail(reason: String)
+    Terminate
+
+    /// Whether a text of it has a zero, which would end it early and make
+    /// what follows be read as something else: it is not to be sent.
+    public var hasZero: Bool => texts.contains { $0.contains("\0") }
+
+    var texts: String[] => match self {
+        case .Startup(let settings)                    => settings.flatMap { [$0.0, $0.1] }
+        case .Password(let text)                       => [text]
+        case .SaslInitialResponse(let mechanism, _)    => [mechanism]
+        case .Query(let sql)                           => [sql]
+        case .Parse(let name, let sql, _)              => [name, sql]
+        case .Bind(let portal, let statement, _, _, _) => [portal, statement]
+        case .DescribeStatement(let name)              => [name]
+        case .DescribePortal(let name)                 => [name]
+        case .Execute(let portal, _)                   => [portal]
+        case .CloseStatement(let name)                 => [name]
+        case .ClosePortal(let name)                    => [name]
+        case .CopyFail(let reason)                     => [reason]
+        default                                        => []
+    }
+
+    /// The message written after what the buffer has, which must be of the
+    /// protocol's byte order, big-endian. One that `hasZero` traps.
+    public fn encode(into buffer: inout ByteBuffer) {
+        precondition(buffer.endian == .Big, "PostgreSQL's messages are big-endian")
+        precondition(!hasZero, "a text with a zero in a message")
+        if let letter {
+            buffer.writeU8(letter)
+        }
+
+        let start = buffer.count
+        buffer.writeU32(0)
+        writeBody(into: &buffer)
+        buffer.writeU32(U32(buffer.count - start), at: start)
+    }
+
+    /// The letter it begins with; none for those sent before the session.
+    var letter: U8? => match self {
+        case .SslRequest                => none
+        case .Startup(_)                => none
+        case .CancelRequest(_, _)       => none
+        case .Password(_)               => 0x70
+        case .SaslInitialResponse(_, _) => 0x70
+        case .SaslResponse(_)           => 0x70
+        case .Query(_)                  => 0x51
+        case .Parse(_, _, _)            => 0x50
+        case .Bind(_, _, _, _, _)       => 0x42
+        case .DescribeStatement(_)      => 0x44
+        case .DescribePortal(_)         => 0x44
+        case .Execute(_, _)             => 0x45
+        case .CloseStatement(_)         => 0x43
+        case .ClosePortal(_)            => 0x43
+        case .Flush                     => 0x48
+        case .Sync                      => 0x53
+        case .CopyData(_)               => 0x64
+        case .CopyDone                  => 0x63
+        case .CopyFail(_)               => 0x66
+        case .Terminate                 => 0x58
+    }
+
+    fn writeBody(into buffer: inout ByteBuffer) {
+        match self {
+            case .SslRequest => buffer.writeU32(80_877_103)
+            case .Startup(let settings) => {
+                buffer.writeU32(0x0003_0000)
+                for (name, value) in settings {
+                    write(name, into: &buffer)
+                    write(value, into: &buffer)
+                }
+
+                buffer.writeU8(0)
+            }
+            case .CancelRequest(let process, let key) => {
+                buffer.writeU32(80_877_102)
+                buffer.writeI32(process)
+                buffer.write(bytes: key)
+            }
+            case .Password(let text) => write(text, into: &buffer)
+            case .SaslInitialResponse(let mechanism, let bytes) => {
+                write(mechanism, into: &buffer)
+                buffer.writeU32(U32(bytes.count))
+                buffer.write(bytes: bytes)
+            }
+            case .SaslResponse(let bytes) => buffer.write(bytes: bytes)
+            case .Query(let sql)          => write(sql, into: &buffer)
+            case .Parse(let name, let sql, let types) => {
+                write(name, into: &buffer)
+                write(sql, into: &buffer)
+                buffer.writeU16(U16(types.count))
+                for type in types {
+                    buffer.writeU32(type)
+                }
+            }
+            case .Bind(let portal, let statement, let formats, let values, let results) => {
+                write(portal, into: &buffer)
+                write(statement, into: &buffer)
+                write(formats, into: &buffer)
+                buffer.writeU16(U16(values.count))
+                for value in values {
+                    if let value {
+                        buffer.writeU32(U32(value.count))
+                        buffer.write(bytes: value)
+                    } else {
+                        buffer.writeI32(-1)
+                    }
+                }
+
+                write(results, into: &buffer)
+            }
+            case .DescribeStatement(let name) => write(0x53, name, into: &buffer)
+            case .DescribePortal(let name)    => write(0x50, name, into: &buffer)
+            case .Execute(let portal, let count) => {
+                write(portal, into: &buffer)
+                buffer.writeI32(count)
+            }
+            case .CloseStatement(let name) => write(0x53, name, into: &buffer)
+            case .ClosePortal(let name)    => write(0x50, name, into: &buffer)
+            case .CopyData(let bytes)      => buffer.write(bytes: bytes)
+            case .CopyFail(let reason)     => write(reason, into: &buffer)
+            case .Flush                    => { }
+            case .Sync                     => { }
+            case .CopyDone                 => { }
+            case .Terminate                => { }
+        }
+    }
+
+    fn write(_ text: String, into buffer: inout ByteBuffer) {
+        buffer.writeUtf8(text)
+        buffer.writeU8(0)
+    }
+
+    fn write(_ kind: U8, _ name: String, into buffer: inout ByteBuffer) {
+        buffer.writeU8(kind)
+        write(name, into: &buffer)
+    }
+
+    fn write(_ formats: Bool[], into buffer: inout ByteBuffer) {
+        buffer.writeU16(U16(formats.count))
+        for isBinary in formats {
+            buffer.writeU16(isBinary ? 1 : 0)
+        }
+    }
+}

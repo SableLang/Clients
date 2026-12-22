@@ -1,0 +1,313 @@
+module PostgresSessionTests
+
+import ClientTesting
+import Postgres
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+import Wire.Sasl
+
+fn bytes(_ message: FrontendMessage) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    message.encode(into: &buffer)
+    return buffer.bytes
+}
+
+/// A message of the server's.
+fn sent(_ letter: String, _ body: U8[]) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    buffer.writeUtf8(letter)
+    buffer.writeU32(U32(body.count + 4))
+    buffer.write(bytes: body)
+    return buffer.bytes
+}
+
+let startup: U8[] = bytes(.Startup([("user", "app"), ("database", "app"), ("client_encoding", "UTF8")]))
+let ok: U8[] = sent("R", [0, 0, 0, 0])
+let ready: U8[] = sent("Z", [0x49])
+
+/// Messages that come together.
+fn together(_ messages: U8[][]) -> U8[] {
+    return messages.flatMap { $0 }
+}
+
+fn settings(password: String? = "pencil", _ allowed: PostgresAuthentication[] = PostgresAuthentication.standard) -> PostgresSettings {
+    var settings = PostgresSettings(host: "db.example", userName: "app", password: password)
+    settings.tls = TlsSettings(.Off)
+    settings.authentication = allowed
+    return settings
+}
+
+/// What a login that is to fail does so with. The script is to be played to
+/// its end.
+async fn refusal(_ script: ScriptStep[], _ settings: PostgresSettings) throws -> String {
+    let peer = ScriptedPeer(script)
+    do {
+        _ = try await PostgresSession.begin(over: peer, settings)
+        return "logged in"
+    } catch {
+        try peer.finish()
+        return error.description()
+    }
+}
+
+@test
+async fn aLoginGivesWhatTheServerSays() throws {
+    let notices = Mutex<String[]>([])
+    var settings = settings()
+    settings.onNotice = { notice in
+        notices.withLock { $0.append(notice.message) }
+    }
+
+    let script: ScriptStep[] = [
+        .Expect(startup),
+        .Send(together([ok, sent("S", "server_version\019.0\0".utf8Bytes()), sent("N", "SNOTICE\0Mhello\0\0".utf8Bytes()), sent("K", [0, 0, 0, 7, 1, 2, 3, 4]), ready])),
+        .Expect(bytes(.Query("BEGIN"))),
+        .Send(together([sent("C", "BEGIN\0".utf8Bytes()), sent("S", "TimeZone\0UTC\0".utf8Bytes()), sent("Z", [0x54])])),
+    ]
+    for fragment in [1, 7, 4096] {
+        let peer = ScriptedPeer(script, fragment: fragment)
+        let session = try await PostgresSession.begin(over: peer, settings)
+        expect(session.parameters["server_version"] == "19.0" && session.process == 7 && session.cancelKey == [1, 2, 3, 4])
+        expect(session.status == .Idle && !session.isEncrypted)
+        try await session.send([.Query("BEGIN")])
+        guard case .CommandComplete(let tag) = try await session.receive() else {
+            fail("no end of the statement")
+            return
+        }
+
+        guard case .ReadyForQuery(_) = try await session.receive() else {
+            fail("not ready")
+            return
+        }
+
+        expect(tag == "BEGIN" && session.status == .InTransaction && session.parameters["TimeZone"] == "UTC")
+        try peer.finish()
+    }
+
+    expect(notices.withLock { $0 } == ["hello", "hello", "hello"])
+}
+
+/// The connection lost at each byte of a login is an error, and no session.
+@test
+async fn aLoginCutAnywhereFails() throws {
+    let answer = together([ok, sent("K", [0, 0, 0, 7, 1, 2, 3, 4]), ready])
+    for count in 0..<answer.count {
+        let peer = ScriptedPeer([.Expect(startup), .Send(answer)], lostAfter: count)
+        do {
+            _ = try await PostgresSession.begin(over: peer, settings())
+            fail("logged in with \(count) bytes")
+        } catch {
+            guard case .Wire(_) = error else {
+                fail("\(error)")
+                return
+            }
+        }
+    }
+}
+
+@test
+async fn settingsAreSentAtTheStart() throws {
+    var settings = settings()
+    settings.database = "parts"
+    settings.applicationName = "tests"
+    settings.parameters["TimeZone"] = "UTC"
+    let first = bytes(.Startup([("user", "app"), ("database", "parts"), ("client_encoding", "UTF8"), ("application_name", "tests"), ("TimeZone", "UTC")]))
+    let peer = ScriptedPeer([.Expect(first), .Send(together([ok, ready]))])
+    _ = try await PostgresSession.begin(over: peer, settings)
+    try peer.finish()
+
+    settings.applicationName = "a\0b"
+    expect(try await refusal([], settings).contains("a zero"))
+}
+
+/// Nothing is sent to a server that asks for what is not allowed.
+@test
+async fn aLoginNotAllowedIsRefused() throws {
+    let md5: ScriptStep[] = [.Expect(startup), .Send(sent("R", [0, 0, 0, 5, 1, 2, 3, 4]))]
+    let clear: ScriptStep[] = [.Expect(startup), .Send(sent("R", [0, 0, 0, 3]))]
+    let scram: ScriptStep[] = [.Expect(startup), .Send(sent("R", "\0\0\0\u{A}SCRAM-SHA-256\0\0".utf8Bytes()))]
+    let trust: ScriptStep[] = [.Expect(startup), .Send(ok)]
+    expect(try await refusal(md5, settings()).contains("MD5"))
+    expect(try await refusal(clear, settings()).contains("clear text"))
+    expect(try await refusal(scram, settings([.Md5])).contains("SCRAM-SHA-256"))
+    expect(try await refusal(trust, settings([.ScramSha256])).contains("no login"))
+
+    for (script, method) in [(md5, PostgresAuthentication.Md5), (clear, .ClearText), (scram, .ScramSha256), (trust, .Trust)] {
+        var bound = settings([method])
+        bound.channelBinding = .Required
+        expect(try await refusal(script, bound).contains("not bound"))
+    }
+
+    for (script, method) in [(md5, PostgresAuthentication.Md5), (clear, .ClearText), (scram, .ScramSha256)] {
+        expect(try await refusal(script, settings(password: none, [method])).contains("none was given"))
+    }
+
+    expect(try await refusal(clear, settings(password: "a\0b", [.ClearText])).contains("a zero"))
+    for (code, name) in [(2, "Kerberos"), (7, "GSSAPI"), (9, "SSPI"), (6, "number 6")] {
+        expect(try await refusal([.Expect(startup), .Send(sent("R", [0, 0, 0, U8(code)]))], settings()).contains(name))
+    }
+
+    let other: ScriptStep[] = [.Expect(startup), .Send(sent("R", "\0\0\0\u{A}OAUTHBEARER\0\0".utf8Bytes()))]
+    expect(try await refusal(other, settings()).contains("without SCRAM-SHA-256"))
+}
+
+/// After one login, no other: least of all the password in clear text.
+@test
+async fn asksForOneLoginOnly() throws {
+    let all: PostgresAuthentication[] = [.Trust, .Md5, .ClearText, .ScramSha256]
+    let password = bytes(.Password("pencil"))
+    let clear = sent("R", [0, 0, 0, 3])
+    expect(try await refusal([.Expect(startup), .Send(clear), .Expect(password), .Send(clear)], settings(all)).contains("out of order"))
+    expect(try await refusal([.Expect(startup), .Send(sent("R", [0, 0, 0, 11, 1]))], settings(all)).contains("out of order"))
+    expect(try await refusal([.Expect(startup), .Send(sent("R", [0, 0, 0, 12, 1]))], settings(all)).contains("out of order"))
+}
+
+@test
+async fn whatHasNoPlaceIsRefused() throws {
+    expect(try await refusal([.Expect(startup), .Send(ready)], settings()).contains("no place in a login"))
+    expect(try await refusal([.Expect(startup), .Send(together([ok, sent("1", [])]))], settings()).contains("no place after"))
+    expect(try await refusal([.Expect(startup), .Send(sent("v", [0, 2, 0, 0, 0, 0, 0, 0]))], settings()).contains("version"))
+    expect(try await refusal([.Expect(startup), .Send([0x52, 0, 0, 0, 3])], settings()).contains("length below"))
+    expect(try await refusal([.Expect(startup), .Send([0x52, 0x7F, 0xFF, 0xFF, 0xFF])], settings()).contains("65536 is the most"))
+    expect(try await refusal([.Expect(startup), .Send(together([ok, sent("E", "SFATAL\0C53300\0Mtoo many\0\0".utf8Bytes())]))], settings()) == "53300: too many")
+    var many = ok
+    for number in 0...1000 {
+        many.append(contentsOf: sent("S", "s\(number)\0\0".utf8Bytes()))
+    }
+
+    expect(try await refusal([.Expect(startup), .Send(many)], settings()).contains("more settings"))
+}
+
+@test
+async fn tlsRefusedIsSaid() throws {
+    var strict = settings()
+    strict.tls = TlsSettings(.Required)
+    let request = bytes(.SslRequest)
+    expect(try await refusal([.Expect(request), .Send([0x4E])], strict).contains("refused TLS"))
+    expect(try await refusal([.Expect(request), .Send([0x45])], strict).contains("whether it takes TLS"))
+    expect(try await refusal([.Expect(request), .Send([0x53, 0x52])], strict).contains("clear text"))
+
+    strict.tls = TlsSettings(.Preferred)
+    let peer = ScriptedPeer([.Expect(request), .Send([0x4E]), .Expect(startup), .Send(together([ok, ready]))])
+    expect(!(try await PostgresSession.begin(over: peer, strict)).isEncrypted)
+    try peer.finish()
+}
+
+// MARK: Over a socket
+
+/// Begins TLS with a direct connection, and says what it is asked for.
+async fn direct(_ listener: TcpListener, _ options: TlsServerOptions) throws {
+    let tcp = try await listener.accept()
+    let tls = try await TlsStream.accept(tcp, options: options)
+    if tls.applicationProtocol == "postgresql" {
+        _ = try await tls.read(upTo: 4096)
+        try await tls.write(together([ok, ready]))
+        _ = try await tls.read(upTo: 4096)
+    }
+}
+
+@test(arguments: [true, false])
+async fn directTlsMustBeForPostgres(_ agrees: Bool) throws {
+    let authority = TestAuthority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var options = authority.serverOptions(host: "db.example")
+    options.applicationProtocols = agrees ? ["postgresql"] : []
+    let served = options
+    let server = Task.spawn { try? await direct(listener, served) }
+    var settings = PostgresSettings(host: "127.0.0.1", port: listener.port, userName: "app")
+    settings.tls = TlsSettings(.Verified, options: authority.clientOptions())
+    settings.tls!.serverName = "db.example"
+    settings.tlsNegotiation = .Direct
+    do {
+        let session = try await PostgresSession.connect(settings)
+        expect(agrees && session.isEncrypted)
+        await session.close()
+    } catch {
+        expect(!agrees && error.description().contains("not for PostgreSQL"), "\(error)")
+    }
+
+    _ = await server.value
+}
+
+/// Takes the login by SCRAM as done without showing that it knows the
+/// password.
+async fn pretend(_ listener: TcpListener) throws {
+    let tcp = try await listener.accept()
+    _ = try await tcp.read(upTo: 4096)
+    try await tcp.write(sent("R", "\0\0\0\u{A}SCRAM-SHA-256\0\0".utf8Bytes()))
+    _ = try await tcp.read(upTo: 4096)
+    try await tcp.write(together([ok, ready]))
+    _ = try await tcp.read(upTo: 1)
+}
+
+@test
+async fn aServerThatProvesNothingIsRefused() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await pretend(listener) }
+    var settings = PostgresSettings(host: "127.0.0.1", port: listener.port, userName: "app", password: "pencil")
+    settings.tls = TlsSettings(.Off)
+    do {
+        _ = try await PostgresSession.connect(settings)
+        fail("it logged in")
+    } catch {
+        expect(error.description().contains("did not prove"))
+    }
+
+    _ = await server.value
+}
+
+/// A server that takes the connection and never answers.
+@test
+async fn aSilentServerTimesOut() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    async let accepted = listener.accept()
+    var settings = PostgresSettings(host: "127.0.0.1", port: listener.port, userName: "app")
+    settings.tls = TlsSettings(.Off)
+    settings.timeout = .milliseconds(50)
+    do {
+        _ = try await PostgresSession.connect(settings)
+        fail("it logged in")
+    } catch {
+        expect(error.description().contains("in time"), "\(error)")
+    }
+
+    // The socket was closed: the server reads to its end.
+    _ = try await (try await accepted).readAll()
+}
+
+@test
+async fn nothingListeningIsSaid() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let port = listener.port
+    listener.close()
+    do {
+        _ = try await PostgresSession.connect(PostgresSettings(host: "127.0.0.1", port: port, userName: "app"))
+        fail("it connected to no one")
+    } catch {
+        expect(error.dataError.kind == .Connection)
+    }
+}
+
+async fn overUnix(_ listener: UnixListener) throws -> U8[] {
+    let stream = try await listener.accept()
+    let first = try await stream.read(upTo: 4096)
+    try await stream.write(together([ok, ready]))
+    _ = try await stream.readAll()
+    return first
+}
+
+@test(skip(if: Platform.os == "windows", "Windows' Unix sockets are not tested"))
+async fn connectsOverAUnixSocketWithoutAskingForTls() throws {
+    let directory = try Temp.directory()
+    let listener = try UnixListener.bind("\(directory.path)/.s.PGSQL.5432")
+    let server = Task.spawn { try? await overUnix(listener) }
+    let session = try await PostgresSession.connect(PostgresSettings(host: "\(directory.path)", userName: "app"))
+    await session.close()
+    expect(await server.value == startup)
+}

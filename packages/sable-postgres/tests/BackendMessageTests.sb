@@ -1,0 +1,179 @@
+module BackendMessageTests
+
+import Postgres
+import Sable.Testing
+import Sable.Text
+import Wire
+
+/// A message's body, of what is written into it.
+fn body(_ write: (inout ByteBuffer) -> ()) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    write(&buffer)
+    return buffer.bytes
+}
+
+/// What is wrong with the body, by the decoder's word.
+fn refusal(_ letter: U8, _ body: U8[]) -> String {
+    do {
+        _ = try BackendMessage.decode(letter, body)
+        return "taken"
+    } catch {
+        return error.description()
+    }
+}
+
+/// Each message with its letter and its body, and a word for what it is
+/// decoded to.
+fn messages() -> (U8, U8[], String)[] {
+    return [
+        (0x52, [0, 0, 0, 0], "Ok"),
+        (0x52, [0, 0, 0, 3], "ClearTextPassword"),
+        (0x52, [0, 0, 0, 5, 1, 2, 3, 4], "Md5Password 1 2 3 4"),
+        (0x52, "\0\0\0\u{A}SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0".utf8Bytes(), "Sasl SCRAM-SHA-256-PLUS SCRAM-SHA-256"),
+        (0x52, [0, 0, 0, 11, 7, 8], "SaslContinue 7 8"),
+        (0x52, [0, 0, 0, 12, 9], "SaslFinal 9"),
+        (0x52, [0, 0, 0, 7, 1, 2, 3], "Unsupported 7"),
+        (0x4B, [0, 0, 1, 0, 1, 2, 3, 4], "BackendKeyData 256 1 2 3 4"),
+        (0x53, "TimeZone\0UTC\0".utf8Bytes(), "ParameterStatus TimeZone UTC"),
+        (0x5A, [0x49], "ReadyForQuery Idle"),
+        (0x5A, [0x54], "ReadyForQuery InTransaction"),
+        (0x5A, [0x45], "ReadyForQuery Failed"),
+        (0x45, "SFEHLER\0VERROR\0C42601\0Msyntax\0\0".utf8Bytes(), "Error ERROR 42601 syntax"),
+        (0x4E, "SNOTICE\0C00000\0Mhello\0\0".utf8Bytes(), "Notice NOTICE 00000 hello"),
+        (0x76, body {
+            $0.writeU32(0x0003_0000);
+            $0.writeU32(2);
+            $0.writeUtf8("_pq_.a\0_pq_.b\0")
+        }, "NegotiateProtocolVersion 0 _pq_.a _pq_.b"),
+        (0x54, body {
+            $0.writeU16(1)
+            $0.writeUtf8("id\0")
+            $0.writeU32(16384)
+            $0.writeU16(3)
+            $0.writeU32(1043)
+            $0.writeI16(-1)
+            $0.writeI32(20)
+            $0.writeU16(1)
+        }, "RowDescription id 16384 3 1043 -1 20 true"),
+        (0x44, [0, 3, 0, 0, 0, 2, 5, 6, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0], "DataRow [5 6] null []"),
+        (0x74, [0, 2, 0, 0, 0, 23, 0, 0, 0, 25], "ParameterDescription 23 25"),
+        (0x43, "INSERT 0 5\0".utf8Bytes(), "CommandComplete INSERT 0 5"),
+        (0x49, [], "EmptyQueryResponse"),
+        (0x31, [], "ParseComplete"),
+        (0x32, [], "BindComplete"),
+        (0x33, [], "CloseComplete"),
+        (0x6E, [], "NoData"),
+        (0x73, [], "PortalSuspended"),
+        (0x41, "\0\0\0\u{7}jobs\0one\0".utf8Bytes(), "Notification 7 jobs one"),
+        (0x47, [0, 0, 1, 0, 0], "CopyInResponse false false"),
+        (0x48, [1, 0, 2, 0, 1, 0, 1], "CopyOutResponse true true true"),
+        (0x57, [0, 0, 0], "CopyBothResponse false"),
+        (0x64, [1, 2], "CopyData 1 2"),
+        (0x63, [], "CopyDone"),
+    ]
+}
+
+fn joined<T>(_ word: String, _ items: T[], _ text: (T) -> String) -> String {
+    var all = word
+    for item in items {
+        all = all + " " + text(item)
+    }
+
+    return all
+}
+
+fn told(_ message: BackendMessage) -> String {
+    match message {
+        case .Authentication(let request) => match request {
+            case .Ok                    => return "Ok"
+            case .ClearTextPassword     => return "ClearTextPassword"
+            case .Md5Password(let salt) => return joined("Md5Password", salt) { "\($0)" }
+            case .Sasl(let names)       => return joined("Sasl", names) { $0 }
+            case .SaslContinue(let it)  => return joined("SaslContinue", it) { "\($0)" }
+            case .SaslFinal(let it)     => return joined("SaslFinal", it) { "\($0)" }
+            case .Unsupported(let code) => return "Unsupported \(code)"
+            default                     => return "?"
+        }
+        case .BackendKeyData(let process, let key)             => return joined("BackendKeyData \(process)", key) { "\($0)" }
+        case .ParameterStatus(let name, let value)             => return "ParameterStatus \(name) \(value)"
+        case .ReadyForQuery(let status)                        => return "ReadyForQuery \(status.debugDescription().trimmingPrefix("TransactionStatus."))"
+        case .Error(let it)                                    => return "Error \(it.severity) \(it.code) \(it.message)"
+        case .Notice(let it)                                   => return "Notice \(it.severity) \(it.code) \(it.message)"
+        case .NegotiateProtocolVersion(let minor, let unknown) => return joined("NegotiateProtocolVersion \(minor)", unknown) { $0 }
+        case .RowDescription(let columns)                      => return joined("RowDescription", columns) { "\($0.name) \($0.table) \($0.column) \($0.dataType) \($0.size) \($0.modifier) \($0.isBinary)" }
+        case .DataRow(let values) => return joined("DataRow", values) { value in
+            guard let bytes = value else {
+                return "null"
+            }
+
+            let text = joined("", bytes.toArray()) { "\($0)" }
+            return "[\(text.trimmed())]"
+        }
+        case .ParameterDescription(let types)                     => return joined("ParameterDescription", types) { "\($0)" }
+        case .CommandComplete(let tag)                            => return "CommandComplete \(tag)"
+        case .EmptyQueryResponse                                  => return "EmptyQueryResponse"
+        case .ParseComplete                                       => return "ParseComplete"
+        case .BindComplete                                        => return "BindComplete"
+        case .CloseComplete                                       => return "CloseComplete"
+        case .NoData                                              => return "NoData"
+        case .PortalSuspended                                     => return "PortalSuspended"
+        case .Notification(let process, let channel, let payload) => return "Notification \(process) \(channel) \(payload)"
+        case .CopyInResponse(let isBinary, let columns)           => return joined("CopyInResponse \(isBinary)", columns) { "\($0)" }
+        case .CopyOutResponse(let isBinary, let columns)          => return joined("CopyOutResponse \(isBinary)", columns) { "\($0)" }
+        case .CopyBothResponse(let isBinary, let columns)         => return joined("CopyBothResponse \(isBinary)", columns) { "\($0)" }
+        case .CopyData(let bytes)                                 => return joined("CopyData", bytes.toArray()) { "\($0)" }
+        case .CopyDone                                            => return "CopyDone"
+        default                                                   => return "?"
+    }
+}
+
+@test
+fn everyMessageIsDecoded() throws {
+    for (letter, body, expected) in messages() {
+        assertEqual(told(try BackendMessage.decode(letter, body)), expected)
+    }
+}
+
+/// Cut anywhere, or with a byte too many, a message is refused, but where
+/// what is left is all of its last part, or is itself a whole message.
+@test
+fn aMessageOfAnotherLengthIsRefused() {
+    for (letter, body, name) in messages() {
+        let takesAll = ["SaslContinue", "SaslFinal", "Unsupported", "BackendKeyData", "CopyData"].contains(where: { name.hasPrefix($0) })
+        if takesAll {
+            continue
+        }
+
+        var longer = body
+        longer.append(1)
+        expect(refusal(letter, longer) == "the server sent a message longer than what is in it", "\(name)")
+        for count in 0..<body.count {
+            expect(refusal(letter, body[..<count].toArray()) != "taken", "\(name) cut to \(count)")
+        }
+    }
+}
+
+@test
+fn whatNoServerSendsIsRefused() {
+    expect(refusal(0x21, []).contains("does not know"))
+    expect(refusal(0x5A, [0x41]).contains("status"))
+    expect(refusal(0x4B, [0, 0, 0, 1, 1, 2, 3]).contains("cancel key"))
+    expect(refusal(0x4B, U8[](repeating: 1, count: 261)).contains("cancel key"))
+    expect(refusal(0x44, [0xFF, 0xFF, 0, 0]).contains("shorter than its columns"))
+    expect(refusal(0x44, [0, 1, 0xFF, 0xFF, 0xFF, 0xFE]).contains("shorter"))
+    expect(refusal(0x44, [0, 1, 0x7F, 0xFF, 0xFF, 0xFF]).contains("shorter"))
+    expect(refusal(0x76, [0, 3, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]).contains("without an end"))
+    expect(refusal(0x47, [2, 0, 0]).contains("format"))
+    expect(refusal(0x47, [0, 0, 1, 0, 2]).contains("format"))
+    expect(refusal(0x43, [0xFF, 0]).contains("UTF-8"))
+}
+
+/// Any bytes at all are decoded or refused.
+@test
+fn noBytesTrap() {
+    forAll { (bytes: U8[]) in
+        for (letter, _, _) in messages() {
+            _ = refusal(letter, bytes)
+        }
+    }
+}

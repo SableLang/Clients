@@ -1,0 +1,96 @@
+module Postgres
+
+import Sable.Text
+import Wire
+
+/// What is in a message, read value by value: `ByteReader` in the
+/// protocol's byte order, with its texts that end in a zero, and the
+/// protocol's error where it is short.
+struct BodyReader {
+    let body: U8[:]
+    var reader: ByteReader
+
+    init(_ body: U8[:]) {
+        self.body = body
+        reader = ByteReader(body, endian: .Big)
+    }
+
+    static let short: WireError = .Malformed(what: "a message shorter than what is in it")
+
+    mutating fn u8() throws(WireError) -> U8 {
+        do {
+            return try reader.readU8()
+        } catch {
+            throw BodyReader.short
+        }
+    }
+
+    mutating fn u16() throws(WireError) -> U16 {
+        do {
+            return try reader.readU16()
+        } catch {
+            throw BodyReader.short
+        }
+    }
+
+    mutating fn u32() throws(WireError) -> U32 {
+        do {
+            return try reader.readU32()
+        } catch {
+            throw BodyReader.short
+        }
+    }
+
+    mutating fn i16() throws(WireError) -> I16 => (try u16()) unchecked as I16
+
+    mutating fn i32() throws(WireError) -> I32 => (try u32()) unchecked as I32
+
+    mutating fn bytes(_ count: Int) throws(WireError) -> U8[:] {
+        if count < 0 || count > reader.remaining {
+            throw BodyReader.short
+        }
+
+        do {
+            return try reader.readBytes(count)
+        } catch {
+            throw BodyReader.short
+        }
+    }
+
+    mutating fn rest() throws(WireError) -> U8[:] => try bytes(reader.remaining)
+
+    /// The bytes before the next zero, which is taken too.
+    mutating fn zeroEnded() throws(WireError) -> U8[:] {
+        guard let count = body[reader.position...].firstIndex(of: 0) else {
+            throw .Malformed(what: "a text without an end")
+        }
+
+        let text = try bytes(count)
+        _ = try u8()
+        return text
+    }
+
+    mutating fn text() throws(WireError) -> String {
+        guard let text = try? String.fromUtf8(try zeroEnded()) else {
+            throw .Malformed(what: "a text without an end, or not in UTF-8")
+        }
+
+        return text
+    }
+
+    /// A format code: 0 for text, 1 for binary.
+    mutating fn isBinary() throws(WireError) -> Bool {
+        let code = try u16()
+        if code > 1 {
+            throw .Malformed(what: "a format that is none")
+        }
+
+        return code == 1
+    }
+
+    fn finish() throws(WireError) {
+        if !reader.isAtEnd {
+            throw .Malformed(what: "a message longer than what is in it")
+        }
+    }
+}

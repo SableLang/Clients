@@ -1,0 +1,40 @@
+module Postgres
+
+/// A way a server lets a client in. `PostgresSettings.authentication` has
+/// those the client goes along with.
+///
+/// ```sable
+/// assert(PostgresAuthentication.parse("scram-sha-256") == .ScramSha256)
+/// assert(!PostgresAuthentication.standard.contains(.Md5))
+/// ```
+@derive(Equatable, Debug)
+public enum PostgresAuthentication: Sendable {
+    /// The server asks for nothing: it trusts the address, or the client's
+    /// certificate.
+    Trust
+
+    /// SCRAM-SHA-256, bound to the TLS connection where it can be.
+    ScramSha256
+
+    /// A hash by MD5, from which the password is soon found, and which is
+    /// as good as the password to whoever has the server's table.
+    Md5
+
+    /// The password itself, for the server and whoever is between to read.
+    ClearText
+
+    /// Those allowed if nothing is said: none that gives the password away.
+    public static let standard: PostgresAuthentication[] = [.Trust, .ScramSha256]
+
+    /// The one of the name, as libpq's `require_auth` and Npgsql's
+    /// `Require Auth` have it, whatever its case.
+    public static fn parse(_ name: String) -> PostgresAuthentication? {
+        return match PostgresSettings.plain(name) {
+            case "none"        => .Trust
+            case "scramsha256" => .ScramSha256
+            case "md5"         => .Md5
+            case "password"    => .ClearText
+            default            => none
+        }
+    }
+}

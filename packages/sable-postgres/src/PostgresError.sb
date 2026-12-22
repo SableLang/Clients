@@ -1,0 +1,67 @@
+module Postgres
+
+import Sable.Data
+import Wire
+import Wire.Sasl
+
+/// Why a connection could not be made, or what was asked on it failed. None
+/// holds a password.
+///
+/// ```sable
+/// let error = PostgresError.NotAllowed(.Md5)
+/// assert(error.dataError.kind == .Connection)
+/// ```
+public union PostgresError: Error {
+    /// The server reported it.
+    Server(ServerMessage)
+
+    /// The connection failed, or the server broke the protocol.
+    Wire(WireError)
+
+    /// The login by SCRAM failed on this end.
+    Login(SaslError)
+
+    /// The server asked for a login the settings do not allow.
+    NotAllowed(PostgresAuthentication)
+
+    /// The server asked for a login this client does not have.
+    Unsupported(what: String)
+
+    /// The server asked for a password, and the settings have none.
+    NoPassword
+
+    /// The settings require channel binding, and the login has none.
+    NotBound
+
+    /// The connection was not ready within the settings' time.
+    TimedOut
+
+    /// The error `Sable.Data` has for it: the server's by its SQLSTATE, and
+    /// any other of the kind `.Connection`.
+    public var dataError: DataError => match self {
+        case .Server(let message) => message.dataError
+        default                   => DataError(.Connection, description())
+    }
+
+    public fn description() -> String {
+        return match self {
+            case .Server(let message)    => "\(message.code): \(message.message)"
+            case .Wire(let error)        => error.description()
+            case .Login(let error)       => error.description()
+            case .NotAllowed(let method) => PostgresError.refusal(of: method)
+            case .Unsupported(let what)  => "the server asks for a login this client does not have: \(what)"
+            case .NoPassword             => "the server asks for a password, and none was given"
+            case .NotBound               => "the login is not bound to a TLS connection, which the settings require"
+            case .TimedOut               => "the server was not ready in time"
+        }
+    }
+
+    static fn refusal(of method: PostgresAuthentication) -> String {
+        return match method {
+            case .Trust       => "the server asks for no login, which the settings do not allow"
+            case .ScramSha256 => "the server asks for SCRAM-SHA-256, which the settings do not allow"
+            case .Md5         => "the server asks for the password hashed by MD5, which the settings do not allow"
+            case .ClearText   => "the server asks for the password in clear text, which the settings do not allow"
+        }
+    }
+}

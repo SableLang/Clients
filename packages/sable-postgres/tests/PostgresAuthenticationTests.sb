@@ -1,0 +1,16 @@
+module PostgresAuthenticationTests
+
+import Postgres
+import Sable.Testing
+
+@test
+fn bothSpellingsAreRead() {
+    expect(PostgresAuthentication.parse("scram-sha-256") == .ScramSha256 && PostgresAuthentication.parse("ScramSHA256") == .ScramSha256)
+    expect(PostgresAuthentication.parse("md5") == .Md5 && PostgresAuthentication.parse("Password") == .ClearText)
+    expect(PostgresAuthentication.parse("none") == .Trust && PostgresAuthentication.parse("gss") == none)
+}
+
+@test
+fn noneThatGivesThePasswordAwayIsStandard() {
+    expect(PostgresAuthentication.standard == [.Trust, .ScramSha256])
+}

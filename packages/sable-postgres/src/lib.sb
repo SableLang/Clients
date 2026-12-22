@@ -3,7 +3,10 @@ module Postgres
 // A PostgreSQL client: the reference driver for Sable.Data, which the other
 // database drivers follow. It speaks protocol v3 itself, without libpq.
 //
-// Planned in #10 to #17; Npgsql is the .NET counterpart.
+// Here so far: the protocol's messages, as functions over bytes, and a
+// session with a server, by TLS and logged in (#10). The driver for
+// Sable.Data and the rest are planned in #11 to #17; Npgsql is the .NET
+// counterpart.
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

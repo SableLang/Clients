@@ -1,0 +1,69 @@
+module FrontendMessageTests
+
+import Postgres
+import Sable.Testing
+import Sable.Text
+
+fn encoded(_ message: FrontendMessage) -> U8[] {
+    var buffer = ByteBuffer(endian: .Big)
+    message.encode(into: &buffer)
+    return buffer.bytes
+}
+
+/// The letter, the length and the body.
+fn framed(_ letter: String, _ body: U8[]) -> U8[] {
+    return [letter.utf8Bytes(), [0, 0, 0, U8(body.count + 4)], body].flatMap { $0 }
+}
+
+@test
+fn everyMessageIsEncoded() {
+    assertEqual(encoded(.SslRequest), [0, 0, 0, 8, 4, 0xD2, 0x16, 0x2F])
+    assertEqual(encoded(.Startup([("user", "me"), ("database", "")])), framed("", "\0\u{3}\0\0user\0me\0database\0\0\0".utf8Bytes()))
+    assertEqual(encoded(.CancelRequest(process: -2, key: [1, 2, 3, 4])), framed("", [4, 0xD2, 0x16, 0x2E, 0xFF, 0xFF, 0xFF, 0xFE, 1, 2, 3, 4]))
+    assertEqual(encoded(.Password("sé")), framed("p", [0x73, 0xC3, 0xA9, 0]))
+    assertEqual(encoded(.SaslInitialResponse(mechanism: "X", [7, 0])), framed("p", [0x58, 0, 0, 0, 0, 2, 7, 0]))
+    assertEqual(encoded(.SaslResponse([7, 0])), framed("p", [7, 0]))
+    assertEqual(encoded(.Query("SELECT")), framed("Q", "SELECT\0".utf8Bytes()))
+    assertEqual(encoded(.Parse(name: "a", sql: "b", types: [0, 23])), framed("P", [0x61, 0, 0x62, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 23]))
+    let value: U8[] = [9, 0]
+    assertEqual(
+        encoded(.Bind(portal: "p", statement: "s", formats: [true, false], values: [value[0...], none], results: [true])),
+        framed("B", [0x70, 0, 0x73, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2, 9, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 0, 1])
+    )
+    assertEqual(encoded(.DescribeStatement("s")), framed("D", [0x53, 0x73, 0]))
+    assertEqual(encoded(.DescribePortal("")), framed("D", [0x50, 0]))
+    assertEqual(encoded(.Execute(portal: "p", maximumRowCount: 5)), framed("E", [0x70, 0, 0, 0, 0, 5]))
+    assertEqual(encoded(.CloseStatement("s")), framed("C", [0x53, 0x73, 0]))
+    assertEqual(encoded(.ClosePortal("p")), framed("C", [0x50, 0x70, 0]))
+    assertEqual(encoded(.Flush), framed("H", []))
+    assertEqual(encoded(.Sync), framed("S", []))
+    assertEqual(encoded(.CopyData(value[0...])), framed("d", value))
+    assertEqual(encoded(.CopyDone), framed("c", []))
+    assertEqual(encoded(.CopyFail(reason: "no")), framed("f", [0x6E, 0x6F, 0]))
+    assertEqual(encoded(.Terminate), framed("X", []))
+}
+
+@test
+fn messagesFollowEachOther() {
+    var buffer = ByteBuffer(endian: .Big)
+    FrontendMessage.Query("a").encode(into: &buffer)
+    FrontendMessage.Sync.encode(into: &buffer)
+    assertEqual(buffer.bytes, [framed("Q", [0x61, 0]), framed("S", [])].flatMap { $0 })
+}
+
+/// A zero would end the text early, and what is after it be read as more of
+/// the message: another setting, or another statement.
+@test
+fn aZeroInATextIsFound() {
+    for message in [
+        FrontendMessage.Startup([("user", "me\0database\0other")]), .Startup([("a\0b", "")]), .Password("a\0"),
+        .SaslInitialResponse(mechanism: "\0", []), .Query("a\0b"), .Parse(name: "\0", sql: "", types: []), .Parse(name: "", sql: "\0", types: []),
+        .Bind(portal: "\0", statement: "", formats: [], values: [], results: []), .Bind(portal: "", statement: "\0", formats: [], values: [], results: []),
+        .DescribeStatement("\0"), .DescribePortal("\0"), .Execute(portal: "\0", maximumRowCount: 0), .CloseStatement("\0"), .ClosePortal("\0"), .CopyFail(reason: "\0"),
+    ] {
+        expect(message.hasZero)
+    }
+
+    let zero: U8[] = [0]
+    expect(!FrontendMessage.CopyData(zero[0...]).hasZero && !FrontendMessage.SaslResponse([0]).hasZero && !FrontendMessage.Query("a").hasZero)
+}

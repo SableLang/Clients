@@ -1,0 +1,19 @@
+module Postgres
+
+/// Whether a login by SCRAM is bound to the TLS connection it is made over,
+/// which keeps out someone between even where the certificate is not
+/// verified.
+///
+/// ```sable
+/// assert(PostgresSettings(host: "db.example", userName: "app").channelBinding == .Preferred)
+/// ```
+@derive(Equatable, Debug)
+public enum ChannelBinding: Sendable {
+    Off
+
+    /// Bound where both ends can.
+    Preferred
+
+    /// Bound, or not logged in.
+    Required
+}

@@ -1,0 +1,39 @@
+module Postgres
+
+/// A column of a result, as the server describes it.
+///
+/// ```sable
+/// let id = FieldDescription(name: "id", table: 16384, column: 1, dataType: 23, size: 4, modifier: -1, isBinary: true)
+/// assert(id.dataType == 23)
+/// ```
+@derive(Equatable, Debug)
+public struct FieldDescription: Sendable {
+    public let name: String
+
+    /// The table's object identifier, and the column's number in it; 0
+    /// where it is no table's.
+    public let table: U32
+    public let column: I16
+
+    /// The type's object identifier.
+    public let dataType: U32
+
+    /// How many bytes a value has; below 0 where that varies.
+    public let size: I16
+
+    /// The type's modifier, as the length of a `varchar`; -1 for none.
+    public let modifier: I32
+
+    /// Whether values come in the binary format, and not as text.
+    public let isBinary: Bool
+
+    public init(name: String, table: U32, column: I16, dataType: U32, size: I16, modifier: I32, isBinary: Bool) {
+        self.name = name
+        self.table = table
+        self.column = column
+        self.dataType = dataType
+        self.size = size
+        self.modifier = modifier
+        self.isBinary = isBinary
+    }
+}

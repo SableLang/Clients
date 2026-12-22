@@ -1,0 +1,122 @@
+module PostgresSettingsTests
+
+import ClientTesting
+import Postgres
+import Sable.Data
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import Wire
+
+/// What the text is refused with, or 'taken'.
+fn refusal(_ text: String) -> String {
+    do {
+        _ = try PostgresSettings.parse(text)
+        return "taken"
+    } catch {
+        expect(error.kind == .Usage)
+        return error.message
+    }
+}
+
+@test
+fn everyKeyIsRead() throws {
+    let settings = try PostgresSettings.parse(
+        "Host=db.example;Port=5433;Username=app;Password='a;b';Database=parts;Application Name=tests;Search Path=one,two;Timezone=UTC;Options=-c a=b;Timeout=3;SSL Mode=Require;SSL Negotiation=Direct;Channel Binding=Require;Require Auth=ScramSHA256, MD5;Maximum Pool Size=5"
+    )
+    expect(settings.host == "db.example" && settings.port == 5433 && settings.userName == "app" && settings.password == "a;b")
+    expect(settings.database == "parts" && settings.applicationName == "tests" && settings.timeout == .seconds(3))
+    expect(settings.parameters["search_path"] == "one,two" && settings.parameters["TimeZone"] == "UTC" && settings.parameters["options"] == "-c a=b")
+    expect(settings.tls?.mode == .Required && settings.tlsNegotiation == .Direct && settings.channelBinding == .Required)
+    expect(settings.authentication == [.ScramSha256, .Md5])
+}
+
+@test
+fn otherNamesOfTheKeysAreRead() throws {
+    let settings = try PostgresSettings.parse("server=h;user id=u;pwd=p;db=d;timeout=0;channel binding=disable;ssl negotiation=postgres")
+    expect(settings.host == "h" && settings.userName == "u" && settings.password == "p" && settings.database == "d")
+    expect(settings.timeout == none && settings.channelBinding == .Off && settings.tls == none)
+}
+
+@test
+fn anAddressIsRead() throws {
+    let settings = try PostgresSettings.parse(
+        "postgresql://me:p%40s%3Bs%2F+@db.example:5433/my%20db?sslmode=verify-full&application_name=a%26b&connect_timeout=4&channel_binding=prefer&require_auth=password,none"
+    )
+    expect(settings.host == "db.example" && settings.port == 5433 && settings.userName == "me" && settings.password == "p@s;s/+")
+    expect(settings.database == "my db" && settings.applicationName == "a&b" && settings.timeout == .seconds(4))
+    expect(settings.tls?.mode == .Verified && settings.channelBinding == .Preferred && settings.authentication == [.ClearText, .Trust])
+}
+
+@test
+fn anAddressOfASocketOrOfIpv6IsRead() throws {
+    let socket = try PostgresSettings.parse("postgres:///parts?host=/run/pg&user=me&password=a+b")
+    expect(socket.endpoint == .Unix(path: "/run/pg/.s.PGSQL.5432") && socket.password == "a+b")
+    expect(try PostgresSettings.parse("postgresql://me@%2Frun%2Fpg/parts").endpoint == socket.endpoint)
+    expect(try PostgresSettings.parse("postgresql://me@[::1]:5433").endpoint == .Tcp(host: "::1", port: 5433))
+}
+
+@test(arguments: [("Disable", TlsMode.Off), ("prefer", .Preferred), ("Require", .Required), ("VerifyFull", .Verified), ("verify-full", .Verified)])
+fn theModeOfTlsIsRead(_ text: String, _ mode: TlsMode) throws {
+    expect(try PostgresSettings.parse("Host=h;Username=u;SSL Mode=\(text)").tls?.mode == mode)
+}
+
+@test
+fn whatIsWrongIsSaid() {
+    for (text, expected) in [
+        ("Username=u", "no Host"), ("Host=h", "no Username"), ("Host=h;Username=u;Port=0", "Port"), ("Host=h;Username=u;Port=x", "Port"),
+        ("Host=h;Username=u;Timeout=-1", "Timeout"), ("Host=h;Username=u;SSL Mode=Allow", "SSL Mode"), ("Host=h;Username=u;SSL Mode=VerifyCA", "SSL Mode"),
+        ("Host=h;Username=u;SSL Negotiation=x", "SSL Negotiation"), ("Host=h;Username=u;Channel Binding=x", "Channel Binding"),
+        ("Host=h;Username=u;Require Auth=gss", "Require Auth"), ("Host=localhost;Username=u;SSL Negotiation=Direct", "needs SSL Mode"),
+        ("Host=h;Username=u;Kerberos=x", "after 'Username'"), ("Host", "key=value"), ("postgresql://u@a,b/x", "several hosts"),
+        ("postgresql://u@h/x?target_session_attrs=any", "query"), ("postgresql://u@h/x?sslmode", "query"), ("postgresql:x", "of the form"),
+        ("postgresql://u@h/x#y", "of the form"), ("Host=h;Username=u;SSL Certificate=/none", "go together"),
+        ("Host=h;Username=u;SSL Mode=Require;Root Certificate=/none", "VerifyFull"), ("Host=h;Username=u;Root Certificate=/none", "could not be read"),
+        ("Host=h;Username=u;SSL Mode=Require;SSL Certificate=/none;SSL Key=/none", "could not be read"),
+    ] {
+        expect(refusal(text).contains(expected), "\(text): \(refusal(text))")
+    }
+}
+
+/// Of a password that was to be quoted, what is after its ';' looks like
+/// another setting.
+@test
+fn noPartOfAPasswordIsInAnError() {
+    for text in [
+        "Host=h;Username=u;Password=a;hunter2", "Host=h;Username=u;Password=a;hunter2=x", "Host=h;Username=u;Password='a;hunter2",
+        "postgresql://u:hunter2@h:port/x", "postgresql://u:a#hunter2@h/x", "postgresql://u@h/x?password=a&hunter2=b",
+    ] {
+        let message = refusal(text)
+        expect(message != "taken" && !message.contains("hunter2"), "\(message)")
+    }
+
+    let settings = PostgresSettings(host: "h", userName: "u", password: "hunter2")
+    expect(settings.description() == "u@h:5432/u")
+}
+
+@test
+fn certificatesAreReadFromTheirFiles() throws {
+    let authority = TestAuthority()
+    let (certificate, key) = authority.issue(client: "app")
+    let directory = try Temp.directory()
+    try File.write("\(directory.path)/ca", authority.certificate.pem)
+    try File.write("\(directory.path)/own", certificate.pem)
+    try File.write("\(directory.path)/key", key.pem())
+    var settings = ConnectionString()
+    settings["Host"] = "localhost"
+    settings["Username"] = "app"
+    settings["Root Certificate"] = "\(directory.path)/ca"
+    settings["SSL Certificate"] = "\(directory.path)/own"
+    settings["SSL Key"] = "\(directory.path)/key"
+    let tls = try PostgresSettings(settings).tls!
+    expect(tls.mode == .Verified && tls.options.trust.verifier!.roots.certificates == [authority.certificate])
+    expect(tls.options.certificateChain == [certificate] && tls.options.privateKey == key)
+
+    settings["SSL Key"] = "\(directory.path)/own"
+    do {
+        _ = try PostgresSettings(settings)
+        fail("a certificate was taken for a key")
+    } catch {
+        expect("\(error)".contains("SSL Key"))
+    }
+}

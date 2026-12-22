@@ -1,0 +1,300 @@
+module Postgres
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Data
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+import Wire
+
+/// What a connection is made with: where the server is, who logs in and
+/// how, and what TLS is asked of it.
+///
+/// It is read from a connection string with Npgsql's keys, or from a
+/// `postgresql://` address with libpq's. What the driver does not have is an
+/// error and not passed over. The environment's `PG*` variables and a
+/// password file are not read: where a connection goes is in the settings
+/// alone.
+///
+/// ```sable
+/// let settings = try! PostgresSettings.parse("Host=localhost;Username=app;Password=pencil;Database=parts")
+/// assert(settings.port == 5432 && settings.database == "parts")
+/// let same = try! PostgresSettings.parse("postgresql://app:pencil@localhost/parts")
+/// assert(same.description() == settings.description())
+/// assert(settings.description() == "app@localhost:5432/parts")
+/// ```
+public struct PostgresSettings: Sendable {
+    /// The server's name or address, or the folder of its Unix socket, which
+    /// begins with a `/`.
+    public var host: String
+    public var port: Int
+    public var userName: String
+    public var password: String?
+
+    /// The database; none for the one of the user's name.
+    public var database: String? = none
+
+    /// What the server lists the connection as.
+    public var applicationName: String? = none
+
+    /// The session's other settings, by the server's names for them.
+    public var parameters: [String: String] = [:]
+
+    /// TLS; none for what `TlsSettings.standard(for:)` says of the host.
+    public var tls: TlsSettings? = none
+    public var tlsNegotiation: TlsNegotiation = .Request
+
+    /// The logins gone along with.
+    public var authentication: PostgresAuthentication[] = PostgresAuthentication.standard
+    public var channelBinding: ChannelBinding = .Preferred
+
+    /// How long until the connection is ready, all told; none to wait on.
+    public var timeout: Duration? = .seconds(15)
+
+    /// The longest message taken from the server, a row being one.
+    public var maximumMessageByteCount: Int = 64 << 20
+
+    /// Told each notice the server sends.
+    public var onNotice: @Sendable (ServerMessage) -> () = { _ in }
+
+    public init(host: String, port: Int = 5432, userName: String, password: String? = none) {
+        self.host = host
+        self.port = port
+        self.userName = userName
+        self.password = password
+    }
+
+    /// Where the server listens.
+    public var endpoint: WireEndpoint => host.hasPrefix("/") ? .Unix(path: "\(host)/.s.PGSQL.\(port)") : .Tcp(host: host, port: port)
+
+    /// Who connects where, without the password.
+    public fn description() -> String {
+        return "\(userName)@\(endpoint.description())/\(database ?? userName)"
+    }
+
+    /// The settings of a connection string or of a `postgresql://` address.
+    /// The `DataError`, of the kind `.Usage`, quotes nothing of the text
+    /// that could be of a password.
+    public static fn parse(_ text: String) throws(DataError) -> PostgresSettings {
+        if text.hasPrefix("postgresql:") || text.hasPrefix("postgres:") {
+            return try PostgresSettings(try keys(ofAddress: text))
+        }
+
+        guard let settings = try? ConnectionString.parse(text) else {
+            throw DataError(.Usage, "the connection string is not of the form 'key=value;key=value'; a value with a ';' is to be quoted")
+        }
+
+        return try PostgresSettings(settings)
+    }
+
+    /// The settings the connection string's keys give, those of
+    /// `PoolOptions` left to it. Certificates and keys are read from their
+    /// files.
+    public init(_ settings: ConnectionString) throws(DataError) {
+        guard let host = settings.first(of: ["Host", "Server"]), !host.isEmpty else {
+            throw DataError(.Usage, "the connection string has no Host")
+        }
+
+        guard let userName = settings.first(of: ["Username", "User Name", "User Id", "UserId", "UID"]), !userName.isEmpty else {
+            throw DataError(.Usage, "the connection string has no Username")
+        }
+
+        self.init(host: host, userName: userName, password: settings.first(of: ["Password", "PWD", "PSW"]))
+        var mode: TlsMode? = none
+        var roots: String? = none
+        var certificate: String? = none
+        var certificateKey: String? = none
+        var before = "the start"
+        for key in settings.keys {
+            let value = settings[key]!
+            match PostgresSettings.plain(key) {
+                case "host"                   => { }
+                case "server"                 => { }
+                case "username"               => { }
+                case "userid"                 => { }
+                case "uid"                    => { }
+                case "password"               => { }
+                case "pwd"                    => { }
+                case "psw"                    => { }
+                case "maximumpoolsize"        => { }
+                case "maxpoolsize"            => { }
+                case "connectionidlelifetime" => { }
+                case "connectionlifetime"     => { }
+                case "loadbalancetimeout"     => { }
+                case "validateconnection"     => { }
+                case "port"                   => port = try PostgresSettings.whole(value, "Port", 1...65535)
+                case "database"               => database = value
+                case "db"                     => database = value
+                case "applicationname"        => applicationName = value
+                case "searchpath"             => parameters["search_path"] = value
+                case "timezone"               => parameters["TimeZone"] = value
+                case "options"                => parameters["options"] = value
+                case "timeout" => {
+                    let seconds = try PostgresSettings.whole(value, "Timeout", 0...86400)
+                    timeout = seconds == 0 ? none : .seconds(seconds)
+                }
+                case "sslmode"         => mode = try PostgresSettings.tlsMode(value)
+                case "rootcertificate" => roots = value
+                case "sslcertificate"  => certificate = value
+                case "sslkey"          => certificateKey = value
+                case "sslnegotiation" => {
+                    tlsNegotiation = match PostgresSettings.plain(value) {
+                        case "postgres" => .Request
+                        case "direct"   => .Direct
+                        default         => throw DataError(.Usage, "SSL Negotiation is Postgres or Direct")
+                    }
+                }
+                case "channelbinding" => {
+                    channelBinding = match PostgresSettings.plain(value) {
+                        case "disable" => .Off
+                        case "prefer"  => .Preferred
+                        case "require" => .Required
+                        default        => throw DataError(.Usage, "Channel Binding is Disable, Prefer or Require")
+                    }
+                }
+                case "requireauth" => {
+                    authentication = []
+                    for name in value.split(",") {
+                        guard let method = PostgresAuthentication.parse(name.toString().trimmed()) else {
+                            throw DataError(.Usage, "Require Auth is a list of None, ScramSHA256, MD5 and Password")
+                        }
+
+                        authentication.append(method)
+                    }
+                }
+
+                // The rest of a password with a ';' would be read as a key:
+                // the message says where it is, and not what.
+                default => throw DataError(.Usage, "the setting after \(before) is none this driver has")
+            }
+
+            before = "'\(key)'"
+        }
+
+        try readTls(mode, roots: roots, certificate: certificate, key: certificateKey)
+    }
+
+    mutating fn readTls(_ given: TlsMode?, roots: String?, certificate: String?, key: String?) throws(DataError) {
+        if given == none && roots == none && certificate == none && key == none && tlsNegotiation == .Request {
+            return
+        }
+
+        // A certificate to verify the server by is there to be used.
+        let mode = given ?? (roots == none ? TlsSettings.standard(for: endpoint).mode : .Verified)
+        if tlsNegotiation == .Direct && mode.allowsClearText {
+            throw DataError(.Usage, "SSL Negotiation=Direct needs SSL Mode=Require or VerifyFull")
+        }
+
+        if roots != none && !mode.verifiesServer {
+            throw DataError(.Usage, "Root Certificate needs SSL Mode=VerifyFull")
+        }
+
+        var settings = TlsSettings(roots == none ? mode : .Off)
+        if let roots {
+            guard let store = try? TrustStore.parse(bundle: (try? File.read(roots)) ?? ""), !store.certificates.isEmpty else {
+                throw DataError(.Usage, "the file of Root Certificate could not be read, or has no certificate")
+            }
+
+            settings = TlsSettings(mode, options: TlsClientOptions(trust: .Verified(CertificateVerifier(roots: store))))
+        }
+
+        if certificate != none || key != none {
+            guard let certificate, let key else {
+                throw DataError(.Usage, "SSL Certificate and SSL Key go together")
+            }
+
+            guard let chain = try? Certificate.parseAll(pem: (try? File.read(certificate)) ?? ""), !chain.isEmpty else {
+                throw DataError(.Usage, "the file of SSL Certificate could not be read, or has no certificate")
+            }
+
+            guard let own = try? PrivateKey.parse(pem: (try? File.read(key)) ?? "") else {
+                throw DataError(.Usage, "the file of SSL Key could not be read, or has no key in PEM without a password")
+            }
+
+            settings.options.certificateChain = chain
+            settings.options.privateKey = own
+        }
+
+        tls = settings
+    }
+
+    static fn tlsMode(_ value: String) throws(DataError) -> TlsMode {
+        return match plain(value) {
+            case "disable"    => .Off
+            case "prefer"     => .Preferred
+            case "require"    => .Required
+            case "verifyfull" => .Verified
+            default           => throw DataError(.Usage, "SSL Mode is Disable, Prefer, Require or VerifyFull")
+        }
+    }
+
+    static fn whole(_ text: String, _ key: String, _ range: ClosedRange<Int>) throws(DataError) -> Int {
+        guard let value = try? Int.parse(text.trimmed()), range.contains(value) else {
+            throw DataError(.Usage, "\(key) is a whole number from \(range.lowerBound) to \(range.upperBound)")
+        }
+
+        return value
+    }
+
+    /// The name without case, spaces and what joins its words: Npgsql's
+    /// `VerifyFull` and libpq's `verify-full` alike.
+    static fn plain(_ name: String) -> String {
+        return name.lowercased().replacing(" ", with: "").replacing("-", with: "").replacing("_", with: "")
+    }
+
+    /// The names libpq has for the settings of an address's query, and the
+    /// connection string's.
+    static let queryNames: [String: String] = [
+        "host": "Host", "port": "Port", "user": "Username", "password": "Password", "dbname": "Database",
+        "application_name": "Application Name", "options": "Options", "connect_timeout": "Timeout",
+        "sslmode": "SSL Mode", "sslnegotiation": "SSL Negotiation", "sslrootcert": "Root Certificate",
+        "sslcert": "SSL Certificate", "sslkey": "SSL Key", "channel_binding": "Channel Binding", "require_auth": "Require Auth",
+    ]
+
+    static fn keys(ofAddress text: String) throws(DataError) -> ConnectionString {
+        guard let url = try? Url.parse(text), url.host != none, url.fragment == none else {
+            throw DataError(.Usage, "the address is not of the form 'postgresql://user:password@host:port/database', what is special in a part of it being written as %XX")
+        }
+
+        var settings = ConnectionString()
+        if !url.hostname.isEmpty {
+            // An IPv6 address without its brackets.
+            settings["Host"] = PercentEncoding.decodeText(url.hostname.trimmingPrefix("[").trimmingSuffix("]").toString())
+        }
+
+        if let port = url.port {
+            settings["Port"] = "\(port)"
+        }
+
+        if !url.username.isEmpty {
+            settings["Username"] = PercentEncoding.decodeText(url.username)
+        }
+
+        if !url.password.isEmpty {
+            settings["Password"] = PercentEncoding.decodeText(url.password)
+        }
+
+        let database = PercentEncoding.decodeText(url.path.dropFirst(1).toString())
+        if !database.isEmpty {
+            settings["Database"] = database
+        }
+
+        // Not 'queryItems', which takes a '+' for a space: libpq does not.
+        for part in (url.query ?? "").split("&", omittingEmpty: true) {
+            let pair = part.split("=", maxSplits: 1)
+            guard pair.count == 2, let key = queryNames[PercentEncoding.decodeText(pair[0].toString())] else {
+                throw DataError(.Usage, "the address's query has a setting this driver does not have")
+            }
+
+            settings[key] = PercentEncoding.decodeText(pair[1].toString())
+        }
+
+        if (settings["Host"] ?? "").contains(",") {
+            throw DataError(.Usage, "the address has several hosts, which this driver does not take")
+        }
+
+        return settings
+    }
+}

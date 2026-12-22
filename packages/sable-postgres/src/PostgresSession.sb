@@ -1,0 +1,439 @@
+module Postgres
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+import Sable.Time
+import Wire
+import Wire.Sasl
+
+/// A session with a server, logged in and ready for a statement: messages
+/// sent and received, and what the server says of itself on the way.
+///
+/// It is over any stream, a `WireSocket` in a program and a scripted peer in
+/// a test. One task uses it at a time.
+///
+/// ```sable
+/// fn version() async throws -> String {
+///     let settings = PostgresSettings(host: "localhost", userName: "app", password: "pencil")
+///     let session = try await PostgresSession.connect(settings)
+///     let version = session.parameters["server_version"] ?? ""
+///     await session.close()
+///     return version
+/// }
+/// ```
+public final class PostgresSession<S: AsyncReader & AsyncWriter> {
+    let connection: WireConnection<S>
+    let onNotice: @Sendable (ServerMessage) -> ()
+    var output: ByteBuffer = ByteBuffer(endian: .Big)
+
+    /// The settings the server reports, as they last were:
+    /// `server_version`, `TimeZone` and so on.
+    public private(set) var parameters: [String: String] = [:]
+
+    /// Where the session is with its transaction, as last heard.
+    public private(set) var status: TransactionStatus = .Idle
+
+    /// What a `CancelRequest` names the session by; the key empty from a
+    /// server that takes none.
+    public private(set) var process: I32 = 0
+    public private(set) var cancelKey: U8[] = []
+
+    /// The longest message of a login, which none is near.
+    static const loginByteCount: Int = 65536
+
+    /// Of the settings a server reports, some fifteen.
+    static const maximumParameterCount: Int = 1000
+
+    init(_ transport: S, _ settings: PostgresSettings) {
+        connection = WireConnection(transport, maximumByteCount: PostgresSession.loginByteCount)
+        onNotice = settings.onNotice
+    }
+
+    /// The stream under it.
+    public var transport: S => connection.transport
+
+    /// Whether it is over TLS.
+    public var isEncrypted: Bool => connection.isEncrypted
+
+    /// A session begun over a stream connected already: TLS and the login,
+    /// as the settings say. The settings' timeout is not kept here, and the
+    /// stream not closed if this throws.
+    public static async fn begin(over transport: S, _ settings: PostgresSettings) throws(PostgresError) -> PostgresSession<S> {
+        let session = PostgresSession(transport, settings)
+        try await session.secure(settings)
+        try await session.start(settings)
+        session.connection.reader.maximumByteCount = settings.maximumMessageByteCount
+        return session
+    }
+
+    /// The messages sent, in one write.
+    public async fn send(_ messages: FrontendMessage[]) throws(PostgresError) {
+        for message in messages {
+            message.encode(into: &output)
+        }
+
+        do {
+            try await connection.write(draining: &output)
+        } catch {
+            throw .Wire(error)
+        }
+    }
+
+    /// The server's next message that answers what was sent. Notices and
+    /// changed settings, which come at any time, are taken on the way.
+    ///
+    /// Slices in it are valid until the next is received.
+    public async fn receive() throws(PostgresError) -> BackendMessage {
+        while true {
+            let message = try await receiveAny()
+            match message {
+                case .Notice(let notice) => onNotice(notice)
+                case .ParameterStatus(let name, let value) => {
+                    parameters[name] = value
+                    if parameters.count > PostgresSession.maximumParameterCount {
+                        throw .Wire(.Malformed(what: "more settings than a server has"))
+                    }
+                }
+                case .ReadyForQuery(let status) => {
+                    self.status = status
+                    return message
+                }
+                default => return message
+            }
+        }
+    }
+
+    async fn receiveAny() throws(PostgresError) -> BackendMessage {
+        do {
+            let letter = try await connection.reader.readU8()
+            let count = Int(try await connection.reader.readU32(.Big))
+            if count < 4 {
+                throw WireError.Malformed(what: "a message with a length below its least")
+            }
+
+            return try .decode(letter, try await connection.reader.readBytes(count - 4))
+        } catch {
+            throw .Wire(error)
+        }
+    }
+
+    // MARK: TLS
+
+    async fn secure(_ settings: PostgresSettings) throws(PostgresError) {
+        var tls = settings.tls ?? TlsSettings.standard(for: settings.endpoint)
+        if !tls.mode.asksForTls {
+            return
+        }
+
+        // Demanded by the server of a direct connection, so that one for
+        // another protocol is not passed on to it.
+        tls.options.applicationProtocols = ["postgresql"]
+        if settings.tlsNegotiation == .Request {
+            try await send([.SslRequest])
+        }
+
+        do {
+            if settings.tlsNegotiation == .Request {
+                let answer = try await connection.reader.readU8()
+                if answer != 0x53 {
+                    // An error would be in clear text, and anyone's.
+                    if answer != 0x4E {
+                        throw WireError.Malformed(what: "no answer to whether it takes TLS")
+                    }
+
+                    if !tls.mode.allowsClearText {
+                        throw WireError.TlsRefused
+                    }
+
+                    return
+                }
+            }
+
+            try await connection.startTls(host: settings.host, tls)
+            if settings.tlsNegotiation == .Direct && connection.applicationProtocol != "postgresql" {
+                throw WireError.Malformed(what: "TLS that is not for PostgreSQL")
+            }
+        } catch {
+            throw .Wire(error)
+        }
+    }
+
+    // MARK: The login
+
+    async fn start(_ settings: PostgresSettings) throws(PostgresError) {
+        var startup = [("user", settings.userName), ("database", settings.database ?? settings.userName), ("client_encoding", "UTF8")]
+        if let name = settings.applicationName {
+            startup.append(("application_name", name))
+        }
+
+        for (name, value) in settings.parameters {
+            startup.append((name, value))
+        }
+
+        let message = FrontendMessage.Startup(startup)
+        if message.hasZero || startup.contains(where: { $0.0.isEmpty }) {
+            throw .Unsupported(what: "a setting with a zero in it, or no name")
+        }
+
+        try await send([message])
+        try await logIn(settings)
+        while true {
+            match try await receive() {
+                case .BackendKeyData(let process, let key) => {
+                    self.process = process
+                    cancelKey = key
+                }
+                case .ReadyForQuery(_) => return
+                case .Error(let error) => throw .Server(error)
+                default                => throw .Wire(.Malformed(what: "a message that has no place after a login"))
+            }
+        }
+    }
+
+    async fn logIn(_ settings: PostgresSettings) throws(PostgresError) {
+        var scram: ScramMechanism? = none
+        var hasAnswered = false
+        while true {
+            let message = try await receive()
+            if case .Error(let error) = message {
+                throw .Server(error)
+            }
+
+            if case .NegotiateProtocolVersion(_, _) = message {
+                throw .Unsupported(what: "a version of the protocol before 3.0")
+            }
+
+            guard case .Authentication(let request) = message else {
+                throw .Wire(.Malformed(what: "a message that has no place in a login"))
+            }
+
+            match request {
+                case .Ok => {
+                    if let scram {
+                        // The server's word counts once it has shown that it
+                        // knows the password.
+                        if !scram.isComplete {
+                            throw .Login(.WrongServerSignature)
+                        }
+                    } else if !hasAnswered {
+                        try allow(.Trust, settings)
+                    }
+
+                    return
+                }
+                case .ClearTextPassword => {
+                    try allow(.ClearText, settings)
+                    try once(&hasAnswered)
+                    try await sendPassword(try password(settings))
+                }
+                case .Md5Password(let salt) => {
+                    try allow(.Md5, settings)
+                    try once(&hasAnswered)
+                    try await sendPassword(PostgresSession.md5(settings.userName, try password(settings), salt))
+                }
+                case .Sasl(let mechanisms) => {
+                    try once(&hasAnswered)
+                    scram = try await beginScram(mechanisms, settings)
+                }
+                case .SaslContinue(let bytes) => try await answer(&scram, bytes)
+                case .SaslFinal(let bytes)    => try await answer(&scram, bytes)
+                case .Unsupported(let code) => {
+                    let name = match code {
+                        case 2  => "Kerberos"
+                        case 7  => "GSSAPI"
+                        case 9  => "SSPI"
+                        default => "number \(code)"
+                    }
+
+                    throw .Unsupported(what: name)
+                }
+            }
+        }
+    }
+
+    /// Refuses what the settings do not allow. Channel binding is SCRAM's
+    /// alone: where it is required, so is SCRAM.
+    fn allow(_ method: PostgresAuthentication, _ settings: PostgresSettings) throws(PostgresError) {
+        if !settings.authentication.contains(method) {
+            throw .NotAllowed(method)
+        }
+
+        if settings.channelBinding == .Required && method != .ScramSha256 {
+            throw .NotBound
+        }
+    }
+
+    /// A server asks for one login. One that asks for another after it, as
+    /// for the password in clear text after its proof, is not to have it.
+    fn once(_ hasAnswered: inout Bool) throws(PostgresError) {
+        if hasAnswered {
+            throw .Login(.OutOfOrder)
+        }
+
+        hasAnswered = true
+    }
+
+    fn password(_ settings: PostgresSettings) throws(PostgresError) -> String {
+        guard let password = settings.password, !password.isEmpty else {
+            throw .NoPassword
+        }
+
+        return password
+    }
+
+    async fn sendPassword(_ text: String) throws(PostgresError) {
+        let message = FrontendMessage.Password(text)
+        if message.hasZero {
+            throw .Login(.Unusable(what: "password", why: "has a zero in it"))
+        }
+
+        try await send([message])
+    }
+
+    /// `md5`, and the hash of the salt after the hash the server keeps.
+    static fn md5(_ userName: String, _ password: String, _ salt: U8[]) -> String {
+        let kept = "\(Insecure.Md5.hash(utf8: password + userName))"
+        var salted = kept.utf8Bytes()
+        salted.append(contentsOf: salt)
+        return "md5\(Insecure.Md5.hash(salted))"
+    }
+
+    async fn beginScram(_ mechanisms: String[], _ settings: PostgresSettings) throws(PostgresError) -> ScramMechanism {
+        try allow(.ScramSha256, settings)
+        var binding: ScramChannelBinding = .Unsupported
+        if settings.channelBinding != .Off {
+            binding = .choose(.Sha256, offered: mechanisms, serverCertificate: connection.peerCertificates.first)
+        }
+
+        if settings.channelBinding == .Required {
+            guard case .TlsServerEndPoint(_) = binding else {
+                throw .NotBound
+            }
+        }
+
+        let password = try password(settings)
+        do {
+            // The server takes the user's name from the startup alone, and
+            // a password SASLprep refuses as it is.
+            var scram = try ScramMechanism(.Sha256, userName: "", password: password, binding: binding, allowsUnprepared: true)
+            if !mechanisms.contains(scram.name) {
+                throw .Unsupported(what: "SASL without SCRAM-SHA-256")
+            }
+
+            let first = try await scram.start()
+            try await send([.SaslInitialResponse(mechanism: scram.name, first)])
+            return scram
+        } catch let error as SaslError {
+            throw .Login(error)
+        } catch let error as PostgresError {
+            throw error
+        }
+    }
+
+    async fn answer(_ scram: inout ScramMechanism?, _ bytes: U8[]) throws(PostgresError) {
+        guard var mechanism = scram else {
+            throw .Login(.OutOfOrder)
+        }
+
+        var response: U8[]? = none
+        do {
+            response = try mechanism.respond(to: bytes)
+        } catch {
+            throw .Login(error)
+        }
+
+        scram = mechanism
+        if let response {
+            try await send([.SaslResponse(response)])
+        }
+    }
+}
+
+extension PostgresSession where S == WireSocket {
+    /// A session with the server the settings say, ready within their
+    /// timeout, or none and the socket closed.
+    public static async fn connect(_ settings: PostgresSettings) throws(PostgresError) -> PostgresSession<WireSocket> {
+        let began = MonotonicClock().now()
+        var opened: WireSocket? = none
+        do {
+            opened = try await .connect(to: settings.endpoint, timeout: settings.timeout)
+        } catch {
+            if case .Io(.TimedOut) = error {
+                throw .TimedOut
+            }
+
+            throw .Wire(error)
+        }
+
+        let socket = opened!
+
+        // The time being up closes the socket, on which what waits throws.
+        let ending = Mutex<LoginEnding>(.Open)
+        var timer: Task<()>? = none
+        if let timeout = settings.timeout {
+            let left = timeout - (MonotonicClock().now() - began)
+            timer = Task.spawn {
+                try? await Task.sleep(for: left)
+                let isLate = ending.withLock { (ending: inout LoginEnding) in
+                    if ending == .Open {
+                        ending = .Late
+                        return true
+                    }
+
+                    return false
+                }
+
+                if isLate {
+                    socket.close()
+                }
+            }
+        }
+
+        defer {
+            timer?.cancel()
+        }
+
+        do {
+            let session = try await PostgresSession.begin(over: socket, settings)
+            if PostgresSession.end(ending) {
+                return session
+            }
+        } catch {
+            socket.close()
+            if PostgresSession.end(ending) {
+                throw error
+            }
+        }
+
+        throw .TimedOut
+    }
+
+    /// Whether the login ended before its time was up.
+    static fn end(_ ending: Mutex<LoginEnding>) -> Bool {
+        return ending.withLock { (ending: inout LoginEnding) in
+            if ending == .Late {
+                return false
+            }
+
+            ending = .Done
+            return true
+        }
+    }
+
+    /// The server told goodbye, if it still listens, and the socket closed.
+    public async fn close() {
+        try? await send([.Terminate])
+        try? await connection.finishTls()
+        transport.close()
+    }
+}
+
+/// How a login ended: by itself, or by its time.
+@derive(Equatable)
+private enum LoginEnding: Sendable {
+    Open
+    Done
+    Late
+}

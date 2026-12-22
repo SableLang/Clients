@@ -1,0 +1,221 @@
+module Postgres
+
+import Sable.Text
+import Wire
+
+/// A message of the server's (PostgreSQL's documentation, "Message
+/// Formats"). A row's values and the bytes of a COPY are slices of what was
+/// decoded, with no copy.
+///
+/// ```sable
+/// let ready = try! BackendMessage.decode(0x5A, [0x49])
+/// if case .ReadyForQuery(let status) = ready {
+///     assert(status == .Idle)
+/// }
+/// ```
+public union BackendMessage {
+    Authentication(AuthenticationRequest)
+
+    /// What a cancel request names the session by.
+    BackendKeyData(process: I32, key: U8[])
+    ParameterStatus(name: String, value: String)
+    ReadyForQuery(TransactionStatus)
+    Error(ServerMessage)
+    Notice(ServerMessage)
+
+    /// The server speaks the protocol only up to the minor version, and
+    /// does not know the options.
+    NegotiateProtocolVersion(minor: U32, unknown: String[])
+    RowDescription(FieldDescription[])
+
+    /// A row's values, none where one is NULL.
+    DataRow((U8[:]?)[])
+    ParameterDescription(U32[])
+    CommandComplete(tag: String)
+    EmptyQueryResponse
+    ParseComplete
+    BindComplete
+    CloseComplete
+    NoData
+    PortalSuspended
+    Notification(process: I32, channel: String, payload: String)
+
+    /// COPY begins: whether in binary, and which columns are.
+    CopyInResponse(isBinary: Bool, columns: Bool[])
+    CopyOutResponse(isBinary: Bool, columns: Bool[])
+    CopyBothResponse(isBinary: Bool, columns: Bool[])
+    CopyData(U8[:])
+    CopyDone
+
+    /// The message of the letter, with what came after its length. Every
+    /// byte of it is accounted for: `Malformed` where it is short, or has
+    /// more than it says.
+    public static fn decode(_ letter: U8, _ body: U8[:]) throws(WireError) -> BackendMessage {
+        var reader = BodyReader(body)
+        let message = try decode(letter, body, &reader)
+        try reader.finish()
+        return message
+    }
+
+    static fn decode(_ letter: U8, _ body: U8[:], _ reader: inout BodyReader) throws(WireError) -> BackendMessage {
+        match letter {
+            case 0x52 => return .Authentication(try authentication(&reader))
+            case 0x4B => {
+                let process = try reader.i32()
+                let key = (try reader.rest()).toArray()
+                if key.count < 4 || key.count > 256 {
+                    throw .Malformed(what: "a cancel key of \(key.count) bytes")
+                }
+
+                return .BackendKeyData(process: process, key: key)
+            }
+            case 0x53 => {
+                let name = try reader.text()
+                return .ParameterStatus(name: name, value: try reader.text())
+            }
+            case 0x5A => {
+                guard let status = TransactionStatus.from(try reader.u8()) else {
+                    throw .Malformed(what: "a transaction status that is none")
+                }
+
+                return .ReadyForQuery(status)
+            }
+            case 0x45 => return .Error(try fields(&reader))
+            case 0x4E => return .Notice(try fields(&reader))
+            case 0x76 => {
+                let version = try reader.u32()
+                let count = try reader.u32()
+                var unknown: String[] = []
+                for _ in 0..<Int(count) {
+                    unknown.append(try reader.text())
+                }
+
+                return .NegotiateProtocolVersion(minor: version & 0xFFFF, unknown: unknown)
+            }
+            case 0x54 => {
+                var columns: FieldDescription[] = []
+                for _ in 0..<Int(try reader.u16()) {
+                    columns.append(try field(&reader))
+                }
+
+                return .RowDescription(columns)
+            }
+            case 0x44 => {
+                let count = Int(try reader.u16())
+
+                // Each has four bytes at least: no room is made for more
+                // than there can be.
+                if count * 4 > body.count {
+                    throw .Malformed(what: "a row shorter than its columns")
+                }
+
+                var values: (U8[:]?)[] = []
+                values.reserveCapacity(count)
+                for _ in 0..<count {
+                    let length = try reader.i32()
+                    values.append(length == -1 ? none : try reader.bytes(Int(length)))
+                }
+
+                return .DataRow(values)
+            }
+            case 0x74 => {
+                var types: U32[] = []
+                for _ in 0..<Int(try reader.u16()) {
+                    types.append(try reader.u32())
+                }
+
+                return .ParameterDescription(types)
+            }
+            case 0x43 => return .CommandComplete(tag: try reader.text())
+            case 0x49 => return .EmptyQueryResponse
+            case 0x31 => return .ParseComplete
+            case 0x32 => return .BindComplete
+            case 0x33 => return .CloseComplete
+            case 0x6E => return .NoData
+            case 0x73 => return .PortalSuspended
+            case 0x41 => {
+                let process = try reader.i32()
+                let channel = try reader.text()
+                return .Notification(process: process, channel: channel, payload: try reader.text())
+            }
+            case 0x47 => {
+                let (isBinary, columns) = try copyFormats(&reader)
+                return .CopyInResponse(isBinary: isBinary, columns: columns)
+            }
+            case 0x48 => {
+                let (isBinary, columns) = try copyFormats(&reader)
+                return .CopyOutResponse(isBinary: isBinary, columns: columns)
+            }
+            case 0x57 => {
+                let (isBinary, columns) = try copyFormats(&reader)
+                return .CopyBothResponse(isBinary: isBinary, columns: columns)
+            }
+            case 0x64 => return .CopyData(try reader.rest())
+            case 0x63 => return .CopyDone
+            default   => throw .Malformed(what: "a message of a kind this client does not know")
+        }
+    }
+
+    static fn authentication(_ reader: inout BodyReader) throws(WireError) -> AuthenticationRequest {
+        let code = try reader.u32()
+        match code {
+            case 0 => return .Ok
+            case 3 => return .ClearTextPassword
+            case 5 => return .Md5Password(salt: (try reader.bytes(4)).toArray())
+            case 10 => {
+                var mechanisms: String[] = []
+                while true {
+                    let name = try reader.text()
+                    if name.isEmpty {
+                        return .Sasl(mechanisms: mechanisms)
+                    }
+
+                    mechanisms.append(name)
+                }
+            }
+            case 11 => return .SaslContinue((try reader.rest()).toArray())
+            case 12 => return .SaslFinal((try reader.rest()).toArray())
+            default => {
+                _ = try reader.rest()
+                return .Unsupported(code: code)
+            }
+        }
+    }
+
+    static fn fields(_ reader: inout BodyReader) throws(WireError) -> ServerMessage {
+        var fields: (U8, String)[] = []
+        while true {
+            let letter = try reader.u8()
+            if letter == 0 {
+                return ServerMessage(fields)
+            }
+
+            // Before the login the server may speak another encoding.
+            fields.append((letter, .fromUtf8Lossy(try reader.zeroEnded())))
+        }
+    }
+
+    static fn field(_ reader: inout BodyReader) throws(WireError) -> FieldDescription {
+        let name = try reader.text()
+        let table = try reader.u32()
+        let column = try reader.i16()
+        let dataType = try reader.u32()
+        let size = try reader.i16()
+        let modifier = try reader.i32()
+        return FieldDescription(name: name, table: table, column: column, dataType: dataType, size: size, modifier: modifier, isBinary: try reader.isBinary())
+    }
+
+    static fn copyFormats(_ reader: inout BodyReader) throws(WireError) -> (Bool, Bool[]) {
+        let whole = try reader.u8()
+        if whole > 1 {
+            throw .Malformed(what: "a format that is none")
+        }
+
+        var columns: Bool[] = []
+        for _ in 0..<Int(try reader.u16()) {
+            columns.append(try reader.isBinary())
+        }
+
+        return (whole == 1, columns)
+    }
+}

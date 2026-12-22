@@ -1,0 +1,37 @@
+module ServerMessageTests
+
+import Postgres
+import Sable.Data
+import Sable.Testing
+
+@test
+fn everyFieldHasItsName() {
+    let message = ServerMessage([
+        (0x53, "FEHLER"), (0x56, "ERROR"), (0x43, "23505"), (0x4D, "message"), (0x44, "detail"), (0x48, "hint"), (0x50, "3"), (0x70, "4"),
+        (0x71, "internal"), (0x57, "context"), (0x73, "schema"), (0x74, "table"), (0x63, "column"), (0x64, "type"), (0x6E, "constraint"),
+        (0x46, "file"), (0x4C, "12"), (0x52, "routine"), (0x21, "new"),
+    ])
+    expect(message.severity == "ERROR" && message.code == "23505" && message.message == "message")
+    expect(message.detail == "detail" && message.hint == "hint" && message.position == 3 && message.internalPosition == 4)
+    expect(message.internalQuery == "internal" && message.context == "context" && message.schema == "schema" && message.table == "table")
+    expect(message.column == "column" && message.dataType == "type" && message.constraint == "constraint")
+    expect(message.file == "file" && message.line == 12 && message.routine == "routine")
+    expect(message.text(of: 0x21) == "new" && message.fields.count == 19)
+}
+
+@test
+fn whatWasNotSentIsNone() {
+    let message = ServerMessage([(0x53, "PANIC"), (0x50, "x")])
+    expect(message.severity == "PANIC" && message.isError && message.code == "" && message.message == "")
+    expect(message.position == none && message.line == none && message.detail == none)
+    expect(!ServerMessage([]).isError && !ServerMessage([(0x56, "WARNING")]).isError)
+}
+
+@test(arguments: [
+    ("23505", DataErrorKind.Constraint), ("40001", .Conflict), ("42601", .Syntax), ("57014", .Cancelled), ("28P01", .Connection),
+    ("57P01", .Connection), ("57P03", .Connection), ("53300", .Connection), ("XX000", .Other),
+])
+fn theCodeGivesTheKind(_ code: String, _ kind: DataErrorKind) {
+    let error = ServerMessage([(0x43, code), (0x4D, "why"), (0x44, "a row's value")]).dataError
+    expect(error.kind == kind && error.message == "why" && error.sqlState?.code == code)
+}

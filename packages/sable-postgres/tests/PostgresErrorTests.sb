@@ -1,0 +1,27 @@
+module PostgresErrorTests
+
+import Postgres
+import Sable.Testing
+import Wire
+import Wire.Sasl
+
+@test
+fn eachSaysWhatHappened() {
+    let errors: (PostgresError, String)[] = [
+        (.Server(ServerMessage([(0x43, "57P03"), (0x4D, "starting up")])), "57P03: starting up"),
+        (.Wire(.TlsRefused), "refused TLS"),
+        (.Login(.WrongServerSignature), "did not prove"),
+        (.NotAllowed(.Trust), "no login"),
+        (.NotAllowed(.ScramSha256), "SCRAM-SHA-256"),
+        (.NotAllowed(.Md5), "MD5"),
+        (.NotAllowed(.ClearText), "clear text"),
+        (.Unsupported(what: "GSSAPI"), "GSSAPI"),
+        (.NoPassword, "none was given"),
+        (.NotBound, "not bound"),
+        (.TimedOut, "in time"),
+    ]
+    for (error, text) in errors {
+        expect(error.description().contains(text), "\(error.description())")
+        expect(error.dataError.kind == .Connection && error.dataError.description().contains(text))
+    }
+}

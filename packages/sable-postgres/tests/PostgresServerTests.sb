@@ -1,0 +1,259 @@
+module PostgresServerTests
+
+import ClientTesting
+import Postgres
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+import Wire
+
+// The session against a real PostgreSQL: one with a user for each way of
+// logging in, and one that takes no session yet.
+
+/// Whether it takes logins: it agrees to TLS before it does.
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    var startup = ByteBuffer(endian: .Big)
+    FrontendMessage.Startup([("user", "postgres")]).encode(into: &startup)
+    try await connection.write(startup.bytes)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+/// Whether it listens, and no more.
+async fn answersTls(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    try await connection.write([0, 0, 0, 8, 4, 0xD2, 0x16, 0x2F])
+    return try await connection.read(upTo: 1) == [0x53]
+}
+
+async fn start(_ authority: TestAuthority, script: String, arguments: String[] = [], isReady: @Sendable async (SocketAddress) throws -> Bool) throws -> TestServer {
+    let (certificate, key) = authority.issue(host: "db.example")
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = [
+        "POSTGRES_PASSWORD": "pencil", "TLS_CERTIFICATE": certificate.pem, "TLS_KEY": key.pem(), "TLS_CA": authority.certificate.pem, "SCRIPT": script,
+    ]
+    image.preparation = """
+        echo "$TLS_CERTIFICATE" > /tmp/server.crt
+        echo "$TLS_CA" > /tmp/ca.crt
+        echo "$TLS_KEY" > /tmp/server.key
+        chown postgres /tmp/server.key
+        chmod 600 /tmp/server.key
+        echo "$SCRIPT" > /docker-entrypoint-initdb.d/setup.sh
+        """
+    image.arguments = [
+        "postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tmp/server.crt", "-c", "ssl_key_file=/tmp/server.key", "-c", "ssl_ca_file=/tmp/ca.crt", "-c", "fsync=off",
+    ]
+    image.arguments!.append(contentsOf: arguments)
+    return try await .start(image, isReady: isReady)
+}
+
+let users: String = """
+    psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+    CREATE ROLE trusted LOGIN;
+    CREATE ROLE certified LOGIN;
+    CREATE ROLE clear LOGIN PASSWORD 'pencil';
+    CREATE ROLE secure LOGIN PASSWORD 'pencil';
+    SET password_encryption = 'md5';
+    CREATE ROLE hashed LOGIN PASSWORD 'pencil';
+    SQL
+    cat > "$PGDATA/pg_hba.conf" <<'HBA'
+    local all all trust
+    hostssl all certified all cert
+    hostssl all secure all scram-sha-256
+    host all secure all reject
+    host all trusted all trust
+    host all hashed all md5
+    host all clear all password
+    host all all all scram-sha-256
+    HBA
+    """
+
+fn settings(_ server: TestServer, _ userName: String, _ tls: TlsSettings, password: String? = "pencil") -> PostgresSettings {
+    var settings = PostgresSettings(host: "127.0.0.1", port: server.address.port, userName: userName, password: password)
+    settings.database = "postgres"
+    settings.tls = tls
+    settings.tls!.serverName = "db.example"
+    return settings
+}
+
+/// Logs in and out, and gives why not.
+async fn login(_ settings: PostgresSettings) -> String {
+    do {
+        let session = try await PostgresSession.connect(settings)
+        let how = session.isEncrypted ? "in, by TLS" : "in"
+        await session.close()
+        return how
+    } catch {
+        return error.description()
+    }
+}
+
+/// The letters of the messages up to the server being ready, and the rows'
+/// first values as text.
+async fn answer(_ session: PostgresSession<WireSocket>) throws -> (String[], String[]) {
+    var told: String[] = []
+    var values: String[] = []
+    while true {
+        match try await session.receive() {
+            case .ReadyForQuery(_)                          => return (told, values)
+            case .DataRow(let row)                          => values.append(row[0].map { String.fromUtf8Lossy($0) } ?? "null")
+            case .CommandComplete(let tag)                  => told.append(tag)
+            case .RowDescription(let columns)               => told.append("columns \(columns.map { $0.name })")
+            case .ParameterDescription(let types)           => told.append("types \(types)")
+            case .Error(let error)                          => told.append("error \(error.code)")
+            case .Notification(_, let channel, let payload) => told.append("notified \(channel) \(payload)")
+            case .ParseComplete                             => told.append("parsed")
+            case .BindComplete                              => told.append("bound")
+            case .CloseComplete                             => told.append("closed")
+            case .NoData                                    => told.append("no data")
+            case .PortalSuspended                           => told.append("suspended")
+            case .EmptyQueryResponse                        => told.append("empty")
+            case .CopyInResponse(_, _) => {
+                told.append("copy in")
+                let line = "7\n".utf8Bytes()
+                try await session.send([.CopyData(line[0...]), .CopyDone])
+            }
+            case .CopyOutResponse(_, _) => told.append("copy out")
+            case .CopyData(let bytes)   => values.append(.fromUtf8Lossy(bytes))
+            case .CopyDone              => told.append("copied")
+            default                     => told.append("?")
+        }
+    }
+}
+
+async fn logsInEachWay(_ server: TestServer, _ authority: TestAuthority) throws {
+    let verified = TlsSettings(.Verified, options: authority.clientOptions())
+    let clear = TlsSettings(.Off)
+    expect(await login(settings(server, "trusted", clear)) == "in")
+    expect(await login(settings(server, "trusted", verified)) == "in, by TLS")
+
+    var hashed = settings(server, "hashed", clear)
+    expect(await login(hashed).contains("MD5"))
+    hashed.authentication = [.Md5]
+    expect(await login(hashed) == "in")
+    hashed.password = "wrong"
+    expect(await login(hashed).hasPrefix("28P01: "))
+
+    var plain = settings(server, "clear", verified)
+    expect(await login(plain).contains("clear text"))
+    plain.authentication = [.ClearText]
+    expect(await login(plain) == "in, by TLS")
+    plain.password = "wrong"
+    expect(await login(plain).hasPrefix("28P01: "))
+
+    // SCRAM, bound and not, and TLS asked for or direct.
+    var secure = settings(server, "secure", verified)
+    for negotiation in [TlsNegotiation.Request, .Direct] {
+        secure.tlsNegotiation = negotiation
+        for binding in [ChannelBinding.Off, .Preferred, .Required] {
+            secure.channelBinding = binding
+            expect(await login(secure) == "in, by TLS")
+        }
+    }
+
+    secure.password = "wrong"
+    expect(await login(secure).hasPrefix("28P01: "))
+    expect(await login(settings(server, "secure", TlsSettings(.Preferred))) == "in, by TLS")
+    expect(await login(settings(server, "secure", clear)).hasPrefix("28000: "))
+    expect(await login(settings(server, "postgres", clear)) == "in")
+
+    // By the client's certificate.
+    expect(await login(settings(server, "certified", verified)).hasPrefix("28000: "))
+    var certified = verified
+    let (certificate, key) = authority.issue(client: "certified")
+    certified.options.certificateChain = [certificate]
+    certified.options.privateKey = key
+    expect(await login(settings(server, "certified", certified, password: none)) == "in, by TLS")
+
+    let other = TlsSettings(.Verified, options: TestAuthority().clientOptions())
+    expect(await login(settings(server, "secure", other)).contains("TLS failed"))
+    var missing = settings(server, "trusted", clear)
+    missing.database = "nowhere"
+    expect(await login(missing).hasPrefix("3D000: "))
+}
+
+/// Each message the login does not send, taken by the server as it is meant.
+async fn takesEveryMessage(_ server: TestServer) throws {
+    var settings = settings(server, "postgres", TlsSettings(.Off))
+    settings.applicationName = "sable tests"
+    let notices = Mutex<String[]>([])
+    settings.onNotice = { notice in
+        notices.withLock { $0.append(notice.message) }
+    }
+
+    let session = try await PostgresSession.connect(settings)
+    expect(session.parameters["server_version"]!.hasPrefix("19") && session.process != 0 && session.cancelKey.count == 4)
+
+    try await session.send([.Query("SELECT current_setting('application_name') AS name")])
+    expect(try await answer(session) == (["columns [\"name\"]", "SELECT 1"], ["sable tests"]))
+
+    let four = "4".utf8Bytes()
+    try await session.send([
+        .Parse(name: "s", sql: "SELECT n::text FROM generate_series(1, $1) n WHERE $2::text IS NULL", types: [23, 0]), .DescribeStatement("s"),
+        .Bind(portal: "p", statement: "s", formats: [], values: [four[0...], none], results: []), .DescribePortal("p"),
+        .Execute(portal: "p", maximumRowCount: 3), .Execute(portal: "p", maximumRowCount: 0), .ClosePortal("p"), .CloseStatement("s"), .Flush, .Sync,
+    ])
+    let (told, values) = try await answer(session)
+    assertEqual(told, ["parsed", "types [23, 25]", "columns [\"n\"]", "bound", "columns [\"n\"]", "suspended", "SELECT 1", "closed", "closed"])
+    assertEqual(values, ["1", "2", "3", "4"])
+
+    try await session.send([.Query("BEGIN; CREATE TEMP TABLE t (n int); COPY t FROM STDIN; COPY t TO STDOUT")])
+    assertEqual((try await answer(session)).0, ["BEGIN", "CREATE TABLE", "copy in", "COPY 1", "copy out", "copied", "COPY 1"])
+    expect(session.status == .InTransaction)
+    try await session.send([.Query("SELECT 1/0")])
+    assertEqual((try await answer(session)).0, ["error 22012"])
+    expect(session.status == .Failed)
+    try await session.send([.Query("ROLLBACK")])
+    _ = try await answer(session)
+    expect(session.status == .Idle)
+
+    try await session.send([.Query("LISTEN jobs; NOTIFY jobs, 'one'")])
+    expect((try await answer(session)).0.contains("notified jobs one"))
+    try await session.send([.Query("DO $$ BEGIN RAISE NOTICE 'hello'; END $$"), .Query("SET TimeZone = 'UTC'"), .Query("")])
+    _ = try await answer(session)
+    _ = try await answer(session)
+    assertEqual((try await answer(session)).0, ["empty"])
+    expect(notices.withLock { $0 } == ["hello"] && session.parameters["TimeZone"] == "UTC")
+
+    // The statement stopped from another connection.
+    try await session.send([.Query("SELECT pg_sleep(600)")])
+    let other = try await WireSocket.connect(to: settings.endpoint)
+    var cancel = ByteBuffer(endian: .Big)
+    FrontendMessage.CancelRequest(process: session.process, key: session.cancelKey).encode(into: &cancel)
+    try await other.write(cancel.bytes)
+    expect((try await answer(session)).0.contains("error 57014"))
+    other.close()
+    await session.close()
+}
+
+@test
+async fn aRealServer() throws {
+    let authority = TestAuthority()
+    let server = try await start(authority, script: users, isReady: takesLogins)
+    try await logsInEachWay(server, authority)
+    try await takesEveryMessage(server)
+    await server.stop()
+}
+
+/// A standby that takes no sessions refuses them as a server that is
+/// starting up does, and for as long as the test needs.
+@test
+async fn aServerThatIsNotReadySaysSo() throws {
+    let server = try await start(TestAuthority(), script: "touch \"$PGDATA/standby.signal\"", arguments: ["-c", "hot_standby=off"], isReady: answersTls)
+    do {
+        _ = try await PostgresSession.connect(settings(server, "postgres", TlsSettings(.Off)))
+        fail("it logged in")
+    } catch {
+        guard case .Server(let message) = error else {
+            fail("\(error)")
+            return
+        }
+
+        expect(message.code == "57P03" && message.severity == "FATAL" && !message.message.isEmpty)
+        expect(error.dataError.kind == .Connection && error.dataError.isTransient)
+    }
+
+    await server.stop()
+}

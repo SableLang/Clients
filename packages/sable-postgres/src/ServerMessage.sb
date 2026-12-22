@@ -1,0 +1,90 @@
+module Postgres
+
+import Sable.Data
+
+/// An error or a notice of the server's, with every field it sent.
+///
+/// `detail`, `context` and the like may hold values of the rows concerned,
+/// which is why `dataError` has only the message.
+///
+/// ```sable
+/// let message = ServerMessage([(0x56, "ERROR"), (0x43, "23505"), (0x4D, "duplicate key"), (0x6E, "users_pkey")])
+/// assert(message.constraint == "users_pkey" && message.isError)
+/// assert(message.dataError.kind == .Constraint)
+/// ```
+public struct ServerMessage: Sendable {
+    /// Each field's letter and text, in the order sent, those this version
+    /// has no name for too.
+    public let fields: (U8, String)[]
+
+    public init(_ fields: (U8, String)[]) {
+        self.fields = fields
+    }
+
+    /// The text of the field with the letter, if it was sent.
+    public fn text(of letter: U8) -> String? {
+        return fields.first { $0.0 == letter }?.1
+    }
+
+    /// `ERROR`, `FATAL`, `NOTICE` and so on, never translated.
+    public var severity: String => text(of: 0x56) ?? text(of: 0x53) ?? ""
+
+    /// The SQLSTATE; empty from a server that sent none.
+    public var code: String => text(of: 0x43) ?? ""
+
+    /// What happened, in a line.
+    public var message: String => text(of: 0x4D) ?? ""
+
+    /// More on what happened.
+    public var detail: String? => text(of: 0x44)
+
+    /// What to do about it, perhaps.
+    public var hint: String? => text(of: 0x48)
+
+    /// Where in the statement, in characters from 1.
+    public var position: Int? => number(0x50)
+
+    /// Where in `internalQuery`, in characters from 1.
+    public var internalPosition: Int? => number(0x70)
+
+    /// The statement the server made itself in which it happened.
+    public var internalQuery: String? => text(of: 0x71)
+
+    /// The calls it happened within.
+    public var context: String? => text(of: 0x57)
+    public var schema: String? => text(of: 0x73)
+    public var table: String? => text(of: 0x74)
+    public var column: String? => text(of: 0x63)
+    public var dataType: String? => text(of: 0x64)
+    public var constraint: String? => text(of: 0x6E)
+
+    /// Where in the server's own source it was reported.
+    public var file: String? => text(of: 0x46)
+    public var line: Int? => number(0x4C)
+    public var routine: String? => text(of: 0x52)
+
+    fn number(_ letter: U8) -> Int? {
+        guard let text = text(of: letter) else {
+            return none
+        }
+
+        return try? Int.parse(text)
+    }
+
+    /// Whether it ended what was asked, and is no mere notice.
+    public var isError: Bool => severity == "ERROR" || severity == "FATAL" || severity == "PANIC"
+
+    /// The error `Sable.Data` has for it, by its SQLSTATE. A server that is
+    /// starting up or shutting down, or has no connection left, is of the
+    /// kind `.Connection`, so that it is tried again.
+    public var dataError: DataError {
+        get {
+            var error = DataError(sqlState: SqlState(code), message: message)
+            if ["57P01", "57P02", "57P03", "53300"].contains(code) {
+                error.kind = .Connection
+            }
+
+            return error
+        }
+    }
+}

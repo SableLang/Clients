@@ -1,0 +1,16 @@
+module Postgres
+
+/// How a connection comes to TLS.
+///
+/// ```sable
+/// assert(PostgresSettings(host: "db.example", userName: "app").tlsNegotiation == .Request)
+/// ```
+@derive(Equatable, Debug)
+public enum TlsNegotiation: Sendable {
+    /// The server is asked for it first, in clear text.
+    Request
+
+    /// TLS from the first byte, a round trip less: PostgreSQL 17 and later.
+    /// The mode of TLS must then be one that requires it.
+    Direct
+}

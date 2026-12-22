@@ -1,0 +1,29 @@
+module Postgres
+
+/// Where a session is with its transaction, as the server says after every
+/// statement.
+///
+/// ```sable
+/// assert(TransactionStatus.from(0x49) == .Idle)
+/// ```
+@derive(Equatable, Debug)
+public enum TransactionStatus: Sendable {
+    /// In none.
+    Idle
+
+    /// In one.
+    InTransaction
+
+    /// In one that failed: all but its end is refused.
+    Failed
+
+    /// The status the server's letter stands for, if it is one.
+    public static fn from(_ letter: U8) -> TransactionStatus? {
+        return match letter {
+            case 0x49 => .Idle
+            case 0x54 => .InTransaction
+            case 0x45 => .Failed
+            default   => none
+        }
+    }
+}

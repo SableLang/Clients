@@ -1,0 +1,29 @@
+module Postgres
+
+/// What the server asks of a client that logs in.
+///
+/// ```sable
+/// let request = AuthenticationRequest.Sasl(mechanisms: ["SCRAM-SHA-256"])
+/// assert(request != .Ok)
+/// ```
+@derive(Equatable, Debug)
+public union AuthenticationRequest: Sendable {
+    /// Nothing more: the login succeeded.
+    Ok
+
+    /// The password as it is.
+    ClearTextPassword
+
+    /// The password hashed by MD5 with the four bytes.
+    Md5Password(salt: U8[])
+
+    /// A login by SASL, by one of the mechanisms.
+    Sasl(mechanisms: String[])
+
+    /// SASL's next message, and its last.
+    SaslContinue(U8[])
+    SaslFinal(U8[])
+
+    /// One this client does not have: Kerberos, GSSAPI, SSPI.
+    Unsupported(code: U32)
+}
