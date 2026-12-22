@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-kafka",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A Kafka client in Sable alone.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["kafka", "messaging", "streaming", "broker", "client"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Kafka"),
+    ],
+    dependencies: [],
+}

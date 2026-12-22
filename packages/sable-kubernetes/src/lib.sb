@@ -1,0 +1,10 @@
+module Kubernetes
+
+// A Kubernetes client on Sable's HTTP client, after the official C# one
+// (https://github.com/kubernetes-client/csharp).
+//
+// Planned in #73 to #87; how it is generated, and what it covers, is decided
+// in #73, which may add modules beside this one.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

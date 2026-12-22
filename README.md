@@ -1,0 +1,78 @@
+# Clients
+
+Clients for databases, caches, message brokers and Kubernetes, a query layer
+and real-time hubs, written in [Sable](https://github.com/Rikarin/Sable) on
+its standard library.
+
+It is a Sable workspace of one package per client, each with its own version,
+so that a program builds only the clients it uses and a fix to one releases
+only that one. No client wraps a C library but SQLite's, as SQLite is one.
+
+## Status
+
+The workspace is set up and every client is planned: the packages below are
+empty, and none is published (`publish: false` in each `package.sb`).
+[#1](https://github.com/SableLang/Clients/issues/1) tracks the work client by
+client, in the order it has to happen.
+
+## The clients
+
+| Package | Module | What it is | State | Issues |
+|---|---|---|---|---|
+| `sable-postgres` | `Postgres` | PostgreSQL, the reference driver for `Sable.Data` | planned | [#10](https://github.com/SableLang/Clients/issues/10)–[#17](https://github.com/SableLang/Clients/issues/17) |
+| `sable-sqlite` | `Sqlite` | SQLite, for `Sable.Data` | planned | [#18](https://github.com/SableLang/Clients/issues/18)–[#21](https://github.com/SableLang/Clients/issues/21) |
+| `sable-mysql` | `MySql` | MySQL and MariaDB, for `Sable.Data` | planned | [#22](https://github.com/SableLang/Clients/issues/22)–[#24](https://github.com/SableLang/Clients/issues/24) |
+| `sable-sqlserver` | `SqlServer` | SQL Server, for `Sable.Data` | planned | [#25](https://github.com/SableLang/Clients/issues/25)–[#28](https://github.com/SableLang/Clients/issues/28) |
+| `sable-redis` | `Redis` | Redis and Valkey | planned | [#39](https://github.com/SableLang/Clients/issues/39)–[#45](https://github.com/SableLang/Clients/issues/45), [#47](https://github.com/SableLang/Clients/issues/47) |
+| `sable-mqtt` | `Mqtt` | MQTT 3.1.1 and 5.0 | planned | [#48](https://github.com/SableLang/Clients/issues/48)–[#52](https://github.com/SableLang/Clients/issues/52) |
+| `sable-amqp` | `Amqp` | AMQP 0-9-1, for RabbitMQ | planned | [#48](https://github.com/SableLang/Clients/issues/48), [#53](https://github.com/SableLang/Clients/issues/53)–[#56](https://github.com/SableLang/Clients/issues/56) |
+| `sable-kafka` | `Kafka` | Kafka | planned | [#48](https://github.com/SableLang/Clients/issues/48), [#57](https://github.com/SableLang/Clients/issues/57)–[#62](https://github.com/SableLang/Clients/issues/62) |
+| `sable-kubernetes` | `Kubernetes` | the Kubernetes API | planned | [#73](https://github.com/SableLang/Clients/issues/73)–[#87](https://github.com/SableLang/Clients/issues/87) |
+
+These are decided to be packages of their own too, and are added by the
+issues that choose the rest of their names:
+
+| Package | What it is | Issues |
+|---|---|---|
+| `sable-db` | the query layer and `sable db migrate`, without the drivers | [#29](https://github.com/SableLang/Clients/issues/29)–[#38](https://github.com/SableLang/Clients/issues/38) |
+| not named yet | what the clients share: the wire layer and SASL; published for them, not for programs | [#6](https://github.com/SableLang/Clients/issues/6), [#7](https://github.com/SableLang/Clients/issues/7) |
+| not named yet | a `DistributedCache` for `Sable.Caching` on `sable-redis`, which then does not need `Sable.Caching` | [#46](https://github.com/SableLang/Clients/issues/46) |
+| not named yet | hubs compatible with SignalR: the server and the client apart, over a shared protocol | [#63](https://github.com/SableLang/Clients/issues/63)–[#72](https://github.com/SableLang/Clients/issues/72) |
+
+Packages are called `sable-<client>`. Modules do not use the `Sable.` prefix,
+which is kept for the standard library, so an import shows whether something
+ships with Sable or comes from a package. The split and the names were decided
+in [#2](https://github.com/SableLang/Clients/issues/2).
+
+## Building
+
+The toolchain version is pinned in `sable-toolchain`. From the root, each
+command covers every package; `-p sable-redis` names one.
+
+```bash
+sable build
+```
+
+```bash
+sable check --deny-warnings
+```
+
+```bash
+sable test
+```
+
+```bash
+sable test --doc
+```
+
+```bash
+sable fmt --check
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and how to add a client.
+
+## License
+
+[Apache-2.0](LICENSE). Code ported from an existing client keeps that
+project's copyright notice, as [CONTRIBUTING.md](CONTRIBUTING.md#ported-code)
+says.

@@ -1,0 +1,9 @@
+import Sable.Build
+
+// Clients for databases, caches, message brokers and Kubernetes (#1).
+//
+// One package per client, each with its own version (#2), so that a program
+// builds only the clients it uses and a fix to one releases only that one.
+let workspace = Workspace {
+    members: ["packages/*"],
+}

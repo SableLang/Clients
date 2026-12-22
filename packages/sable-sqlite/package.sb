@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-sqlite",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A SQLite driver for Sable.Data.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["sqlite", "database", "sql", "driver"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Sqlite"),
+    ],
+    dependencies: [],
+}

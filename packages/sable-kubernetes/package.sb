@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-kubernetes",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A Kubernetes client in Sable alone.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["kubernetes", "k8s", "cluster", "client"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Kubernetes"),
+    ],
+    dependencies: [],
+}

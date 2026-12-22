@@ -1,0 +1,8 @@
+module SqlServer
+
+// A SQL Server client: a driver for Sable.Data over TDS.
+//
+// Planned in #25 to #28, as the last of the database drivers.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

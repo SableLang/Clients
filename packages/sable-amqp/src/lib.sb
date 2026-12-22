@@ -1,0 +1,9 @@
+module Amqp
+
+// An AMQP 0-9-1 client, for the protocol as RabbitMQ speaks it.
+//
+// Planned in #53 to #56, once #48 has decided on the brokers. RabbitMQ.Client
+// is the .NET counterpart.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-sqlserver",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A SQL Server driver for Sable.Data, in Sable alone.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["sqlserver", "mssql", "database", "sql", "driver"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("SqlServer"),
+    ],
+    dependencies: [],
+}

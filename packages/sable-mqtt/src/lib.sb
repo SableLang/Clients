@@ -1,0 +1,9 @@
+module Mqtt
+
+// An MQTT client, for versions 3.1.1 and 5.0.
+//
+// Planned in #49 to #52, once #48 has decided on the brokers. MQTTnet is the
+// .NET counterpart.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

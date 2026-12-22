@@ -1,0 +1,8 @@
+module MySql
+
+// A MySQL and MariaDB client: a driver for Sable.Data.
+//
+// Planned in #22 to #24.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

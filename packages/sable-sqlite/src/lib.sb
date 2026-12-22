@@ -1,0 +1,11 @@
+module Sqlite
+
+// A SQLite driver for Sable.Data. SQLite is a C library in the program and not
+// a server, so this is the one package here that calls C. It is a package of
+// its own so that no other client brings that library.
+//
+// Planned in #18 to #21; how the library is linked is decided in #18.
+// Microsoft.Data.Sqlite is the .NET counterpart.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it.

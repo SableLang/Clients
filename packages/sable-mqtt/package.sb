@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-mqtt",
+    version: "0.1.0",
+    edition: 2027,
+    description: "An MQTT 3.1.1 and 5.0 client in Sable alone.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["mqtt", "messaging", "broker", "client"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Mqtt"),
+    ],
+    dependencies: [],
+}

@@ -1,0 +1,21 @@
+import Sable.Build
+
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-postgres",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A PostgreSQL driver for Sable.Data, in Sable alone.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["postgres", "postgresql", "database", "sql", "driver"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Postgres"),
+    ],
+    dependencies: [],
+}
