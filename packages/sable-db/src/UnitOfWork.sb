@@ -1,0 +1,179 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// Writes collected, and done in one transaction: all of them, or none.
+///
+/// It writes what it was told to, and nothing else: values that were read are
+/// not watched for changes. What is told in any order is done in one that keeps
+/// the tables' relationships whole: rows are inserted, those others belong to
+/// first, then updated, and then deleted, those that belong to others first.
+/// Rows of one table are sent together.
+///
+/// A row that belongs to one inserted with it is given that row, as its key may
+/// not be there yet:
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+/// import Sable.Serialize
+///
+/// @entity(table: "authors")
+/// @derive(Serializable)
+/// struct Author {
+///     @key(.OnInsert)
+///     var id: Int
+///     var name: String
+/// }
+///
+/// @entity(table: "poems")
+/// @derive(Serializable)
+/// struct Poem {
+///     @key(.OnInsert)
+///     var id: Int
+///     var authorId: Int
+///     var title: String
+///
+///     @belongsTo("authorId")
+///     var author: Author => inQuery()
+/// }
+///
+/// async fn save(_ source: DataSource) throws -> Poem {
+///     let work = UnitOfWork()
+///     let ada = work.insert(Author(id: 0, name: "Ada"))
+///     let poem = work.insert(Poem(id: 0, authorId: 0, title: "Numbers"), of: { $0.author }, ada)
+///     try await work.commit(on: source)
+///     return poem.value
+/// }
+/// ```
+///
+/// Where a row deleted has to make room for one inserted, as by a unique
+/// column, commit the deletion first, or both in a transaction of the
+/// connection's.
+public final class UnitOfWork {
+    var rows: (any PendingWrite)[] = []
+
+    public init() { }
+
+    /// How many rows there are to write.
+    public var count: Int => rows.count
+
+    fn add<T: EntityValues & Serializable>(_ kind: WriteKind, _ value: T, _ parents: (relation: EntityRelation, row: any PendingWrite)[] = []) -> PendingRow<T> {
+        let row = PendingRow(kind, value, parents)
+        rows.append(row)
+        return row
+    }
+
+    /// A new row for the value.
+    @discardable
+    public fn insert<T: EntityValues & Serializable>(_ value: T) -> PendingRow<T> => add(.Insert, value)
+
+    /// A new row for the value, which belongs to the other row here: the fields
+    /// of its relationship take that one's key.
+    @discardable
+    public fn insert<T: EntityValues & Serializable, P: EntityValues & Serializable>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
+        return add(.Insert, value, [(relation: parent.relation, row: row as any PendingWrite)])
+    }
+
+    /// The value's row with the value's fields, as `update` writes it.
+    @discardable
+    public fn update<T: EntityValues & Serializable>(_ value: T) -> PendingRow<T> => add(.Update, value)
+
+    /// As `update`, and the row belongs to the other row here from then on.
+    @discardable
+    public fn update<T: EntityValues & Serializable, P: EntityValues & Serializable>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
+        return add(.Update, value, [(relation: parent.relation, row: row as any PendingWrite)])
+    }
+
+    /// The value's row deleted, as `delete` does it.
+    public fn delete<T: EntityValues & Serializable>(_ value: T) {
+        _ = add(.Delete, value)
+    }
+
+    /// Writes all of it in a transaction, or in a savepoint of the one the
+    /// connection is in, and is empty then. Where it throws nothing is written,
+    /// and it is as it was. `StaleRowError` says that another writer was first.
+    public async fn commit(on connection: Connection) throws {
+        if rows.isEmpty {
+            return
+        }
+
+        do {
+            try await RowWrite.atomically(connection) { try await write(on: connection) }
+        } catch {
+            for row in rows {
+                row.forget()
+            }
+
+            throw error
+        }
+
+        let done = rows
+        rows = []
+        for row in done {
+            try row.finish()
+        }
+    }
+
+    /// As on a connection, on one lent for it.
+    public async fn commit(on source: DataSource) throws {
+        // Nothing of the connection's is kept.
+        try await source.withConnection { connection in
+            unsafe {
+                try await self.commit(on: connection)
+            }
+        }
+    }
+
+    async fn write(on connection: Connection) throws {
+        let ranks = TableRanks(rows.map { $0.model })
+        var inserts: (any PendingWrite)[] = []
+        var updates: (any PendingWrite)[] = []
+        var deletes: (any PendingWrite)[] = []
+        for row in rows {
+            match row.kind {
+                case .Insert | .Upsert(_) => inserts.append(row)
+                case .Update              => updates.append(row)
+                case .Delete              => deletes.append(row)
+            }
+        }
+
+        // One table at a time, the first of those whose rows can be written. A
+        // table that belongs to itself comes again for the rows of its rows.
+        while !inserts.isEmpty {
+            let ready = inserts.filter { $0.isReady }
+            guard let first = ready.min(by: { ranks.rank($0.model) < ranks.rank($1.model) }) else {
+                throw DataError(.Usage, "a row belongs to one that is not in this unit of work, or was committed on its own")
+            }
+
+            let now = ready.filter { $0.model.isSameTable(as: first.model) }
+            try await write(now, on: connection)
+            inserts = inserts.filter { !$0.isDone }
+        }
+
+        try await writeByTable(updates, on: connection)
+        // The rows that belong to others first.
+        deletes.sort { ranks.rank($0.model) > ranks.rank($1.model) }
+        try await writeByTable(deletes, on: connection)
+    }
+
+    async fn writeByTable(_ rows: (any PendingWrite)[], on connection: Connection) throws {
+        var left = rows
+        while let first = left.first {
+            try await write(left.filter { $0.model.isSameTable(as: first.model) }, on: connection)
+            left = left.filter { !$0.model.isSameTable(as: first.model) }
+        }
+    }
+
+    // Of one table and one kind.
+    async fn write(_ rows: (any PendingWrite)[], on connection: Connection) throws {
+        let model = rows[0].model
+        let written = try await RowWrite(rows[0].kind, model, try rows.map { try $0.values(model) }).run(on: connection)
+        for i in 0..<rows.count {
+            rows[i].written(as: written[i])
+        }
+    }
+}

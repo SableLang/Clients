@@ -25,4 +25,12 @@ public enum SqlDialects {
     public static fn named(_ driverName: String) -> (any SqlDialect)? {
         return all.withLock { $0[driverName] }
     }
+
+    static fn dialect(_ driverName: String) throws(DataError) -> any SqlDialect {
+        guard let dialect = named(driverName) else {
+            throw DataError(.Usage, "there is no SQL dialect for the driver '\(driverName)': register one with SqlDialects.register")
+        }
+
+        return dialect
+    }
 }

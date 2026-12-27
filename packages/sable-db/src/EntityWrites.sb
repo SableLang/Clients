@@ -1,0 +1,76 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// Rows of an entity to be written, all or none: what `insert`, `update`,
+/// `delete` and `upsert` give for several values.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "towns")
+/// @derive(Serializable)
+/// struct Town {
+///     @key
+///     var name: String
+/// }
+///
+/// let statements = try! delete([Town(name: "Brno"), Town(name: "Olomouc")]).statements(SqliteDialect())
+/// assert(statements.count == 2 && statements[0].sql == "DELETE FROM \"towns\" WHERE \"name\" = ?1")
+/// ```
+public struct EntityWrites<T: EntityValues & Serializable> {
+    let kind: WriteKind
+    let values: T[]
+
+    init(_ kind: WriteKind, _ values: T[]) {
+        self.kind = kind
+        self.values = values
+    }
+
+    fn rows() throws(DataError) -> RowWrite {
+        var rows: DataValue[][] = []
+        rows.reserveCapacity(values.count)
+        for value in values {
+            rows.append(try value.columnValues())
+        }
+
+        return RowWrite(kind, T.entityModel(), rows)
+    }
+
+    /// The SQL and its values, as the dialect writes them.
+    public fn statements(_ dialect: any SqlDialect) throws -> Statement[] => try rows().statements(dialect)
+
+    /// Writes the rows, and gives the values as they are then, in their order,
+    /// with what the database made of them. Throws `StaleRowError`, and writes
+    /// none, where a row to update or delete is not there as it was read.
+    @discardable
+    public async fn run<C: QueryRunner>(on runner: C) throws -> T[] {
+        let write = try rows()
+        let written = try await runner.write(write)
+        if !write.changesRows {
+            return values
+        }
+
+        let shape = SelectedShape(write.model.columns.map { $0.field })
+        return try written.map { row throws(DataError) in try SelectedDecoder.value(T.self, shape, row) }
+    }
+}
+
+/// A new row for each value, as `insert` makes one.
+public fn insert<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Insert, values)
+
+/// Each value's row with the value's fields.
+public fn update<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Update, values)
+
+/// Each value's row deleted.
+public fn delete<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Delete, values)
+
+/// A new row for each value, or the one there is of its key updated.
+public fn upsert<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Upsert(T.entityModel().keyNames()), values)
+
+/// As `upsert`, with the rows found by other columns, unique together.
+public fn upsert<T: EntityValues & Serializable, V>(_ values: T[], by columns: ColumnNames<T, V>) -> EntityWrites<T> => EntityWrites(.Upsert(columns.names), values)

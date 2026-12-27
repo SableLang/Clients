@@ -1,0 +1,63 @@
+module Sqlite
+
+import Sable.Text
+
+/// What a statement is by its first word. One after a comment is `.Other`, and
+/// is run as whatever is not known.
+enum StatementWord: Sendable {
+    /// `SELECT`, `WITH` or `VALUES`: a query, unless it writes.
+    Query
+
+    /// `INSERT` or `REPLACE` of values, which does as much as it was given.
+    InsertValues
+
+    /// Any other `INSERT`, an `UPDATE` or a `DELETE`.
+    Write
+    Other
+
+    static fn of(_ sql: U8[:]) -> StatementWord {
+        let words = StatementWord.words(sql)
+        guard let first = words.first else {
+            return .Other
+        }
+
+        return match first {
+            case "select" | "with" | "values" => .Query
+            case "insert" | "replace"         => words.contains("select") ? .Write : .InsertValues
+            case "update" | "delete"          => .Write
+            case _                            => .Other
+        }
+    }
+
+    // The words, in lower case, those within names and texts too; the first
+    // alone where only that says what it is.
+    private static fn words(_ sql: U8[:]) -> String[] {
+        var all: String[] = []
+        var word: U8[] = []
+        for byte in sql {
+            let letter = byte | 0x20
+            if letter >= 0x61 && letter <= 0x7A {
+                word.append(letter)
+                continue
+            }
+
+            if word.isEmpty && byte > 0x20 && all.isEmpty {
+                return []
+            }
+
+            if !word.isEmpty {
+                all.append(.fromUtf8Lossy(word))
+                word = []
+                if all[0] != "insert" && all[0] != "replace" {
+                    return all
+                }
+            }
+        }
+
+        if !word.isEmpty {
+            all.append(.fromUtf8Lossy(word))
+        }
+
+        return all
+    }
+}

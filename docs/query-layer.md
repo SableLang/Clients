@@ -1,8 +1,9 @@
 # The query layer: design
 
 The typed queries of `sable-db`: how they are made and what they mean. Reading
-is built ([#32](https://github.com/SableLang/Clients/issues/32),
-[#33](https://github.com/SableLang/Clients/issues/33)); writing, loading
+([#32](https://github.com/SableLang/Clients/issues/32),
+[#33](https://github.com/SableLang/Clients/issues/33)) and writing
+([#35](https://github.com/SableLang/Clients/issues/35)) are built; loading
 relationships and migrations are not.
 
 ## In short
@@ -105,8 +106,9 @@ What still differs:
   division by zero, PostgreSQL an error.
 - How text is ordered, and `<` of two texts, is the database's collation.
 - `lowercased()` and `uppercased()` change only ASCII's letters on SQLite.
-- SQLite computes with a `Decimal` as floating point, so past 15 digits it is
-  not exact. One that is only stored and read is.
+- SQLite computes with a `Decimal` as floating point, and stores it so in a
+  `NUMERIC` column, so past 15 digits it is not exact. One that is only stored
+  and read is, in a `TEXT` column.
 - A query's `contains` finds no none, also where the query has one.
 - What a query is ordered and paged by comes last, wherever it is written:
   `page(10).filter { … }` is a page of what is filtered.
@@ -182,6 +184,74 @@ Each is a `Selection`, which `all`, `first`, `only` and `stream` run on a
 connection or a data source. Another query may ask whether it contains a value.
 
 A tuple is no result, as it has no names for its columns.
+
+## Writing
+
+```sable
+let ada = try await insert(Customer(id: 0, name: "Ada", version: 1)).run(on: source)   // with its id
+try await insert(lines).run(on: source)                      // all or none
+try await update(ada).run(on: source)                        // version 2
+try await delete(ada).run(on: source)
+try await upsert(customer, by: { $0.email }).run(on: source)
+
+try await orders.filter { $0.total > 5 }.set({ $0.isPaid }, to: true).set({ $0.count }, by: { $0.count + 1 }).run(on: source)
+try await orders.filter { $0.customer?.name == name }.delete().run(on: source)
+```
+
+- **A write gives a new value**, with what the database made: a key, a
+  default, a computed column, the next version. The one it was given stays as it
+  is. A key marked `@key(.OnInsert)` is not taken from the value, whatever it
+  is.
+- **An update writes the whole row.** One of some columns is `set`, whose first
+  closure names a column; anything else there is a compile error. A none for a
+  column that is never none is an error when it runs, before anything is sent.
+- **Another writer was first:** where a row to update or delete is not there as
+  it was read, by its `@version` or because it is deleted, that is a
+  `StaleRowError`, and none of what was written with it stays. An update by a
+  query counts the versions up too, so that whoever has read a row finds out.
+  An upsert does not ask for the version, and counts it up.
+- **By a query** with a page or a relationship, the rows are those whose key is
+  in the query. A closure for a new value uses its own row alone.
+- **Several rows** are a batch, or one `INSERT` for up to 500 where a number the
+  database counts up is their key and tells which is which. With values made by
+  the database and any other key, each row is a statement of its own.
+
+### A unit of work
+
+```sable
+let work = UnitOfWork()
+let ada = work.insert(Customer(id: 0, name: "Ada", version: 1))
+let order = work.insert(Order(id: 0, customerId: none, total: 5), of: { $0.customer }, ada)
+work.delete(old)
+try await work.commit(on: source)
+order.value.customerId   // ada.value.id
+```
+
+Collected writes, done in one transaction: inserts, those others belong to
+first, then updates, then deletes the other way around. A row that belongs to
+one inserted with it is given that row, as its key is not there yet. Where the
+commit throws, nothing is written and the work is as it was.
+
+**Changes are not tracked,** not even as a choice. Entities are plain values, so
+there is no object to watch, and a copy kept of each row read would cost all
+reading for the few that write. What a program writes is what it says.
+
+### What it costs
+
+On a table in SQLite's memory, by rows with a key the database makes:
+
+| | This layer | ADO.NET, the SQL given | EF Core |
+|---|---|---|---|
+| a row inserted, and deleted | 6.7 µs | 7.4 µs | 64 µs |
+| a row updated | 2.1 µs | 2.6 µs | 45 µs |
+| 1,000 rows inserted, and deleted by a query | 0.92 ms | 2.6 ms | 14 ms |
+| 1,000 rows updated | 0.76 ms | 0.93 ms | 14 ms |
+
+EF Core's are `SaveChangesAsync` with a new context for each. ADO.NET inserts a
+row at a time, where this layer sends up to 500 in a statement. A single write
+to a file is mostly the wait for the disk, for all three. These are
+`sable bench -p sable-db WritesBench`, and the program in
+[#35](https://github.com/SableLang/Clients/issues/35), in runs that alternated.
 
 ## The ten queries
 

@@ -24,6 +24,9 @@ public struct SqlWriter {
     /// The values of its placeholders, in their order.
     public private(set) var values: DataValue[] = []
 
+    // How many placeholders were written without their values.
+    var storedCount: Int = 0
+
     // The keys of the group the parts being written are of, and what those
     // written already became. A key is the same text wherever it is, with the
     // same placeholders, or PostgreSQL takes it for another one.
@@ -55,6 +58,26 @@ public struct SqlWriter {
         sql += dialect.placeholder(values.count, value, isTyped: isTyped)
     }
 
+    // The placeholder of the next value to be stored in a column, or compared
+    // with one, for text that is used with other values too.
+    mutating fn appendStored() {
+        storedCount += 1
+        appendStored(storedCount)
+    }
+
+    mutating fn appendStored(_ number: Int) {
+        sql += dialect.storedPlaceholder(number)
+    }
+
+    mutating fn write(table: String, _ schema: String?) throws {
+        if let schema = schema {
+            sql += dialect.quoted(schema)
+            sql += "."
+        }
+
+        sql += dialect.quoted(table)
+    }
+
     // ---- Parts ---------------------------------------------------------------
 
     mutating fn write(_ parts: SqlPart[]) throws {
@@ -63,15 +86,19 @@ public struct SqlWriter {
                 case .Text(let text)                => sql += text
                 case .Name(let name)                => sql += dialect.quoted(name)
                 case .Value(let value, let isTyped) => append(value: try ValueEncoder.value(value), isTyped: isTyped)
-                case .Equals(let of, let value)     => try writeEquals(of, try ValueEncoder.value(value))
-                case .In(let of, let list)          => try writeIn(of, try ValueEncoder.list(list))
-                case .Between(let of, let range)    => try writeBetween(of, range)
-                case .InQuery(let of, let query)    => try writeInQuery(of, query)
-                case .Call(let function, let of)    => try dialect.write(function, of.map { SqlArgument(parts: $0) }, to: &self)
-                case .Key(let name)                 => try writeKey(name)
-                case .Nulls(let isFirst)            => sql += dialect.nulls(first: isFirst)
-                case .Query(let plan)               => try write(plan)
-                case .Raw(let text, let values)     => try writeRaw(text, values)
+                case .Stored(let value) => {
+                    values.append(try ValueEncoder.value(value))
+                    appendStored(values.count)
+                }
+                case .Equals(let of, let value)  => try writeEquals(of, try ValueEncoder.value(value))
+                case .In(let of, let list)       => try writeIn(of, try ValueEncoder.list(list))
+                case .Between(let of, let range) => try writeBetween(of, range)
+                case .InQuery(let of, let query) => try writeInQuery(of, query)
+                case .Call(let function, let of) => try dialect.write(function, of.map { SqlArgument(parts: $0) }, to: &self)
+                case .Key(let name)              => try writeKey(name)
+                case .Nulls(let isFirst)         => sql += dialect.nulls(first: isFirst)
+                case .Query(let plan)            => try write(plan)
+                case .Raw(let text, let values)  => try writeRaw(text, values)
             }
         }
     }

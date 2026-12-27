@@ -21,7 +21,9 @@ module Db
 ///   `as: .Text` says how a type of the program's is stored, which has to be
 ///   what it is encoded as.
 /// - `@generated(.OnInsert)` or `(.Always)`: the database makes the value.
-/// - `@version`: which version of the row this is.
+/// - `@version`: which version of the row this is, a whole number that each
+///   update counts up, or whatever the database makes with
+///   `@generated(.Always)`. A write finds out by it that another was first.
 ///
 /// A field of an `@embeddable` struct is its columns, and an enum is the text
 /// of its case.

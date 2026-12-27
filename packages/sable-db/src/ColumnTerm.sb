@@ -1,0 +1,15 @@
+module Db
+
+/// A column of an entity to be set, by its field: `{ $0.total }`. Anything else
+/// is a compile error there.
+public struct ColumnTerm<T: Entity, V>: FromExpression {
+    public alias Function = (T) -> V?
+    let name: String
+    let isOptional: Bool
+
+    public const init(_ expression: Expression<(T) -> V?>) throws(ExpressionError) {
+        let column = try SqlTranslator([QueryScope(0, "t", T.self)]).column(expression.body)
+        name = column.name
+        isOptional = column.isOptional
+    }
+}

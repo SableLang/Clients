@@ -1,0 +1,21 @@
+module Db
+
+/// What a column becomes, made of its row: `{ $0.count + 1 }`. A relationship's
+/// fields are not there to an update, and asking for one is a compile error;
+/// its rows can be counted, as in a filter.
+public struct ColumnChange<T: Entity, V>: FromExpression {
+    public alias Function = (T) -> V?
+    let parts: SqlPart[]
+    let isOptional: Bool
+
+    public const init(_ expression: Expression<(T) -> V?>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        try translator.write(expression.body)
+        if !translator.joins[0].isEmpty {
+            throw ExpressionError("a column is made of its own row, and this is another's", at: expression.body)
+        }
+
+        parts = translator.parts
+        isOptional = SqlTypes.isOptional(expression.body.type)
+    }
+}

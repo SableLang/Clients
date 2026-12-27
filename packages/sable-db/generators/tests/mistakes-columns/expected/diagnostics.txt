@@ -15,3 +15,4 @@ error S3232 model.sb:64:9: entity: @key takes .OnInsert, or nothing
 error S3232 model.sb:68:9: entity: write @key(.OnInsert) for a key the database makes
 error S3232 model.sb:55:9: entity: a row has one version, and 'home' is it already
 error S3232 model.sb:77:9: entity: 'Color' is no Serializable, so it is not read from a column
+error S3232 model.sb:80:9: entity: a version is a whole number, counted up at each update: one of another type is the database's to make, with @generated(.Always)

@@ -31,6 +31,9 @@ final class SqliteDatabase: Sendable {
     /// For how long `runHere` may hold its caller's thread.
     static const timeHere: Int = 2_000_000
 
+    /// Whether no disk is waited for, but by a database attached to it.
+    let isInMemory: Bool
+
     let _busy: CCallback<(RawPtr<Opaque>, CInt) -> CInt>
     let _progress: CCallback<(RawPtr<Opaque>) -> CInt>
 
@@ -44,6 +47,7 @@ final class SqliteDatabase: Sendable {
             case .Memory          => 0x2 | 0x4
         }
 
+        isInMemory = settings.mode == .Memory || settings.path == ":memory:"
         var name = settings.address.utf8Bytes()
         name.append(0)
         var opened: RawPtr<Opaque> = .null
@@ -87,7 +91,7 @@ final class SqliteDatabase: Sendable {
 
         _progress = CCallback(context: .First) { _ in
             let until = deadline.load()
-            if until != 0 && SqliteDatabase.now() > until {
+            if until != 0 && until != .max && SqliteDatabase.now() > until {
                 gaveUp.store(true)
                 return 1
             }
@@ -152,13 +156,13 @@ final class SqliteDatabase: Sendable {
     }
 
     /// Runs the work in the caller's own thread, where going to another and
-    /// back would take longer than the work: for a query that was quick the
-    /// last time. None if it was not this time, or met a lock: it was stopped
-    /// before anything came of it, and is to be run again by `run`.
-    fn runHere<T>(_ work: () throws(DataError) -> T) throws -> T? {
+    /// back would take longer than the work. It is stopped after a while where
+    /// that is said, and never waits for a lock: what failed so is none, nothing
+    /// was done, and `run` is to run it again.
+    fn runHere(isStoppedLate: Bool, _ work: () throws(DataError) -> StartedStatement) throws -> StartedStatement? {
         begin(isCancellable: true)
         gaveUp.store(false)
-        deadline.store(SqliteDatabase.now() + SqliteDatabase.timeHere)
+        deadline.store(isStoppedLate ? SqliteDatabase.now() + SqliteDatabase.timeHere : .max)
         defer {
             deadline.store(0)
             state.withLock { $0.isRunning = false }
@@ -169,16 +173,19 @@ final class SqliteDatabase: Sendable {
         }
 
         do {
-            let made = try work()
-            return gaveUp.load() && !isStopped.load() ? none : made
+            let started = try work()
+            return started.chunk.failure != none && hasGivenUp ? none : started
         } catch {
-            if gaveUp.load() && !isStopped.load() {
+            if hasGivenUp {
                 return none
             }
 
             throw error
         }
     }
+
+    // Not where it was cancelled.
+    var hasGivenUp: Bool => gaveUp.load() && !isStopped.load()
 
     fn begin(isCancellable: Bool) {
         state.withLock { (state: inout DatabaseState) in

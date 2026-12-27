@@ -13,6 +13,9 @@ union SqlPart {
     // tell its type from what is around it.
     Value(any Any, isTyped: Bool)
 
+    // Bound, to be stored in a column, whose type the database knows.
+    Stored(any Any)
+
     // Whether what may be NULL is the value, which may be none. Not a Call of
     // .Same: what that becomes on PostgreSQL uses no index.
     Equals(SqlPart[], any Any)

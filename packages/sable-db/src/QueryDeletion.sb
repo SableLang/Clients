@@ -1,0 +1,43 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+/// The rows of a query deleted, in one statement. `Query.delete` makes one.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "drafts")
+/// @derive(Serializable)
+/// struct Draft {
+///     @key
+///     var id: Int
+///     var isEmpty: Bool
+/// }
+///
+/// let deletion = from(Draft.self).filter { $0.isEmpty }.delete()
+/// assert((try! deletion.statement(SqliteDialect())).sql == "DELETE FROM \"drafts\" AS \"t\" WHERE \"t\".\"is_empty\"")
+/// ```
+public struct QueryDeletion<T: Entity & Serializable> {
+    let plan: QueryPlan
+
+    const init(_ plan: QueryPlan) {
+        self.plan = plan
+    }
+
+    /// The SQL and its values, as the dialect writes them.
+    public fn statement(_ dialect: any SqlDialect) throws -> Statement {
+        let model = T.entityModel()
+        var writer = SqlWriter(dialect)
+        try writer.append("DELETE FROM ")
+        try writer.write(SqlTranslator.table(model.table, model.schema, "t", " AS "))
+        try writer.write(plan.chosen(model), after: " WHERE ")
+        return Statement(writer.sql, writer.values)
+    }
+
+    /// Runs it, and gives how many rows it deleted.
+    @discardable
+    public async fn run<C: QueryRunner>(on runner: C) throws -> Int => try await runner.execute(try statement(try SqlDialects.dialect(runner.driverName)))
+}

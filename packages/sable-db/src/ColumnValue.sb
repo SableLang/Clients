@@ -1,0 +1,62 @@
+module Db
+
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Time
+
+/// What a field's value is in its column. The code `@entity` writes calls it.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+///
+/// let nobody: String? = none
+/// assert(ColumnValue.of(5) == .Int(5) && ColumnValue.of(nobody) == .Null)
+/// ```
+public enum ColumnValue {
+    public static fn of(_ value: Int) -> DataValue => .Int(value)
+    public static fn of(_ value: String) -> DataValue => .Text(value)
+    public static fn of(_ value: Bool) -> DataValue => .Bool(value)
+    public static fn of(_ value: F64) -> DataValue => .Float(value)
+    public static fn of(_ value: Decimal) -> DataValue => .Decimal(value)
+    public static fn of(_ value: UUID) -> DataValue => .Uuid(value)
+    public static fn of(_ value: Date) -> DataValue => .Date(value)
+    public static fn of(_ value: TimeOfDay) -> DataValue => .Time(value)
+    public static fn of(_ value: LocalDateTime) -> DataValue => .DateTime(value)
+    public static fn of(_ value: UtcDateTime) -> DataValue => .Timestamp(value)
+    public static fn of(_ value: Duration) -> DataValue => .Interval(value)
+    public static fn of(_ value: U8[]) -> DataValue => .Bytes(value)
+    public static fn of(_ value: Int?) -> DataValue => value == none ? .Null : .Int(value!)
+    public static fn of(_ value: String?) -> DataValue => value == none ? .Null : .Text(value!)
+    public static fn of(_ value: Bool?) -> DataValue => value == none ? .Null : .Bool(value!)
+    public static fn of(_ value: F64?) -> DataValue => value == none ? .Null : .Float(value!)
+    public static fn of(_ value: Decimal?) -> DataValue => value == none ? .Null : .Decimal(value!)
+    public static fn of(_ value: UUID?) -> DataValue => value == none ? .Null : .Uuid(value!)
+    public static fn of(_ value: Date?) -> DataValue => value == none ? .Null : .Date(value!)
+    public static fn of(_ value: TimeOfDay?) -> DataValue => value == none ? .Null : .Time(value!)
+    public static fn of(_ value: LocalDateTime?) -> DataValue => value == none ? .Null : .DateTime(value!)
+    public static fn of(_ value: UtcDateTime?) -> DataValue => value == none ? .Null : .Timestamp(value!)
+    public static fn of(_ value: Duration?) -> DataValue => value == none ? .Null : .Interval(value!)
+    public static fn of(_ value: U8[]?) -> DataValue => value == none ? .Null : .Bytes(value!)
+
+    /// Any other: what it is encoded as, which has to be one value.
+    public static fn encoded(_ value: any Serializable) throws(DataError) -> DataValue => try ValueEncoder.value(value)
+
+    public static fn encoded(_ value: (any Serializable)?) throws(DataError) -> DataValue {
+        guard let value = value else {
+            return .Null
+        }
+
+        return try ValueEncoder.value(value)
+    }
+
+    /// The values of a struct in several columns: all NULL where there is none.
+    public static fn embedded<T: Embeddable>(_ value: T?) throws(DataError) -> DataValue[] {
+        guard let value = value else {
+            return T.embeddedColumns().map { _ in .Null }
+        }
+
+        return try value.embeddedValues()
+    }
+}

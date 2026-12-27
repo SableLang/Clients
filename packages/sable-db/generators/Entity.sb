@@ -30,10 +30,14 @@ fn entity(_ declaration: Declaration, into output: inout Output) {
     let text = TextBuilder()
     text.appendLine("extension \(declaration.qualifiedName): \(db)Entity {")
     text.appendLine("    public static const fn entityModel() -> \(db)EntityModel {")
-    text.append(columns)
+    text.append(columns.columns)
     text.append(relations)
     text.appendLine("        return \(db)EntityModel(table: \(literal(table)), schema: \(schema), columns: columns, relations: relations)")
     text.appendLine("    }")
+    text.appendLine("}")
+    text.appendLine("")
+    text.appendLine("extension \(declaration.qualifiedName): \(db)EntityValues {")
+    appendValues("columnValues", columns.values, to: text, &types)
     text.appendLine("}")
     output.add(file: fileName(declaration, "entity"), types.importLines() + "\n" + text.build())
 }
@@ -60,11 +64,22 @@ fn embeddable(_ declaration: Declaration, into output: inout Output) {
     let text = TextBuilder()
     text.appendLine("extension \(declaration.qualifiedName): \(db)Embeddable {")
     text.appendLine("    public static const fn embeddedColumns() -> \(db)EntityColumn[] {")
-    text.append(columns)
+    text.append(columns.columns)
     text.appendLine("        return columns")
     text.appendLine("    }")
+    text.appendLine("")
+    appendValues("embeddedValues", columns.values, to: text, &types)
     text.appendLine("}")
     output.add(file: fileName(declaration, "embeddable"), types.importLines() + "\n" + text.build())
+}
+
+fn appendValues(_ name: String, _ values: String, to text: TextBuilder, _ types: inout TypeWriter) {
+    let data = types.qualifier("Sable.Data")
+    text.appendLine("    public fn \(name)() throws(\(data)DataError) -> \(data)DataValue[] {")
+    text.appendLine("        var values: \(data)DataValue[] = []")
+    text.append(values)
+    text.appendLine("        return values")
+    text.appendLine("    }")
 }
 
 fn fileName(_ declaration: Declaration, _ kind: String) -> String {

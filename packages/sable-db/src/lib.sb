@@ -9,10 +9,12 @@ module Db
 // a struct as a table's row, described by the generators in generators/. And
 // the queries (#32, #33): closures into SQL while compiling (SqlTranslator),
 // parts put into text as they run (SqlWriter), and a dialect for what
-// databases write differently.
+// databases write differently. And writing (#35): entities (EntityWrite,
+// EntityWrites), by a query (QueryUpdate, QueryDeletion), and several of them
+// in the order they can be done in (UnitOfWork), all by way of RowWrite.
 //
-// Planned in #34 to #37: loading relationships, writing, a database's schema
-// and migrations. docs/query-layer.md has the design (#30).
+// Planned in #34, #36 and #37: loading relationships, a database's schema and
+// migrations. docs/query-layer.md has the design (#30).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it, and what extends a type of Sable.Data is in one

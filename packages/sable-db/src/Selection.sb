@@ -101,13 +101,7 @@ public struct Selection<R: Serializable>: PlannedQuery {
         return Statement(writer.sql, writer.values)
     }
 
-    fn statement(for driverName: String) throws -> Statement {
-        guard let dialect = SqlDialects.named(driverName) else {
-            throw DataError(.Usage, "there is no SQL dialect for the driver '\(driverName)': register one with SqlDialects.register")
-        }
-
-        return try statement(dialect)
-    }
+    fn statement(for driverName: String) throws -> Statement => try statement(try SqlDialects.dialect(driverName))
 
     /// All of its rows.
     public async fn all<C: QueryRunner>(on runner: C) throws -> R[] {

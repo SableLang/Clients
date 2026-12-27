@@ -1,0 +1,76 @@
+module WritesBench
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+import Sqlite
+
+// What writes cost through the query layer (#35), on a table in memory, beside
+// the same through Sable.Data: a row, and 1,000 in a transaction. What was
+// inserted is deleted as a part of each, so that the table stays as it is.
+
+@entity(table: "orders")
+@derive(Serializable)
+struct Order {
+    @key(.OnInsert)
+    var id: Int
+
+    var customerId: Int?
+    var total: Int
+    var note: String
+}
+
+const orders: Query<Order> = from(Order.self)
+
+let new: Order = Order(id: 0, customerId: 5, total: 50, note: "a note")
+
+async fn shop(rows: Int = 0) throws -> Connection {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    _ = try await connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, total INT NOT NULL, note TEXT NOT NULL)")
+    try await insert((0..<rows).map { Order(id: 0, customerId: $0 % 7, total: $0 * 10, note: "note \($0)") }).run(on: connection)
+    return connection
+}
+
+@bench
+async fn oneInsertOfSableData(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync {
+        let id = try! await shop.queryFirst(Int.self, "INSERT INTO orders (customer_id, total, note) VALUES (?, ?, ?) RETURNING id", [.Int(5), .Int(50), .Text("a note")])
+        _ = try! await shop.execute("DELETE FROM orders WHERE id = ?", [.Int(id!)])
+    }
+}
+
+/// The insert, and the delete of what it gave.
+@bench
+async fn oneInsert(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync {
+        let order = try! await insert(new).run(on: shop)
+        try! await delete(order).run(on: shop)
+    }
+}
+
+@bench
+async fn oneUpdate(_ b: Bencher) {
+    let shop = try! await shop(rows: 1000)
+    let order = Order(id: 500, customerId: none, total: 1, note: "changed")
+    await b.iterateAsync { try! await update(order).run(on: shop) }
+}
+
+@bench
+async fn manyInserts(_ b: Bencher) {
+    let shop = try! await shop()
+    let all = (0..<1000).map { Order(id: 0, customerId: $0 % 7, total: $0 * 10, note: "note \($0)") }
+    await b.iterateAsync {
+        try! await insert(all).run(on: shop)
+        try! await orders.delete().run(on: shop)
+    }
+}
+
+@bench
+async fn manyUpdates(_ b: Bencher) {
+    let shop = try! await shop(rows: 1000)
+    let all = try! await orders.rows().all(on: shop)
+    await b.iterateAsync { try! await update(all).run(on: shop) }
+}

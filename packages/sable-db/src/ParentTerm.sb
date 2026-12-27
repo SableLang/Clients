@@ -1,0 +1,17 @@
+module Db
+
+/// A relationship by which an entity belongs to another, `{ $0.customer }`: a
+/// property with `@belongsTo`. Anything else is a compile error there.
+public struct ParentTerm<T: Entity, P>: FromExpression {
+    public alias Function = (T) -> P?
+    let relation: EntityRelation
+
+    public const init(_ expression: Expression<(T) -> P?>) throws(ExpressionError) {
+        let translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        guard let (of, _, relation) = translator.relation(expression.body), translator.scope(of) != none, relation.kind == .BelongsTo else {
+            throw ExpressionError("this is no @belongsTo of the row", at: expression.body)
+        }
+
+        self.relation = relation
+    }
+}

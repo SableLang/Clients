@@ -29,6 +29,11 @@ public struct EntityModel {
         self.relations = relations
     }
 
+    // What tells its table from others.
+    var id: String => "\(schema ?? "").\(table)"
+
+    fn isSameTable(as other: EntityModel) -> Bool => table == other.table && schema == other.schema
+
     /// The column of the field: `fullName`, `address.street`.
     public const fn column(_ field: String) -> EntityColumn? {
         for column in columns {

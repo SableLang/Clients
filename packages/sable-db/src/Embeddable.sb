@@ -1,5 +1,7 @@
 module Db
 
+import Sable.Data
+
 // The example's types have names no other example has (#96, Rikarin/Sable#6508).
 
 /// A struct that is several columns of the tables it is in, as an address is.
@@ -29,4 +31,7 @@ module Db
 public protocol Embeddable {
     /// Its columns, named after its fields alone.
     static const fn embeddedColumns() -> EntityColumn[]
+
+    /// What each of them holds, in their order.
+    fn embeddedValues() throws(DataError) -> DataValue[]
 }

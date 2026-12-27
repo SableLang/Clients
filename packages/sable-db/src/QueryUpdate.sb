@@ -1,0 +1,79 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+/// The rows of a query with some of their columns set, in one statement and
+/// without reading them. `Query.set` makes one.
+///
+/// Where the entity has a `@version` that the program counts, each row's is one
+/// more, so that whoever has read it finds out.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "counters")
+/// @derive(Serializable)
+/// struct Counter {
+///     @key
+///     var id: Int
+///     var count: Int
+/// }
+///
+/// let update = from(Counter.self).filter { $0.id == 5 }.set({ $0.count }, by: { $0.count + 1 })
+/// let sql = (try! update.statement(PostgresDialect())).sql
+/// assert(sql.hasPrefix("UPDATE \"counters\" AS \"t\" SET \"count\" = (\"t\".\"count\" + "))
+/// ```
+public struct QueryUpdate<T: Entity & Serializable> {
+    let plan: QueryPlan
+    let changes: ColumnSetting[]
+
+    const init(_ plan: QueryPlan, _ changes: ColumnSetting[]) {
+        self.plan = plan
+        self.changes = changes
+    }
+
+    /// The column set to the value as well.
+    public const fn set<V>(_ column: ColumnTerm<T, V>, to value: V?) -> QueryUpdate<T> => adding(ColumnSetting(column, to: value))
+
+    /// The column set to what the closure makes of the row, as it was before.
+    public const fn set<V>(_ column: ColumnTerm<T, V>, by change: ColumnChange<T, V>) -> QueryUpdate<T> => adding(ColumnSetting(column, by: change))
+
+    const fn adding(_ change: ColumnSetting) -> QueryUpdate<T> {
+        var all = changes
+        all.append(change)
+        return QueryUpdate(plan, all)
+    }
+
+    /// The SQL and its values, as the dialect writes them.
+    public fn statement(_ dialect: any SqlDialect) throws -> Statement {
+        let model = T.entityModel()
+        var writer = SqlWriter(dialect)
+        try writer.append("UPDATE ")
+        try writer.write(SqlTranslator.table(model.table, model.schema, "t", " AS "))
+        for i in 0..<changes.count {
+            if changes[0..<i].contains(where: { $0.name == changes[i].name }) {
+                throw DataError(.Usage, "the column '\(changes[i].name)' is set twice")
+            }
+
+            if changes[i].isRisky {
+                throw DataError(.Usage, "the column '\(changes[i].name)' is never none, and is set to what is or may be")
+            }
+
+            try writer.write([.Text(i == 0 ? " SET " : ", "), .Name(changes[i].name), .Text(" = ")])
+            try writer.write(changes[i].parts)
+        }
+
+        if let version = model.columns.first(where: { RowWrite.isCounted($0) }), !changes.contains(where: { $0.name == version.name }) {
+            try writer.write([.Text(", "), .Name(version.name), .Text(" = "), .Name("t"), .Text("."), .Name(version.name), .Text(" + 1")])
+        }
+
+        try writer.write(plan.chosen(model), after: " WHERE ")
+        return Statement(writer.sql, writer.values)
+    }
+
+    /// Runs it, and gives how many rows it changed.
+    @discardable
+    public async fn run<C: QueryRunner>(on runner: C) throws -> Int => try await runner.execute(try statement(try SqlDialects.dialect(runner.driverName)))
+}

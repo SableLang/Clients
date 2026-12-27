@@ -1,0 +1,169 @@
+module EntityWriteTests
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+
+// What writes become on each database. No server is needed: what they do is
+// WrittenRowsTests'.
+
+@embeddable
+@derive(Serializable)
+struct Size {
+    var width: Int
+    var height: Int?
+}
+
+@entity(table: "parts", schema: "shop")
+@derive(Serializable)
+struct Part {
+    @key(.OnInsert)
+    var id: Int
+
+    var name: String
+    var size: Size?
+
+    @version
+    var version: Int
+
+    @generated(.Always)
+    var label: String
+
+    var boxId: Int
+
+    @belongsTo("boxId")
+    var box: Box => inQuery()
+
+    @hasMany("partId")
+    var marks: Many<Mark> => inQuery()
+}
+
+@entity(table: "boxes")
+@derive(Serializable)
+struct Box {
+    @key(.OnInsert)
+    var id: Int
+}
+
+@entity(table: "marks")
+@derive(Serializable)
+struct Mark {
+    @key
+    var partId: Int
+
+    @key
+    var color: String
+
+    var count: Int
+}
+
+const parts: Query<Part> = from(Part.self)
+const marks: Query<Mark> = from(Mark.self)
+
+let bolt: Part = Part(id: 7, name: "bolt", size: Size(width: 3, height: none), version: 4, label: "?", boxId: 1)
+let red: Mark = Mark(partId: 7, color: "red", count: 2)
+
+fn both(_ make: (any SqlDialect) throws -> Statement[]) throws -> (Statement[], Statement[]) => (try make(PostgresDialect()), try make(SqliteDialect()))
+
+@test
+fn insertsLeaveOutWhatTheDatabaseMakes() throws {
+    let (postgres, sqlite) = try both { try insert(bolt).statements($0) }
+    let values: DataValue[] = [.Text("bolt"), .Int(3), .Null, .Int(4), .Int(1)]
+    let columns = "\"shop\".\"parts\" (\"name\", \"size_width\", \"size_height\", \"version\", \"box_id\")"
+    expect(postgres == [Statement("INSERT INTO \(columns) VALUES ($1, $2, $3, $4, $5) RETURNING \"id\", \"label\"", values)])
+    expect(sqlite == [Statement("INSERT INTO \(columns) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING \"id\", \"label\"", values)])
+    let empty = try insert(Box(id: 9)).statements(SqliteDialect())
+    expect(empty == [Statement("INSERT INTO \"boxes\" DEFAULT VALUES RETURNING \"id\"")])
+}
+
+@test
+fn severalAreOneStatementWhereTheirKeysTellWhichIsWhich() throws {
+    let two = try insert([bolt, bolt]).statements(PostgresDialect())
+    expect(two.count == 1 && two[0].sql.contains("VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10) RETURNING"))
+    let many = try insert((0..<1201).map { _ in bolt }).statements(SqliteDialect())
+    expect(many.count == 3 && many[2].parameters.count == 1005)
+    // Nothing is read back: the same statement for each, as a batch.
+    let given = try insert([red, red]).statements(PostgresDialect())
+    expect(given.count == 2 && given[0].sql == given[1].sql)
+    expect(try insert([] as Mark[]).statements(PostgresDialect()).isEmpty)
+}
+
+@test
+fn updatesFindTheRowAsItWasRead() throws {
+    let (postgres, sqlite) = try both { try update(bolt).statements($0) }
+    let values: DataValue[] = [.Text("bolt"), .Int(3), .Null, .Int(5), .Int(1), .Int(7), .Int(4)]
+    expect(postgres == [Statement(
+        "UPDATE \"shop\".\"parts\" SET \"name\" = $1, \"size_width\" = $2, \"size_height\" = $3, \"version\" = $4, \"box_id\" = $5 WHERE \"id\" = $6 AND \"version\" = $7 RETURNING \"label\"",
+        values
+    )])
+    expect(sqlite[0].sql == postgres[0].sql.replacing("$", with: "?"))
+    let mark = try update(red).statements(PostgresDialect())
+    expect(mark == [Statement("UPDATE \"marks\" SET \"count\" = $1 WHERE \"part_id\" = $2 AND \"color\" = $3", [.Int(2), .Int(7), .Text("red")])])
+    expect((expectThrows(DataError.self) { _ = try update(Box(id: 1)).statements(PostgresDialect()) })?.kind == .Usage)
+}
+
+@test
+fn deletesFindItToo() throws {
+    expect(try delete(bolt).statements(PostgresDialect()) == [Statement("DELETE FROM \"shop\".\"parts\" WHERE \"id\" = $1 AND \"version\" = $2", [.Int(7), .Int(4)])])
+    expect(try delete([red, red]).statements(SqliteDialect()).count == 2)
+}
+
+@test
+fn upsertsUpdateTheRowThereIs() throws {
+    let mark = try upsert(red).statements(PostgresDialect())
+    expect(mark[0].sql == "INSERT INTO \"marks\" (\"part_id\", \"color\", \"count\") VALUES ($1, $2, $3) ON CONFLICT (\"part_id\", \"color\") DO UPDATE SET \"count\" = excluded.\"count\"")
+    // By another column than the key, which is read back.
+    let part = try upsert(bolt, by: { $0.name }).statements(SqliteDialect())
+    expect(part[0].sql == "INSERT INTO \"shop\".\"parts\" (\"name\", \"size_width\", \"size_height\", \"version\", \"box_id\") VALUES (?1, ?2, ?3, ?4, ?5) "
+        + "ON CONFLICT (\"name\") DO UPDATE SET \"size_width\" = excluded.\"size_width\", \"size_height\" = excluded.\"size_height\", \"box_id\" = excluded.\"box_id\", "
+        + "\"version\" = \"parts\".\"version\" + 1 RETURNING \"id\", \"version\", \"label\"")
+    // The key is given where it is what the row is found by.
+    let box = try upsert([Box(id: 3)]).statements(PostgresDialect())
+    expect(box == [Statement("INSERT INTO \"boxes\" (\"id\") VALUES ($1) ON CONFLICT (\"id\") DO UPDATE SET \"id\" = excluded.\"id\"", [.Int(3)])])
+    let several = try upsert([red], by: { ($0.color, $0.count) }).statements(PostgresDialect())
+    expect(several[0].sql.contains("ON CONFLICT (\"color\", \"count\") DO UPDATE SET \"color\" = excluded.\"color\" RETURNING \"part_id\""), several[0].sql)
+}
+
+@test
+fn queriesAreUpdatedInPlace() throws {
+    let name = "nut"
+    let nothing: Int? = none
+    let update = parts.filter { $0.name == name }.set({ $0.size!.height }, to: nothing).set({ $0.boxId }, by: { $0.boxId + 1 })
+    let statement = try update.statement(PostgresDialect())
+    expect(statement.sql == "UPDATE \"shop\".\"parts\" AS \"t\" SET \"size_height\" = $1, \"box_id\" = (\"t\".\"box_id\" + $2), \"version\" = \"t\".\"version\" + 1 "
+        + "WHERE (\"t\".\"name\" = $3)", statement.sql)
+    expect(statement.parameters.map { $0.value } == [.Null, .Int(1), .Text("nut")])
+    expect(try marks.delete().statement(SqliteDialect()) == Statement("DELETE FROM \"marks\" AS \"t\""))
+    let own = try parts.set({ $0.version }, to: 1).statement(PostgresDialect())
+    expect(own.sql == "UPDATE \"shop\".\"parts\" AS \"t\" SET \"version\" = $1")
+    expect((expectThrows(DataError.self) { _ = try marks.set({ $0.count }, to: none).statement(PostgresDialect()) })?.message.contains("never none") == true)
+    expect(expectThrows(DataError.self) { _ = try parts.set({ $0.boxId }, by: { $0.size?.height }).statement(PostgresDialect()) } != none)
+    expect(expectThrows(DataError.self) { _ = try marks.set({ $0.count }, to: 1).set({ $0.count }, to: 2).statement(PostgresDialect()) } != none)
+}
+
+@test
+fn ofAPageOrOtherTablesByTheirKeys() throws {
+    let page = try marks.orderBy { $0.count }.page(5).delete().statement(PostgresDialect())
+    expect(page.sql == "DELETE FROM \"marks\" AS \"t\" WHERE (\"t\".\"part_id\", \"t\".\"color\") IN "
+        + "(SELECT \"t\".\"part_id\", \"t\".\"color\" FROM \"marks\" \"t\" ORDER BY \"t\".\"count\" LIMIT $1)", page.sql)
+    let joined = try parts.filter { $0.box.id == 3 }.set({ $0.name }, to: "x").statement(SqliteDialect())
+    expect(joined.sql.contains("WHERE (\"t\".\"id\") IN (SELECT \"t\".\"id\" FROM \"shop\".\"parts\" \"t\" JOIN \"boxes\" \"t_box\""), joined.sql)
+}
+
+@test
+fn onlyColumnsAreSet() throws {
+    // Each is a compile error where it is written in the call.
+    const computed: Expression<(Part) -> Int?> = { $0.boxId + 1 }
+    expectThrows(ExpressionError.self) { _ = try ColumnTerm(computed) }
+    expectThrows(ExpressionError.self) { _ = try ColumnNames(computed) }
+    const made: Expression<(Part) -> String?> = { $0.label }
+    expectThrows(ExpressionError.self) { _ = try ColumnTerm(made) }
+    const whole: Expression<(Part) -> Size?> = { $0.size }
+    expectThrows(ExpressionError.self) { _ = try ColumnTerm(whole) }
+    const others: Expression<(Part) -> Int?> = { $0.box.id }
+    expectThrows(ExpressionError.self) { _ = try ColumnTerm(others) }
+    expectThrows(ExpressionError.self) { _ = try ColumnChange(others) }
+    const column: Expression<(Part) -> Int?> = { $0.boxId }
+    expectThrows(ExpressionError.self) { _ = try ParentTerm(column) }
+}

@@ -1,0 +1,11 @@
+module Db
+
+// What is done with rows.
+union WriteKind {
+    Insert
+    Update
+    Delete
+
+    // Inserted, or updated where a row has the same values in the columns.
+    Upsert(String[])
+}

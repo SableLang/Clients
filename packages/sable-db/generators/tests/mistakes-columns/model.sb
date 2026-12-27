@@ -75,4 +75,7 @@ struct Colored {
     var id: Int
 
     var color: Color
+
+    @version
+    var changed: String
 }

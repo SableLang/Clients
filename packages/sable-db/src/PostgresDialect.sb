@@ -38,6 +38,8 @@ public struct PostgresDialect: SqlDialect {
         }
     }
 
+    public var mostValues: Int => 65_535
+
     public fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws {
         match function {
             case .Same        => try writer.append("(", arguments[0], " IS NOT DISTINCT FROM ", arguments[1], ")")

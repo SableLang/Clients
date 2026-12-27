@@ -3,6 +3,7 @@ module Shop
 import Sable.Serialize
 
 import Db
+import Sable.Data
 
 extension Between: Db.Entity {
     public static const fn entityModel() -> Db.EntityModel {
@@ -11,6 +12,15 @@ extension Between: Db.Entity {
         columns.append(Db.EntityColumn("number", "number", .Integer(bits: 64), isKey: true))
         var relations: Db.EntityRelation[] = []
         return Db.EntityModel(table: "between", schema: none, columns: columns, relations: relations)
+    }
+}
+
+extension Between: Db.EntityValues {
+    public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
+        var values: Sable.Data.DataValue[] = []
+        values.append(Db.ColumnValue.of(self.customerId))
+        values.append(Db.ColumnValue.of(self.number))
+        return values
     }
 }
 

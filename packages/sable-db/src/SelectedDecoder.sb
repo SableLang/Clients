@@ -21,6 +21,14 @@ struct SelectedDecoder: Decoder {
         self.column = column
     }
 
+    static fn value<R: Serializable>(_ _type: R.Type, _ shape: SelectedShape, _ values: DataValue[]) throws(DataError) -> R {
+        do {
+            return try R.decode(from: SelectedDecoder(shape, values))
+        } catch {
+            throw DataError(.Data, error.description())
+        }
+    }
+
     fn at(_ i: Int) -> SelectedDecoder => SelectedDecoder(shape, values, column: i)
 
     // A row of one column is that column too.

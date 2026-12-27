@@ -27,9 +27,7 @@ final class CompiledStatement: Sendable {
     /// Whether running it changes nothing.
     let isReadOnly: Bool
 
-    /// Whether it is a SELECT, which can be stopped and begun again: nothing
-    /// is changed by it, nor is a transaction begun or ended.
-    let isQuery: Bool
+    let word: StatementWord
 
     let parameters: ParameterPlace[]
 
@@ -47,28 +45,27 @@ final class CompiledStatement: Sendable {
         address = pointer.address
         let isReadOnly = unsafe { sqlite3_stmt_readonly(pointer) != 0 }
         self.isReadOnly = isReadOnly
-        isQuery = isReadOnly && CompiledStatement.isSelect(sql)
+        word = .of(sql)
         parameters = CompiledStatement.places(pointer)
     }
 
-    var isQuick: Bool => isQuery && firstTime.load() < CompiledStatement.quickTime
-
-    /// Whether the first word is one a query begins with. One after a comment
-    /// is not found, and is run as any other statement.
-    static fn isSelect(_ sql: U8[:]) -> Bool {
-        var word: U8[] = []
-        for byte in sql {
-            if (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A {
-                word.append(byte | 0x20)
-                if word.count > 6 {
-                    return false
-                }
-            } else if !word.isEmpty || byte > 0x20 {
-                break
-            }
+    /// Whether it is to be run where it is asked for: it was quick, nothing
+    /// waits for a disk, and it can be begun again if it is not quick now, or
+    /// does no more than it is given.
+    ///
+    /// Stopping a write in a transaction would end the transaction, so of those
+    /// only an `INSERT` of values is run there, and is not stopped.
+    fn isForHere(inTransaction: Bool) -> Bool {
+        if firstTime.load() >= CompiledStatement.quickTime {
+            return false
         }
 
-        return word == "select".utf8Bytes() || word == "with".utf8Bytes() || word == "values".utf8Bytes()
+        return match word {
+            case .Query        => isReadOnly
+            case .InsertValues => inTransaction || database.isInMemory
+            case .Write        => !inTransaction && database.isInMemory
+            case .Other        => false
+        }
     }
 
     /// `?1` and `$1` take the value of that place, a `?` the next one, and

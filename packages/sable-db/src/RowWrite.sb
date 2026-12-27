@@ -1,0 +1,357 @@
+module Db
+
+import Sable.Concurrency
+import Sable.Data
+
+/// Rows to insert, update or delete, as a `QueryRunner` writes them. `insert`,
+/// `update`, `delete` and `upsert` make one.
+public struct RowWrite {
+    let kind: WriteKind
+    let model: EntityModel
+
+    // A value for each of the model's columns.
+    let rows: DataValue[][]
+
+    init(_ kind: WriteKind, _ model: EntityModel, _ rows: DataValue[][]) {
+        self.kind = kind
+        self.model = model
+        self.rows = rows
+    }
+
+    // ---- Columns -------------------------------------------------------------
+
+    fn columns(where condition: (EntityColumn) -> Bool) -> Int[] {
+        var all: Int[] = []
+        for i in 0..<model.columns.count {
+            if condition(model.columns[i]) {
+                all.append(i)
+            }
+        }
+
+        return all
+    }
+
+    // The version the program counts; one the database makes is read back.
+    static fn isCounted(_ column: EntityColumn) -> Bool => column.isVersion && column.generation == .Never
+
+    // What the database makes of a row as it is written so, read back.
+    fn made() -> Int[] {
+        return match kind {
+            case .Insert         => columns { $0.generation != .Never }
+            case .Update         => columns { $0.generation == .Always }
+            case .Delete         => []
+            case .Upsert(let by) => columns { $0.generation != .Never && !by.contains($0.name) || $0.isVersion || $0.isKey && !by.contains($0.name) }
+        }
+    }
+
+    // ---- Statements ----------------------------------------------------------
+
+    // How many rows a statement inserts: more than one where what the database
+    // makes tells which of them is which.
+    fn most(_ dialect: any SqlDialect, _ made: Int[]) -> Int {
+        let given = columns { $0.generation == .Never }.count
+        if made.isEmpty || given == 0 || order(made) == none {
+            return 1
+        }
+
+        let most = dialect.mostValues / given
+        return most < RowWrite.rowsAtOnce ? most : RowWrite.rowsAtOnce
+    }
+
+    static const rowsAtOnce: Int = 500
+
+    // The one column that numbers the rows inserted: a key the database counts
+    // up, in the order they are given in.
+    fn order(_ made: Int[]) -> Int? {
+        let keys = made.filter { model.columns[$0].isKey }
+        guard keys.count == 1, case .Integer(_) = model.columns[keys[0]].type else {
+            return none
+        }
+
+        return keys[0]
+    }
+
+    fn statements(_ dialect: any SqlDialect) throws -> Statement[] {
+        let made = self.made()
+        let size = match kind {
+            case .Insert => most(dialect, made)
+            case _       => 1
+        }
+
+        let given = self.given()
+        let isUpdate = self.isUpdate
+        var all: Statement[] = []
+        var text = ""
+        var count = 0
+        var i = 0
+        while i < rows.count {
+            let next = i + size < rows.count ? i + size : rows.count
+            if next - i != count {
+                count = next - i
+                text = try sql(dialect, count, made)
+            }
+
+            all.append(Statement(text, values(i..<next, given, isUpdate)))
+            i = next
+        }
+
+        return all
+    }
+
+    // The same for all rows, so that a driver compiles it once.
+    fn sql(_ dialect: any SqlDialect, _ count: Int, _ made: Int[]) throws -> String {
+        var writer = SqlWriter(dialect)
+        match kind {
+            case .Insert | .Upsert(_) => try writer.append("INSERT INTO ")
+            case .Update              => try writer.append("UPDATE ")
+            case .Delete              => try writer.append("DELETE FROM ")
+        }
+
+        try writer.write(table: model.table, model.schema)
+        match kind {
+            case .Insert => try writeInsert(columns { $0.generation == .Never }, count, &writer)
+            case .Upsert(let by) => {
+                try writeInsert(inserted(by), count, &writer)
+                try dialect.writeUpsert(on: by, updating: updated(by), version: counted, table: model.table, to: &writer)
+            }
+            case .Update => {
+                let set = columns { !$0.isKey && $0.generation != .Always }
+                if set.isEmpty {
+                    throw DataError(.Usage, "'\(model.table)' has no column to update: all are its key, or made by the database")
+                }
+
+                try writer.append(" SET ")
+                try writeEqual(set, ", ", &writer)
+                try writeWhere(&writer)
+            }
+            case .Delete => try writeWhere(&writer)
+        }
+
+        if !made.isEmpty {
+            try dialect.writeReturning(made.map { model.columns[$0].name }, to: &writer)
+        }
+
+        return writer.sql
+    }
+
+    fn writeInsert(_ given: Int[], _ count: Int, _ writer: inout SqlWriter) throws {
+        if given.isEmpty {
+            try writer.append(" DEFAULT VALUES")
+            return
+        }
+
+        try writer.append(" (")
+        for i in 0..<given.count {
+            try writer.append(i == 0 ? "" : ", ")
+            try writer.write([.Name(model.columns[given[i]].name)])
+        }
+
+        for row in 0..<count {
+            try writer.append(row == 0 ? ") VALUES (" : "), (")
+            for i in 0..<given.count {
+                try writer.append(i == 0 ? "" : ", ")
+                writer.appendStored()
+            }
+        }
+
+        try writer.append(")")
+    }
+
+    fn writeEqual(_ columns: Int[], _ between: String, _ writer: inout SqlWriter) throws {
+        for i in 0..<columns.count {
+            try writer.append(i == 0 ? "" : between)
+            try writer.write([.Name(model.columns[columns[i]].name), .Text(" = ")])
+            writer.appendStored()
+        }
+    }
+
+    // The row of the key, as it was read.
+    fn writeWhere(_ writer: inout SqlWriter) throws {
+        try writer.append(" WHERE ")
+        try writeEqual(columns { $0.isKey || $0.isVersion }, " AND ", &writer)
+    }
+
+    // The key is given where it tells which row is meant.
+    fn inserted(_ by: String[]) -> Int[] => columns { $0.generation == .Never || $0.generation == .OnInsert && by.contains($0.name) }
+
+    fn updated(_ by: String[]) -> String[] {
+        return columns { $0.generation == .Never && !$0.isKey && !$0.isVersion && !by.contains($0.name) }.map { model.columns[$0].name }
+    }
+
+    var counted: String? => model.columns.first(where: { RowWrite.isCounted($0) })?.name
+
+    // The columns whose values a statement has, first those it sets.
+    fn given() -> (set: Int[], key: Int[]) {
+        return match kind {
+            case .Insert         => (columns { $0.generation == .Never }, [])
+            case .Upsert(let by) => (inserted(by), [])
+            case .Update         => (columns { !$0.isKey && $0.generation != .Always }, columns { $0.isKey || $0.isVersion })
+            case .Delete         => ([], columns { $0.isKey || $0.isVersion })
+        }
+    }
+
+    fn values(_ range: Range<Int>, _ given: (set: Int[], key: Int[]), _ isUpdate: Bool) -> DataValue[] {
+        var all: DataValue[] = []
+        for i in range {
+            let row = rows[i]
+            for column in given.set {
+                all.append(isUpdate ? next(row, column) : row[column])
+            }
+
+            for column in given.key {
+                all.append(row[column])
+            }
+        }
+
+        return all
+    }
+
+    var isUpdate: Bool {
+        get {
+            if case .Update = kind {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    // Whether a value may be another once it is written.
+    var changesRows: Bool => !made().isEmpty || isUpdate && counted != none
+
+    // The column's value once it is updated.
+    fn next(_ row: DataValue[], _ i: Int) -> DataValue {
+        if RowWrite.isCounted(model.columns[i]), case .Int(let version) = row[i] {
+            return .Int(version + 1)
+        }
+
+        return row[i]
+    }
+
+    // ---- Running -------------------------------------------------------------
+
+    /// Writes the rows, all or none, and gives them as they are then.
+    async fn run(on connection: Connection) throws -> DataValue[][] {
+        if rows.isEmpty {
+            return rows
+        }
+
+        let made = self.made()
+        let statements = try statements(try SqlDialects.dialect(connection.driverName))
+        if made.isEmpty {
+            try await runBatch(statements, on: connection)
+            return try written(none, made)
+        }
+
+        if statements.count == 1 {
+            return try written(try await read(statements, on: connection), made)
+        }
+
+        return try written(try await RowWrite.atomically(connection) { try await read(statements, on: connection) }, made)
+    }
+
+    async fn runBatch(_ statements: Statement[], on connection: Connection) throws {
+        let isChecked = match kind {
+            case .Update | .Delete => true
+            case _                 => false
+        }
+
+        if statements.count == 1 {
+            try check([try await connection.execute(statements[0])], isChecked)
+        } else if isChecked {
+            // Where one is not there, none is written.
+            try await RowWrite.atomically(connection) { try check(try await connection.executeBatch(statements), isChecked) }
+        } else if connection.inTransaction {
+            // A batch in a transaction is not taken back alone.
+            try await RowWrite.atomically(connection) { _ = try await connection.executeBatch(statements) }
+        } else {
+            _ = try await connection.executeBatch(statements)
+        }
+    }
+
+    fn check(_ counts: Int[], _ isChecked: Bool) throws {
+        if isChecked, let i = counts.firstIndex(of: 0) {
+            throw StaleRowError(table: model.table, index: i)
+        }
+    }
+
+    // What the database made, a row for each of those written.
+    async fn read(_ statements: Statement[], on connection: Connection) throws -> DataValue[][] {
+        let made = self.made()
+        let ordered = order(made).flatMap { made.firstIndex(of: $0) }
+        var all: DataValue[][] = []
+        for i in 0..<statements.count {
+            var rows = try await (try await connection.query(statements[i])).all().map { $0.values }
+            if rows.isEmpty && isUpdate {
+                throw StaleRowError(table: model.table, index: i)
+            }
+
+            // The order rows are returned in is not promised, but that of the
+            // numbers they were given is.
+            if rows.count > 1, let ordered {
+                rows.sort { RowWrite.number($0[ordered]) < RowWrite.number($1[ordered]) }
+            }
+
+            all.append(contentsOf: rows)
+        }
+
+        if all.count != self.rows.count {
+            throw DataError(.Data, "\(self.rows.count) rows were written to '\(model.table)', and the database gave back \(all.count)")
+        }
+
+        return all
+    }
+
+    static fn number(_ value: DataValue) -> Int {
+        if case .Int(let number) = value {
+            return number
+        }
+
+        return 0
+    }
+
+    // The rows as given, but for what became of them.
+    fn written(_ read: DataValue[][]?, _ made: Int[]) throws -> DataValue[][] {
+        let version = isUpdate ? columns { RowWrite.isCounted($0) } : []
+        if made.isEmpty && version.isEmpty {
+            return rows
+        }
+
+        var all = rows
+        for i in 0..<all.count {
+            for column in version {
+                all[i][column] = next(rows[i], column)
+            }
+
+            if let read = read {
+                for j in 0..<made.count {
+                    all[i][made[j]] = read[i][j]
+                }
+            }
+        }
+
+        return all
+    }
+
+    /// The work in a transaction of its own, or in a savepoint of the one there
+    /// is: done whole or not at all.
+    static async fn atomically<R>(_ connection: Connection, _ work: async () throws -> R) throws -> R {
+        if !connection.inTransaction {
+            return try await connection.transaction { _ in try await work() }
+        }
+
+        _ = try await connection.execute("SAVEPOINT sable_write")
+        do {
+            let made = try await work()
+            _ = try await connection.execute("RELEASE SAVEPOINT sable_write")
+            return made
+        } catch {
+            await withTaskCancellationShield {
+                _ = try? await connection.execute("ROLLBACK TO SAVEPOINT sable_write")
+                _ = try? await connection.execute("RELEASE SAVEPOINT sable_write")
+            }
+
+            throw error
+        }
+    }
+}

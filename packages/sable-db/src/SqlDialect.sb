@@ -29,6 +29,22 @@ public protocol SqlDialect: Sendable {
     /// the database cannot tell its type from what is around it.
     fn placeholder(_ number: Int, _ value: DataValue, isTyped: Bool) -> String
 
+    /// What stands for the value of that number where a column stores it or is
+    /// compared with it: as `placeholder`, by default.
+    fn storedPlaceholder(_ number: Int) -> String
+
+    /// How many values a statement may have.
+    var mostValues: Int { get }
+
+    /// Writes what comes after an `INSERT` to update the row that has the same
+    /// values in some columns instead, with those that were to be inserted.
+    /// `ON CONFLICT`, by default. The version's column is one more.
+    fn writeUpsert(on columns: String[], updating: String[], version: String?, table: String, to writer: inout SqlWriter) throws
+
+    /// Writes what gives columns of the rows written back: `RETURNING`, by
+    /// default.
+    fn writeReturning(_ columns: String[], to writer: inout SqlWriter) throws
+
     /// Writes the function of the arguments, in parentheses where what is
     /// around it could take it apart.
     fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws
@@ -53,6 +69,24 @@ extension SqlDialect {
             try writer.append(" OFFSET ")
             writer.append(value: .Int(offset))
         }
+    }
+
+    public fn storedPlaceholder(_ number: Int) -> String => placeholder(number, .Null, isTyped: false)
+
+    public var mostValues: Int => 32_766
+
+    public fn writeUpsert(on columns: String[], updating: String[], version: String?, table: String, to writer: inout SqlWriter) throws {
+        try writer.append(" ON CONFLICT (", columns.map { quoted($0) }.joined(separator: ", "), ") DO UPDATE SET ")
+        // A row that has nothing else is given back all the same.
+        let names = updating.isEmpty && version == none ? columns.prefix(1).toArray() : updating
+        try writer.append(names.map { "\(quoted($0)) = excluded.\(quoted($0))" }.joined(separator: ", "))
+        if let version = version {
+            try writer.append(names.isEmpty ? "" : ", ", "\(quoted(version)) = \(quoted(table)).\(quoted(version)) + 1")
+        }
+    }
+
+    public fn writeReturning(_ columns: String[], to writer: inout SqlWriter) throws {
+        try writer.append(" RETURNING ", columns.map { quoted($0) }.joined(separator: ", "))
     }
 
     public fn nulls(first: Bool) -> String => first ? " NULLS FIRST" : " NULLS LAST"

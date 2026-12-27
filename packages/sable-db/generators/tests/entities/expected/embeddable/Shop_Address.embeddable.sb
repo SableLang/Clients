@@ -3,12 +3,19 @@ module Shop
 import Sable.Serialize
 
 import Db
+import Sable.Data
 
 extension Address: Db.Embeddable {
     public static const fn embeddedColumns() -> Db.EntityColumn[] {
         var columns: Db.EntityColumn[] = []
         columns.append(Db.EntityColumn("street", "street", .Text(length: none)))
         return columns
+    }
+
+    public fn embeddedValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
+        var values: Sable.Data.DataValue[] = []
+        values.append(Db.ColumnValue.of(self.street))
+        return values
     }
 }
 

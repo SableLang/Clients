@@ -1,0 +1,28 @@
+module Db
+
+/// No row was there to update or delete as it was read: another writer changed
+/// it first, which its `@version` tells, or deleted it. Nothing is written.
+/// Read the row again, and decide anew.
+///
+/// ```sable
+/// import Db
+///
+/// assert(StaleRowError(table: "orders").description().contains("orders"))
+/// ```
+@derive(Equatable, Debug)
+public struct StaleRowError: Error {
+    /// The table the row is of.
+    public let table: String
+
+    /// Which of the values written it is, from 0.
+    public let index: Int
+
+    public init(table: String, index: Int = 0) {
+        self.table = table
+        self.index = index
+    }
+
+    public fn description() -> String {
+        return "row \(index + 1) to write is not in '\(table)' as it was read: another writer changed or deleted it"
+    }
+}

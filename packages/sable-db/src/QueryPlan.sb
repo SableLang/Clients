@@ -74,6 +74,31 @@ struct QueryPlan {
         }
     }
 
+    // The condition an update or a deletion has: of the rows themselves, or, of
+    // a page or with other tables, that their key is among the query's.
+    const fn chosen(_ model: EntityModel) -> SqlPart[] {
+        if joins.isEmpty && !isPaged {
+            return filter
+        }
+
+        var keys: SqlPart[] = []
+        for name in model.keyNames() {
+            if !keys.isEmpty {
+                keys.append(.Text(", "))
+            }
+
+            keys.append(contentsOf: [.Name("t"), .Text("."), .Name(name)])
+        }
+
+        var plan = self
+        plan.columns = keys
+        plan.order = isPaged ? order : []
+        var parts: SqlPart[] = [.Text("(")]
+        parts.append(contentsOf: keys)
+        parts.append(contentsOf: [.Text(") IN ("), .Query(plan), .Text(")")])
+        return parts
+    }
+
     // One value of all rows: `count(*)`, or what is made of a term.
     const fn reduced(_ term: SqlPart[], _ joins: JoinedTable[], _ make: (SqlPart[]) -> SqlPart[]) -> QueryPlan {
         var plan = self

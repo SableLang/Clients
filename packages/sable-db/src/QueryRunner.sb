@@ -11,6 +11,13 @@ public protocol QueryRunner {
     /// The statement's rows, each decoded by the names its columns have:
     /// `home.street` is the field `street` of the struct in the field `home`.
     fn allRows<R: Serializable>(_ type: R.Type, of statement: Statement) async throws -> R[]
+
+    /// Runs the statement, and gives how many rows it changed.
+    fn execute(_ statement: Statement) async throws -> Int
+
+    /// Writes the rows, all or none, and gives the values of their columns as
+    /// they are then.
+    fn write(_ rows: RowWrite) async throws -> DataValue[][]
 }
 
 extension Connection: QueryRunner {
@@ -24,6 +31,8 @@ extension Connection: QueryRunner {
 
         return all
     }
+
+    public async fn write(_ rows: RowWrite) throws -> DataValue[][] => try await rows.run(on: self)
 }
 
 extension DataSource: QueryRunner {
@@ -36,4 +45,6 @@ extension DataSource: QueryRunner {
             return unsafe { try await connection.allRows(type, of: statement) }
         }
     }
+
+    public async fn write(_ rows: RowWrite) throws -> DataValue[][] => try await withConnection { try await rows.run(on: $0) }
 }

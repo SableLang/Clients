@@ -1,0 +1,60 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// An entity's row to be written: what `insert`, `update`, `delete` and
+/// `upsert` give for one value. Nothing is written before it is run.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "books")
+/// @derive(Serializable)
+/// struct Book {
+///     @key(.OnInsert)
+///     var id: Int
+///     var title: String
+/// }
+///
+/// let statements = try! insert(Book(id: 0, title: "Emma")).statements(PostgresDialect())
+/// assert(statements[0].sql == "INSERT INTO \"books\" (\"title\") VALUES ($1) RETURNING \"id\"")
+/// ```
+public struct EntityWrite<T: EntityValues & Serializable> {
+    let several: EntityWrites<T>
+
+    init(_ kind: WriteKind, _ value: T) {
+        several = EntityWrites(kind, [value])
+    }
+
+    /// The SQL and its values, as the dialect writes them.
+    public fn statements(_ dialect: any SqlDialect) throws -> Statement[] => try several.statements(dialect)
+
+    /// Writes the row, and gives the value as it is then, with what the
+    /// database made of it. Throws `StaleRowError` where a row to update or
+    /// delete is not there as it was read.
+    @discardable
+    public async fn run<C: QueryRunner>(on runner: C) throws -> T => try await several.run(on: runner)[0]
+}
+
+/// A new row for the value. What the database makes, such as a key marked
+/// `@key(.OnInsert)`, is not taken from it, and is in what running it gives.
+public fn insert<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Insert, value)
+
+/// The value's row, found by its key, with the value's fields. Where it has a
+/// `@version`, only as it was read: the version is one more then.
+public fn update<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Update, value)
+
+/// The value's row deleted, found as by `update`.
+public fn delete<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Delete, value)
+
+/// A new row for the value, or, where there is one of the same key, that one
+/// updated, whatever its version.
+public fn upsert<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Upsert(T.entityModel().keyNames()), value)
+
+/// As `upsert`, with the row found by other columns, which have to be unique
+/// together: `upsert(customer, by: { $0.email })`. It keeps its key.
+public fn upsert<T: EntityValues & Serializable, V>(_ value: T, by columns: ColumnNames<T, V>) -> EntityWrite<T> => EntityWrite(.Upsert(columns.names), value)

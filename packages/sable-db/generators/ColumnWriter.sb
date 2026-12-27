@@ -10,10 +10,13 @@ struct ColumnWriter {
     let isAsWritten: Bool
     let text: TextBuilder = TextBuilder()
 
+    /// What gives the values of the columns.
+    let values: TextBuilder = TextBuilder()
+
     // The columns' names there are, and the field each is of.
     var names: Dictionary<String, String> = [:]
 
-    static fn columns(of declaration: Declaration, _ isAsWritten: Bool, _ types: inout TypeWriter, _ output: inout Output) -> String {
+    static fn columns(of declaration: Declaration, _ isAsWritten: Bool, _ types: inout TypeWriter, _ output: inout Output) -> (columns: String, values: String) {
         var writer = ColumnWriter(db: types.qualifier("Db"), isAsWritten: isAsWritten)
         writer.text.appendLine("        var columns: \(writer.db)EntityColumn[] = []")
         for field in declaration.fields {
@@ -24,7 +27,7 @@ struct ColumnWriter {
             output.error("'\(declaration.name)' has no fields, and so no columns")
         }
 
-        return writer.text.build()
+        return (writer.text.build(), writer.values.build())
     }
 
     mutating fn write(_ field: Field, _ types: inout TypeWriter, _ output: inout Output) {
@@ -55,6 +58,7 @@ struct ColumnWriter {
             text.appendLine(
                 "        columns.append(contentsOf: \(db)EntityColumn.embedded(\(types.source(type)).embeddedColumns(), in: \(literal(field.name)), named: \(literal(name)), isOptional: \(isOptional)))"
             )
+            values.appendLine("        values.append(contentsOf: try \(db)ColumnValue.embedded(self.\(field.name)))")
             return
         }
 
@@ -76,12 +80,28 @@ struct ColumnWriter {
         if field.attribute(named: "version") != none {
             if isOptional || key != none {
                 output.error("a version is of its own, and never NULL", at: field.location)
+            } else if !kind.hasPrefix(".Integer") && field.attribute(named: "generated") == none {
+                output.error("a version is a whole number, counted up at each update: one of another type is the database's to make, with @generated(.Always)", at: field.location)
             }
 
             more += ", isVersion: true"
         }
 
         text.appendLine("        columns.append(\(db)EntityColumn(\(literal(field.name)), \(literal(name)), \(kind)\(more)))")
+        values.appendLine("        values.append(\(value(field, type, column, isOptional)))")
+    }
+
+    // The field's value as a DataValue: of the types those have a case for made
+    // at once, and of any other by encoding it.
+    fn value(_ field: Field, _ type: TypeRef, _ column: AttributeUse?, _ isOptional: Bool) -> String {
+        let kind = ColumnWriter.kind(of: type)
+        let isNumber = kind == ".Integer" || kind == ".Float"
+        let isPlain = column?.argument(named: "as") == none && !kind.isEmpty && type.kind != "enum"
+        if isPlain && (!isNumber || type.name == "Int" || type.name == "F64") {
+            return "\(db)ColumnValue.of(self.\(field.name))"
+        }
+
+        return "try \(db)ColumnValue.encoded(self.\(field.name))"
     }
 
     // When the database makes the value, by @key(…) or @generated(…).

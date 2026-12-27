@@ -3,13 +3,24 @@ module Shop
 import Sable.Serialize
 
 import Db
+import Sable.Data
 
 extension Colored: Db.Entity {
     public static const fn entityModel() -> Db.EntityModel {
         var columns: Db.EntityColumn[] = []
         columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isKey: true))
+        columns.append(Db.EntityColumn("changed", "changed", .Text(length: none), isVersion: true))
         var relations: Db.EntityRelation[] = []
         return Db.EntityModel(table: "colored", schema: none, columns: columns, relations: relations)
+    }
+}
+
+extension Colored: Db.EntityValues {
+    public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
+        var values: Sable.Data.DataValue[] = []
+        values.append(Db.ColumnValue.of(self.id))
+        values.append(Db.ColumnValue.of(self.changed))
+        return values
     }
 }
 

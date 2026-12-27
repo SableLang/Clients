@@ -517,6 +517,63 @@ async fn aQuickQueryTurnsSlow() throws {
     }
 }
 
+/// A write in memory that was quick is run in place, and one that turns slow is
+/// taken back and done once, elsewhere; in a transaction nothing of that is
+/// lost.
+@test
+async fn aQuickWriteTurnsSlow() throws {
+    let connection = try await open()
+    _ = try await connection.execute("CREATE TABLE a (x INTEGER PRIMARY KEY, y INT)")
+    let many = "INSERT INTO a (y) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) SELECT i FROM n"
+    let change = "UPDATE a SET y = y + 1 WHERE x <= ?1 RETURNING x"
+    let one = "INSERT INTO a (y) VALUES (?1) RETURNING x"
+    let turns = [(false, 1), (false, 1), (false, 200_000), (true, 1), (true, 1), (true, 200_000)]
+    for (inTransaction, count) in turns {
+        _ = try await connection.execute("DELETE FROM a")
+        let transaction = inTransaction ? try await connection.begin() : none
+        expect(try await connection.execute(many, [.Int(count)]) == count)
+        expect(try await connection.query(Int.self, change, [.Int(count)]).count == count)
+        for i in 1..<4 {
+            expect(try await connection.query(Int.self, one, [.Int(5)]) == [count + i])
+        }
+
+        try await transaction?.commit()
+        expect(try await connection.query(Int.self, "SELECT count(*) FROM a UNION ALL SELECT sum(y) FROM a") == [count + 3, count * (count + 1) / 2 + count + 15])
+    }
+
+    // Errors are the statement's own.
+    for _ in 0..<3 {
+        expect((await failure { _ = try await connection.execute("INSERT INTO a (x) VALUES (?1)", [.Int(1)]) }).kind == .Constraint)
+    }
+
+    await connection.close()
+}
+
+/// A write that was quick, to a file another connection has locked.
+@test
+async fn aQuickInsertMeetsALock() throws {
+    let folder = try Temp.directory()
+    let other = try await Connection.open(SqliteDriver(), try file(folder))
+    _ = try await other.execute("CREATE TABLE a (x)")
+    let hasty = try await Connection.open(SqliteDriver(), try file(folder, "Busy Timeout=0"))
+    let insert = "INSERT INTO a VALUES (?1)"
+    for i in 0..<3 {
+        _ = try await hasty.execute("BEGIN")
+        _ = try await hasty.execute(insert, [.Int(i)])
+        _ = try await hasty.execute("COMMIT")
+    }
+
+    _ = try await other.execute("BEGIN IMMEDIATE")
+    _ = try await hasty.execute("BEGIN")
+    expect((await failure { _ = try await hasty.execute(insert, [.Int(3)]) }).kind == .Conflict)
+    _ = try await other.execute("COMMIT")
+    expect(try await hasty.execute(insert, [.Int(4)]) == 1)
+    _ = try await hasty.execute("COMMIT")
+    expect(try await other.query(Int.self, "SELECT x FROM a ORDER BY x") == [0, 1, 2, 4])
+    await other.close()
+    await hasty.close()
+}
+
 /// A quick query that meets a lock waits for it on another thread, for as long
 /// as the settings say, and other tasks run: here the one that lets it go.
 @test

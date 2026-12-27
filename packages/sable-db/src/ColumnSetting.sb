@@ -1,0 +1,22 @@
+module Db
+
+// A column and what an update sets it to.
+struct ColumnSetting {
+    let name: String
+    let parts: SqlPart[]
+
+    // Whether what it is set to may be none, and the column may not.
+    let isRisky: Bool
+
+    const init<T: Entity, V>(_ column: ColumnTerm<T, V>, to value: V?) {
+        name = column.name
+        parts = [.Stored(value)]
+        isRisky = !column.isOptional && value == none
+    }
+
+    const init<T: Entity, V>(_ column: ColumnTerm<T, V>, by change: ColumnChange<T, V>) {
+        name = column.name
+        parts = change.parts
+        isRisky = !column.isOptional && change.isOptional
+    }
+}

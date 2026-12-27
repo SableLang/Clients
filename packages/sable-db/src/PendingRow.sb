@@ -1,0 +1,93 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// A row in a `UnitOfWork`, and its value once that is committed.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "notes")
+/// @derive(Serializable)
+/// struct Note {
+///     @key(.OnInsert)
+///     var id: Int
+///     var text: String
+/// }
+///
+/// let work = UnitOfWork()
+/// let note = work.insert(Note(id: 0, text: "x"))
+/// assert(!note.isWritten && note.value.text == "x")
+/// ```
+public final class PendingRow<T: EntityValues & Serializable>: PendingWrite {
+    /// The value: as it was given, and as the row is after the commit.
+    public private(set) var value: T
+
+    /// Whether it was committed.
+    public private(set) var isWritten: Bool = false
+
+    let kind: WriteKind
+    let parents: (relation: EntityRelation, row: any PendingWrite)[]
+
+    // The columns' values as they are in the transaction.
+    var written: DataValue[]? = none
+
+    init(_ kind: WriteKind, _ value: T, _ parents: (relation: EntityRelation, row: any PendingWrite)[]) {
+        self.kind = kind
+        self.value = value
+        self.parents = parents
+    }
+
+    var model: EntityModel => T.entityModel()
+
+    var isReady: Bool => parents.allSatisfy { $0.row.isDone }
+    var isDone: Bool => written != none
+
+    // The values, with the keys the parents have by now.
+    fn values(_ model: EntityModel) throws -> DataValue[] {
+        var values = try value.columnValues()
+        for parent in parents {
+            let keys = parent.row.key
+            for i in 0..<parent.relation.fields.count {
+                if let column = model.columns.firstIndex(where: { $0.field == parent.relation.fields[i] }) {
+                    values[column] = keys[i]
+                }
+            }
+        }
+
+        return values
+    }
+
+    var key: DataValue[] {
+        get {
+            let columns = model.columns
+            var key: DataValue[] = []
+            for i in 0..<columns.count {
+                if columns[i].isKey, let written {
+                    key.append(written[i])
+                }
+            }
+
+            return key
+        }
+    }
+
+    fn written(as values: DataValue[]) {
+        written = values
+    }
+
+    fn forget() {
+        written = none
+    }
+
+    fn finish() throws {
+        if let written {
+            value = try SelectedDecoder.value(T.self, SelectedShape(model.columns.map { $0.field }), written)
+            isWritten = true
+        }
+    }
+}

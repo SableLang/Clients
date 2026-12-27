@@ -3,6 +3,7 @@ module Shop
 import Sable.Serialize
 
 import Db
+import Sable.Data
 
 extension Order: Db.Entity {
     public static const fn entityModel() -> Db.EntityModel {
@@ -15,6 +16,17 @@ extension Order: Db.Entity {
         relations.append(Db.EntityRelation("text", .BelongsTo, Customer.self, fields: ["name"], isOptional: false))
         relations.append(Db.EntityRelation("half", .BelongsTo, Between.self, fields: ["otherId"], isOptional: false))
         return Db.EntityModel(table: "order", schema: none, columns: columns, relations: relations)
+    }
+}
+
+extension Order: Db.EntityValues {
+    public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
+        var values: Sable.Data.DataValue[] = []
+        values.append(Db.ColumnValue.of(self.id))
+        values.append(Db.ColumnValue.of(self.customerId))
+        values.append(Db.ColumnValue.of(self.otherId))
+        values.append(Db.ColumnValue.of(self.name))
+        return values
     }
 }
 

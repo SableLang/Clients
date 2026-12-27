@@ -3,6 +3,7 @@ module Shop
 import Sable.Serialize
 
 import Db
+import Sable.Data
 
 extension Everything: Db.Entity {
     public static const fn entityModel() -> Db.EntityModel {
@@ -22,6 +23,26 @@ extension Everything: Db.Entity {
         columns.append(Db.EntityColumn("eleventh", "eleventh", .Integer(bits: 64), isKey: true))
         var relations: Db.EntityRelation[] = []
         return Db.EntityModel(table: "everything", schema: none, columns: columns, relations: relations)
+    }
+}
+
+extension Everything: Db.EntityValues {
+    public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
+        var values: Sable.Data.DataValue[] = []
+        values.append(Db.ColumnValue.of(self.id))
+        values.append(contentsOf: try Db.ColumnValue.embedded(self.address))
+        values.append(contentsOf: try Db.ColumnValue.embedded(self.home))
+        values.append(Db.ColumnValue.of(self.first))
+        values.append(Db.ColumnValue.of(self.second))
+        values.append(Db.ColumnValue.of(self.third))
+        values.append(Db.ColumnValue.of(self.fifth))
+        values.append(Db.ColumnValue.of(self.sixth))
+        values.append(Db.ColumnValue.of(self.seventh))
+        values.append(Db.ColumnValue.of(self.eighth))
+        values.append(Db.ColumnValue.of(self.ninth))
+        values.append(Db.ColumnValue.of(self.tenth))
+        values.append(Db.ColumnValue.of(self.eleventh))
+        return values
     }
 }
 

@@ -23,10 +23,6 @@ public struct SelectedRowIterator<R: Serializable>: AsyncIterator {
     }
 
     fn decode(_ row: Row) throws(DataError) -> R {
-        do {
-            return try R.decode(from: SelectedDecoder(shape, row.values))
-        } catch {
-            throw DataError(.Data, error.description())
-        }
+        return try SelectedDecoder.value(R.self, shape, row.values)
     }
 }

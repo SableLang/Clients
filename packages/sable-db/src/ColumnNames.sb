@@ -1,0 +1,22 @@
+module Db
+
+/// Columns of an entity by its fields: one, `{ $0.email }`, or several,
+/// `{ ($0.country, $0.code) }`. Anything else is a compile error there.
+public struct ColumnNames<T: Entity, V>: FromExpression {
+    public alias Function = (T) -> V
+    let names: String[]
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        let translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        if case .Made(_, _, let values) = expression.body.kind {
+            var names: String[] = []
+            for value in values {
+                names.append(try translator.column(value).name)
+            }
+
+            self.names = names
+        } else {
+            names = [try translator.column(expression.body).name]
+        }
+    }
+}

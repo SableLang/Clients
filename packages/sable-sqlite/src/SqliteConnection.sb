@@ -7,9 +7,10 @@ import Sable.Interop
 ///
 /// SQLite works in the calling thread and waits for the disk and for other
 /// connections' locks there, so all it does is run on threads kept for what
-/// blocks (`Task.blocking`): other tasks go on meanwhile. Only a query that was
-/// quick the last time is run where it is asked for, as going to a thread and
-/// back would take longer than it does. It goes to one after all, from its
+/// blocks (`Task.blocking`): other tasks go on meanwhile. Only what was
+/// quick the last time, and waits for no disk, is run where it is asked for, as
+/// going to a thread and back would take longer than it does: a query, a write
+/// to a database in memory, an `INSERT` in a transaction. It goes to one after all, from its
 /// beginning, where it meets a lock or is not done in 2 milliseconds. A single
 /// read of a slow disk is not cut short there.
 ///
@@ -68,8 +69,12 @@ public final class SqliteConnection: DriverConnection {
     async fn start(sql: String?, _ kept: CompiledStatement?, _ parameters: Parameter[]) throws -> SqliteResult {
         try checkTransaction()
         let database = self.database
-        if let kept, kept.isQuick {
-            let started = try database.runHere { () throws(DataError) in try StartedStatement.start(database, "", kept, parameters) }
+        let inTransaction = !database.isIdle
+        if let kept, kept.isForHere(inTransaction: inTransaction) {
+            let started = try database.runHere(isStoppedLate: !inTransaction || kept.isReadOnly) { () throws(DataError) in
+                try StartedStatement.start(database, "", kept, parameters)
+            }
+
             if let started {
                 return SqliteResult(self, started, keptFor: sql)
             }

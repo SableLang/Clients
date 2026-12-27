@@ -24,7 +24,7 @@ struct SqlTranslator {
         return [.Name(label), .Text("."), .Name(name)]
     }
 
-    static const fn table(_ name: String, _ schema: String?, _ label: String) -> SqlPart[] {
+    static const fn table(_ name: String, _ schema: String?, _ label: String, _ word: String = " ") -> SqlPart[] {
         var parts: SqlPart[] = []
         if let schema = schema {
             parts.append(.Name(schema))
@@ -32,7 +32,7 @@ struct SqlTranslator {
         }
 
         parts.append(.Name(name))
-        parts.append(.Text(" "))
+        parts.append(.Text(word))
         parts.append(.Name(label))
         return parts
     }
@@ -153,6 +153,24 @@ struct SqlTranslator {
         }
 
         return (row, entity, "\(path).\(name)")
+    }
+
+    // The column that a node is, and nothing more, which can be
+    // written.
+    const fn column(_ node: ExpressionNode) throws(ExpressionError) -> EntityColumn {
+        guard let (of, entity, field) = field(node), scope(of) != none else {
+            throw ExpressionError("this is no column of the row: name one of its fields", at: node)
+        }
+
+        guard let column = entity.entityModel().column(field) else {
+            throw ExpressionError(entity.entityModel().hasColumns(below: field) ? "this is several columns: name each" : "this is no column of the row: name one of its fields", at: node)
+        }
+
+        if column.generation == .Always {
+            throw ExpressionError("the database makes this column at each write", at: node)
+        }
+
+        return column
     }
 
     // The path below a group's key: "" for the key itself.

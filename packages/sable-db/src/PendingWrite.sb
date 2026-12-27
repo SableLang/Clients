@@ -1,0 +1,21 @@
+module Db
+
+import Sable.Data
+
+// A row in a UnitOfWork, of whichever entity.
+protocol PendingWrite {
+    var kind: WriteKind { get }
+    var model: EntityModel { get }
+
+    // Whether the rows whose keys it needs are written, and whether it is.
+    var isReady: Bool { get }
+    var isDone: Bool { get }
+
+    // Its key's values, once it is written.
+    var key: DataValue[] { get }
+
+    fn values(_ model: EntityModel) throws -> DataValue[]
+    fn written(as values: DataValue[])
+    fn forget()
+    fn finish() throws
+}

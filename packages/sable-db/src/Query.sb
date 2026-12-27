@@ -83,6 +83,19 @@ public struct Query<T: Entity & Serializable> {
         return Selection(plan)
     }
 
+    /// The rows with a column set to the value, once it is run: an `UPDATE`.
+    /// More can be set after it. A none for a column that is never none is an
+    /// error when it runs.
+    public const fn set<V>(_ column: ColumnTerm<T, V>, to value: V?) -> QueryUpdate<T> => QueryUpdate(plan, [ColumnSetting(column, to: value)])
+
+    /// The rows with a column set to what the closure makes of each:
+    /// `set({ $0.count }, by: { $0.count + 1 })`.
+    public const fn set<V>(_ column: ColumnTerm<T, V>, by change: ColumnChange<T, V>) -> QueryUpdate<T> => QueryUpdate(plan, [ColumnSetting(column, by: change)])
+
+    /// The rows deleted, once it is run: all of the table where there is no
+    /// `filter`.
+    public const fn delete() -> QueryDeletion<T> => QueryDeletion(plan)
+
     /// How many rows there are.
     public const fn count() -> Selection<Int> {
         return Selection(plan.reduced([.Text("1")], []) { _ in [.Text("count(*)")] })
