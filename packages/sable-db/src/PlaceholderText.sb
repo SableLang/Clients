@@ -1,0 +1,188 @@
+module Db
+
+import Sable.Data
+import Sable.Text
+
+// SQL cut at its placeholders: the text around them, and which value each is
+// of. A string, a quoted name and a comment hold none.
+struct PlaceholderText {
+    let bytes: U8[]
+    var at: Int = 0
+
+    // Where the text not yet in `pieces` starts.
+    var kept: Int = 0
+
+    /// The text before each placeholder, and that after the last.
+    var pieces: String[] = []
+
+    /// The number each placeholder has, from 1, or 0 for a '?' alone.
+    var numbers: Int[] = []
+
+    /// What a numbered one starts with.
+    var sigil: String = "?"
+
+    init(_ sql: String) throws(DataError) {
+        bytes = sql.utf8Bytes()
+        // A '?' is an operator of PostgreSQL's where the placeholders are $1.
+        read(isDollar: true)
+        if numbers.isEmpty {
+            at = 0
+            kept = 0
+            pieces = []
+            read(isDollar: false)
+        } else {
+            sigil = "$"
+        }
+
+        if numbers.contains(0) && !numbers.allSatisfy({ $0 == 0 }) {
+            throw DataError(.Usage, "the SQL has both '?' and '?1': which value a '?' is of would depend on both")
+        }
+    }
+
+    /// The SQL with as many placeholders for each as its list has values, and
+    /// the values.
+    fn expanded(_ lists: DataValue[][]) throws(DataError) -> (String, DataValue[]) {
+        let isNumbered = numbers.contains { $0 > 0 }
+        if !isNumbered && numbers.count != lists.count {
+            throw DataError(.Usage, "the SQL has \(numbers.count) placeholders, and there are \(lists.count) lists of values")
+        }
+
+        // The number of each list's first value.
+        var firsts: Int[] = []
+        var values: DataValue[] = []
+        for i in 0..<lists.count {
+            if lists[i].isEmpty {
+                throw DataError(.Usage, "list \(i + 1) is empty, and SQL has no empty list: leave the condition out, or write one that says what is meant")
+            }
+
+            if isNumbered && !numbers.contains(i + 1) {
+                throw DataError(.Usage, "the SQL has no placeholder \(sigil)\(i + 1), and there are \(lists.count) lists of values")
+            }
+
+            firsts.append(values.count + 1)
+            values.append(contentsOf: lists[i])
+        }
+
+        var sql = pieces[0]
+        for i in 0..<numbers.count {
+            let place = isNumbered ? numbers[i] - 1 : i
+            if place >= lists.count {
+                throw DataError(.Usage, "the SQL has a placeholder \(sigil)\(place + 1), and there are \(lists.count) lists of values")
+            }
+
+            for j in 0..<lists[place].count {
+                sql += j == 0 ? "" : ", "
+                sql += isNumbered ? "\(sigil)\(firsts[place] + j)" : "?"
+            }
+
+            sql += pieces[i + 1]
+        }
+
+        return (sql, values)
+    }
+
+    // ---- Reading -------------------------------------------------------------
+
+    mutating fn read(isDollar: Bool) {
+        while at < bytes.count {
+            let byte = bytes[at]
+            if byte == 0x27 || byte == 0x22 || byte == 0x60 {
+                skip(quote: byte, isEscaped: false)
+            } else if byte == 0x2D && peek(1) == 0x2D {
+                skip(past: [0x0A])
+            } else if byte == 0x2F && peek(1) == 0x2A {
+                at += 2
+                skip(past: [0x2A, 0x2F])
+            } else if Self.isWord(byte) {
+                word()
+            } else if byte == 0x24 && !Self.isDigit(peek(1)) {
+                dollarQuoted()
+            } else if byte == (isDollar ? 0x24 : 0x3F) {
+                placeholder()
+            } else {
+                at += 1
+            }
+        }
+
+        pieces.append(.fromUtf8Lossy(bytes[kept..<bytes.count].toArray()))
+    }
+
+    fn peek(_ ahead: Int) -> U8 {
+        return at + ahead < bytes.count ? bytes[at + ahead] : 0
+    }
+
+    // A name, a word or a number, with the '$' some have in them. E'…' is a
+    // string of PostgreSQL's with escapes.
+    mutating fn word() {
+        let start = at
+        while at < bytes.count && (Self.isWord(bytes[at]) || bytes[at] == 0x24) {
+            at += 1
+        }
+
+        if at - start == 1 && (bytes[start] | 0x20) == 0x65 && peek(0) == 0x27 {
+            skip(quote: 0x27, isEscaped: true)
+        }
+    }
+
+    // A quote written twice is one in the text: it is read as two strings.
+    mutating fn skip(quote: U8, isEscaped: Bool) {
+        at += 1
+        while at < bytes.count && bytes[at] != quote {
+            at += isEscaped && bytes[at] == 0x5C ? 2 : 1
+        }
+
+        at += 1
+    }
+
+    // To after the bytes, or to the end where they do not come.
+    mutating fn skip(past end: U8[]) {
+        while at < bytes.count {
+            if at + end.count <= bytes.count && bytes[at] == end[0] && bytes[at..<at + end.count].toArray() == end {
+                at += end.count
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    // PostgreSQL's $$…$$ and $tag$…$tag$.
+    mutating fn dollarQuoted() {
+        var end = at + 1
+        while end < bytes.count && Self.isWord(bytes[end]) {
+            end += 1
+        }
+
+        if end >= bytes.count || bytes[end] != 0x24 {
+            at += 1
+            return
+        }
+
+        let tag = bytes[at...end].toArray()
+        at = end + 1
+        skip(past: tag)
+    }
+
+    mutating fn placeholder() {
+        pieces.append(.fromUtf8Lossy(bytes[kept..<at].toArray()))
+        at += 1
+        var number = 0
+        while at < bytes.count && Self.isDigit(bytes[at]) {
+            // More than any database takes stays so, whatever its digits.
+            number = number > 1_000_000 ? number : number * 10 + Int(bytes[at] - 0x30)
+            at += 1
+        }
+
+        numbers.append(number)
+        kept = at
+    }
+
+    static fn isDigit(_ byte: U8) -> Bool {
+        return byte >= 0x30 && byte <= 0x39
+    }
+
+    // Any byte of a character past ASCII is of a name.
+    static fn isWord(_ byte: U8) -> Bool {
+        return isDigit(byte) || byte == 0x5F || byte >= 0x80 || (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A
+    }
+}

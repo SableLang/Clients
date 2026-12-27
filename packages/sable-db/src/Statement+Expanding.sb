@@ -1,0 +1,36 @@
+module Db
+
+import Sable.Data
+
+extension Statement {
+    /// SQL whose placeholders may each stand for a list, as `IN` needs: one
+    /// with several values becomes as many, separated by commas, and one with
+    /// a single value stays one. Dapper's list parameters.
+    ///
+    /// The placeholders are `$1`, `$2` and so on, numbered anew, or, in SQL
+    /// without those, `?`, or `?1`, `?2`. What is in a string, a quoted name
+    /// or a comment is none. The values are bound, never written into the
+    /// SQL.
+    ///
+    /// Throws a `DataError` of kind `.Usage` where the placeholders are not
+    /// those of the values, and for an empty list: SQL has none that would be
+    /// right after both `IN` and `NOT IN`, so the program has to say what it
+    /// means.
+    ///
+    /// Each length of a list is a statement of its own to the database, which
+    /// prepares it anew. On PostgreSQL `= ANY($1)` with a `PostgresArray` is
+    /// one statement for all.
+    ///
+    /// ```sable
+    /// import Sable.Data
+    ///
+    /// let found = try! Statement("SELECT * FROM parts WHERE id IN ($1) AND price < $2", expanding: [[.Int(1), .Int(2), .Int(5)], [.Int(100)]])
+    /// assert(found.sql == "SELECT * FROM parts WHERE id IN ($1, $2, $3) AND price < $4")
+    /// assert(found.parameters.count == 4)
+    /// assert((try? Statement("SELECT * FROM parts WHERE id IN ($1)", expanding: [[]])) == none)
+    /// ```
+    public init(_ sql: String, expanding lists: DataValue[][]) throws(DataError) {
+        let (text, values) = try PlaceholderText(sql).expanded(lists)
+        self.init(text, values)
+    }
+}

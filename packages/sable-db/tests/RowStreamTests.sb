@@ -1,0 +1,100 @@
+module RowStreamTests
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+import Sqlite
+
+// Joined rows through Sable.Data: of a script, and of SQLite.
+
+@derive(Serializable, Equatable, Debug)
+struct Customer {
+    var id: Int
+    var name: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Order {
+    var id: Int
+    var total: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Line {
+    var id: Int
+    var part: String
+}
+
+/// Ada has two orders, and one of two lines; Bob's order has none; one order
+/// is nobody's.
+async fn shop() throws -> Connection {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    _ = try await connection.execute(
+        """
+        CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT REFERENCES customers (id), total INT NOT NULL);
+        CREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INT NOT NULL REFERENCES orders (id), part TEXT NOT NULL);
+        INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob');
+        INSERT INTO orders VALUES (10, 1, 5), (11, 1, 6), (12, 2, 7), (13, NULL, 8);
+        INSERT INTO lines VALUES (1, 10, 'bolt'), (2, 11, 'nail'), (3, 10, 'nut');
+        """
+    )
+    return connection
+}
+
+@test
+async fn joinsOnSqlite() throws {
+    let connection = try await shop()
+    let sql = "SELECT o.id, o.total, c.* FROM orders o LEFT JOIN customers c ON c.id = o.customer_id ORDER BY o.id"
+    let orders = try await (try await connection.query(sql)).decode(Order.self, Customer?.self)
+    expect(orders.map { $0.0.id } == [10, 11, 12, 13] && orders.map { $0.1?.name } == ["Ada", "Ada", "Bob", none])
+
+    let three = "SELECT o.id, o.total, c.*, l.id, l.part FROM orders o JOIN customers c ON c.id = o.customer_id JOIN lines l ON l.order_id = o.id ORDER BY l.id"
+    let lines = try await (try await connection.query(three)).decode(Order.self, Customer.self, Line.self)
+    expect(lines.map { "\($0.0.id) \($0.1.name) \($0.2.part)" } == ["10 Ada bolt", "11 Ada nail", "10 Ada nut"])
+
+    let four = "SELECT 1, 2 AS b, 3 AS c, NULL AS d"
+    let one = try await (try await connection.query(four)).decode(Int.self, Int.self, Int.self, Int?.self, splitOn: ["b", "c", "d"])
+    expect(one.count == 1 && one[0].0 == 1 && one[0].1 == 2 && one[0].2 == 3 && one[0].3 == none)
+    await connection.close()
+}
+
+@test
+async fn oneToManyOnSqlite() throws {
+    let connection = try await shop()
+    // By the lines, so that the rows of an order are not together.
+    let sql = "SELECT o.id, o.total, l.id, l.part FROM orders o LEFT JOIN lines l ON l.order_id = o.id ORDER BY l.id IS NULL, l.id, o.id"
+    let orders = try await (try await connection.query(sql)).decodeGroups(Order.self, Line.self, by: { $0.id })
+    expect(orders.map { $0.0.id } == [10, 11, 12, 13])
+    expect(orders.map { $0.1.map { $0.part } } == [["bolt", "nut"], ["nail"], [], []])
+    let nothing = try await (try await connection.query("\(sql) LIMIT 0")).decodeGroups(Order.self, Line.self, by: { $0.id })
+    expect(nothing.isEmpty)
+    await connection.close()
+}
+
+@test
+async fn listsOnSqlite() throws {
+    let connection = try await shop()
+    for sql in ["SELECT id FROM orders WHERE id IN ($1) AND total > $2 ORDER BY id", "SELECT id FROM orders WHERE id IN (?) AND total > ? ORDER BY id"] {
+        let statement = try Statement(sql, expanding: [[.Int(10), .Int(11), .Int(13)], [.Int(5)]])
+        expect(try await connection.query(Int.self, statement) == [11, 13])
+    }
+
+    await connection.close()
+}
+
+@test
+async fn rowsAreClosedWhereTheyCannotBeSplit() throws {
+    let driver = TestDriver()
+    driver.on("SELECT", columns: ["id", "total"], rows: [[.Int(1), .Int(2)], [.Int(3), .Int(4)]])
+    let connection = try await Connection.open(driver, ConnectionString())
+    let error = await expectThrows(DataError.self) { _ = try await (try await connection.query("SELECT")).decode(Int.self, Int.self) }
+    expect(error?.kind == .Usage && !connection.isReading)
+    // An error among them is the caller's.
+    driver.fail("SELECT", DataError(.Other, "lost"), afterRows: 1)
+    let lost = await expectThrows(DataError.self) {
+        _ = try await (try await connection.query("SELECT")).decodeGroups(Int.self, Int.self, by: { $0 }, splitOn: ["total"])
+    }
+    expect(lost?.message == "lost")
+}

@@ -1,0 +1,15 @@
+module Db
+
+// A query layer on Sable.Data, which works with any driver and brings none.
+//
+// Here so far (#29): what Dapper has that Sable.Data has not, a joined row
+// read as several values, the rows of a one-to-many join as parents with
+// their children, and lists as parameters. They extend Sable.Data's own
+// types, so that there is one way to run a statement.
+//
+// Planned in #30 to #37: the typed query builder and its entities, writing,
+// a database's schema and migrations.
+//
+// This file is the module's index and declares nothing: each type has a file
+// of its own, named after it, and what extends a type of Sable.Data is in one
+// named after that and what it adds.

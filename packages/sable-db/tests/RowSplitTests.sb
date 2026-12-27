@@ -1,0 +1,169 @@
+module RowSplitTests
+
+import Db
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+@derive(Serializable, Equatable, Debug)
+struct Order {
+    var id: Int
+    var placedOn: Date?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Customer {
+    var id: Int
+    var fullName: String
+}
+
+@derive(Serializable, Equatable, Debug)
+enum Size {
+    Small
+    Large
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Everything {
+    var whole: Int
+    var part: F64
+    var price: Decimal
+    var size: Size
+    var image: U8[]
+    var count: U32
+    var note: String?
+}
+
+fn row(_ names: String[], _ values: DataValue[]) -> Row {
+    return Row(names.map { Column($0) }, values)
+}
+
+@test
+fn eachValueReadsItsOwnColumns() throws {
+    let joined = row(["id", "placed_on", "id", "full_name", "id", "full_name"], [.Int(7), .Null, .Int(1), .Text("Ada"), .Int(2), .Text("Bob")])
+    let (order, first, second) = try joined.decode(Order.self, Customer.self, Customer.self)
+    expect(order == Order { id: 7, placedOn: none })
+    expect(first == Customer { id: 1, fullName: "Ada" } && second == Customer { id: 2, fullName: "Bob" })
+    // Of several columns of a name in one value, the last, as in a Row.
+    let (_, last) = try row(["id", "id", "full_name", "FullName"], [.Int(1), .Int(2), .Text("x"), .Text("y")]).decode(Int.self, Customer.self)
+    expect(last.fullName == "y")
+}
+
+@test
+fn anOptionalIsNoneWhereAllIsNull() throws {
+    let names = ["id", "id", "full_name", "id"]
+    let (_, customer, order) = try row(names, [.Int(1), .Null, .Null, .Null]).decode(Int.self, Customer?.self, Order?.self)
+    expect(customer == none && order == none)
+    // Not where some of it is there: that is an error of the data.
+    let error = expectThrows(DataError.self) {
+        _ = try row(names, [.Int(1), .Null, .Text("Ada"), .Int(1)]).decode(Int.self, Customer?.self, Order?.self)
+    }
+    expect(error?.kind == .Data && error?.message.contains("$2.id") == true, "\(error:?)")
+    // And not for a value that is not optional.
+    expect((expectThrows(DataError.self) { _ = try row(["id", "id"], [.Int(1), .Null]).decode(Int.self, Int.self) })?.kind == .Data)
+}
+
+@test
+fn valuesOfOneColumnAreScalars() throws {
+    let values = try row(["a", "id", "ID", "Id"], [.Text("x"), .Int(1), .Null, .Bytes([1, 2])]).decode(String.self, Int.self, Int?.self, U8[].self)
+    expect(values.0 == "x" && values.1 == 1 && values.2 == none && values.3 == [1, 2])
+    let (size, date) = try row(["size", "day"], [.Text("Large"), .Text("2026-12-27")]).decode(Size.self, Date.self, splitOn: ["day"])
+    expect(size == .Large && "\(date)" == "2026-12-27")
+}
+
+@test
+fn everyKindOfColumnIsRead() throws {
+    let names = ["n", "whole", "part", "price", "size", "image", "count", "note"]
+    let values: DataValue[] = [.Int(0), .Int(-1), .Float(0.5), .Decimal(Decimal(1999, scale: 2)), .Text("Small"), .Bytes([9]), .Int(3), .Null]
+    let (_, all) = try row(names, values).decode(Int.self, Everything.self, splitOn: ["whole"])
+    expect(all == Everything { whole: -1, part: 0.5, price: Decimal(1999, scale: 2), size: .Small, image: [9], count: 3, note: none })
+    // And of several columns, as a sequence and as a map.
+    let (_, numbers) = try row(["n", "a", "b"], [.Int(0), .Int(1), .Int(2)]).decode(Int.self, Int[].self, splitOn: ["a"])
+    expect(numbers == [1, 2])
+    let (_, map) = try row(["n", "a", "b"], [.Int(0), .Int(1), .Int(2)]).decode(Int.self, Dictionary<String, Int>.self, splitOn: ["a"])
+    expect(map == ["a": 1, "b": 2])
+}
+
+@test
+fn whatIsWrongIsSaidWithItsPlace() {
+    let joined = row(["id", "id", "full_name"], [.Int(1), .Int(2), .Int(3)])
+    for (reason, work) in [
+        ("$2.fullName: expected a string, found an integer", { () throws in _ = try joined.decode(Int.self, Customer.self) }),
+        ("$2.placedOn: expected a string", { () throws in _ = try row(["id", "id", "placed_on"], [.Int(1), .Int(2), .Bytes([])]).decode(Int.self, Order.self) }),
+        ("$2: expected an integer, found 2 columns", { () throws in _ = try joined.decode(Int.self, Int.self) }),
+        ("$2: expected a Bool, found 2 columns", { () throws in _ = try joined.decode(Int.self, Bool.self) }),
+        ("$2.fullName", { () throws in _ = try row(["id", "id", "x"], [.Int(1), .Int(2), .Int(3)]).decode(Int.self, Customer.self) }),
+    ] {
+        let error = expectThrows(DataError.self) { try work() }
+        expect(error?.kind == .Data && error?.message.contains(reason) == true, "\(reason): \(error:?)")
+    }
+}
+
+@test
+fn columnsToSplitOnAreFound() throws {
+    let names = ["id", "OrderId", "customer_id", "x"]
+    let joined = row(names, [.Int(1), .Int(2), .Int(3), .Int(4)])
+    let (_, order, customer) = try joined.decode(Int.self, Int.self, Int[].self, splitOn: ["order_id", "customerId"])
+    expect(order == 2 && customer == [3, 4])
+    // The name as it is written comes before another that is like it.
+    let (first, second) = try row(["n", "ID", "id"], [.Int(1), .Int(2), .Int(3)]).decode(Int[].self, Int.self)
+    expect(first == [1, 2] && second == 3)
+    for wrong in [["none"], ["id"], [] as String[], ["order_id", "x"]] {
+        expect((expectThrows(DataError.self) { _ = try joined.decode(Int.self, Int.self, splitOn: wrong) })?.kind == .Usage)
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Address {
+    var street: String
+    var town: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Shop {
+    var id: Int
+
+    @serialize(flatten)
+    var address: Address
+
+    var isOpen: Bool
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Tag {
+    var name: String
+}
+
+/// A value alone reads as the same columns do in a row of their own.
+@test
+fn aValueReadsAsARowOfItsOwn() throws {
+    fn same<T: Serializable & Equatable>(_ type: T.Type, _ names: String[], _ values: DataValue[]) throws {
+        let alone = try? row(names, values).decode(type)
+        var allNames = ["first"]
+        allNames.append(contentsOf: names)
+        var allValues: DataValue[] = [.Int(0)]
+        allValues.append(contentsOf: values)
+        let (_, part) = (try? row(allNames, allValues).decode(Int.self, T?.self, splitOn: [names[0]])) ?? (0, none)
+        expect(alone == part, "\(names)")
+    }
+
+    let shop: DataValue[] = [.Int(1), .Text("High Street"), .Null, .Bool(true)]
+    try same(Shop.self, ["id", "street", "town", "is_open"], shop)
+    try same(Shop.self, ["ID", "STREET", "TOWN", "IsOpen"], shop)
+    try same(Shop.self, ["id", "town", "is_open"], [.Int(1), .Null, .Bool(true)])
+    try same(Dictionary<String, String>.self, ["a", "b"], [.Text("x"), .Text("y")])
+    try same(Tag.self, ["name"], [.Text("new")])
+    try same(Tag.self, ["other"], [.Text("new")])
+    try same(Dictionary<String, Int>.self, ["a"], [.Int(1)])
+    try same(Int[].self, ["a"], [.Int(1)])
+    try same(U64.self, ["a"], [.Int(5)])
+    try same(U64.self, ["a"], [.Int(-5)])
+    try same(Bool.self, ["a"], [.Int(2)])
+    try same(Size.self, ["a"], [.Text("Medium")])
+    try same(F64.self, ["a"], [.Decimal(Decimal(15, scale: 1))])
+    try same(Decimal.self, ["a"], [.Int(3)])
+    try same(U8[].self, ["a", "b"], [.Int(1), .Int(2)])
+    try same(U8[].self, ["a", "b"], [.Bytes([1]), .Int(2)])
+}

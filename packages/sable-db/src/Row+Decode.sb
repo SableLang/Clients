@@ -1,0 +1,61 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+extension Row {
+    /// A joined row read as two values: the first from the columns before
+    /// the one that is split on, the second from it and those after it.
+    /// Dapper's `splitOn`. Each reads its own columns only, so both sides
+    /// may have an `id` or a `name`.
+    ///
+    /// An optional is none where all of its columns are NULL, as the side of
+    /// an outer join that has no row is.
+    ///
+    /// The names are matched as `Row` matches a field's. For the rows of a
+    /// statement, `RowStream.decode` finds the columns once.
+    ///
+    /// ```sable
+    /// import Sable.Data
+    ///
+    /// @derive(Serializable)
+    /// struct Order {
+    ///     var id: Int
+    ///     var total: Int
+    /// }
+    ///
+    /// @derive(Serializable)
+    /// struct Customer {
+    ///     var id: Int
+    ///     var name: String
+    /// }
+    ///
+    /// let columns = [Column("id"), Column("total"), Column("id"), Column("name")]
+    /// let (order, customer) = try! Row(columns, [.Int(7), .Int(100), .Int(1), .Text("Ada")]).decode(Order.self, Customer?.self)
+    /// assert(order.id == 7 && customer?.name == "Ada")
+    /// let (_, nobody) = try! Row(columns, [.Int(8), .Int(50), .Null, .Null]).decode(Order.self, Customer?.self)
+    /// assert(nobody == none)
+    /// ```
+    public fn decode<A: Serializable, B: Serializable>(_ a: A.Type, _ b: B.Type, splitOn names: String[] = ["id"]) throws(DataError) -> (A, B) {
+        let split = try RowSplit(columns, into: 2, on: names)
+        return (try split.decode(a, self, 0), try split.decode(b, self, 1))
+    }
+
+    /// A joined row read as three values, split on one name for the second
+    /// and the third, or on a name for each.
+    public fn decode<A: Serializable, B: Serializable, C: Serializable>(
+        _ a: A.Type, _ b: B.Type, _ c: C.Type, splitOn names: String[] = ["id"]
+    ) throws(DataError) -> (A, B, C) {
+        let split = try RowSplit(columns, into: 3, on: names)
+        return (try split.decode(a, self, 0), try split.decode(b, self, 1), try split.decode(c, self, 2))
+    }
+
+    /// A joined row read as four values, split on one name for all after the
+    /// first, or on a name for each.
+    public fn decode<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(
+        _ a: A.Type, _ b: B.Type, _ c: C.Type, _ d: D.Type, splitOn names: String[] = ["id"]
+    ) throws(DataError) -> (A, B, C, D) {
+        let split = try RowSplit(columns, into: 4, on: names)
+        return (try split.decode(a, self, 0), try split.decode(b, self, 1), try split.decode(c, self, 2), try split.decode(d, self, 3))
+    }
+}

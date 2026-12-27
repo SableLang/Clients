@@ -1,0 +1,260 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The decoder of one value of a joined row: Sable.Data's `RowDecoder`, which
+// reads the values, held to that value's columns. The value is a row of its
+// own: null where all of its columns are, and a scalar where it has one.
+final class PartDecoder: Decoder {
+    let inner: RowDecoder
+    let row: Row
+    let split: RowSplit
+
+    // Which of the row's values it is of.
+    let place: Int
+
+    // The column's place in the row, -1 for the value itself, or -2 for one
+    // that is not there.
+    let column: Int
+    let key: String?
+    let excluded: String[]
+
+    /// A decoder of the row's value of that place.
+    convenience init(_ inner: RowDecoder, _ row: Row, _ split: RowSplit, _ place: Int) {
+        // A value of one column is read as that column.
+        let start = split.starts[place]
+        let isOne = split.starts[place + 1] == start + 1
+        self.init(isOne ? inner.element(start) : inner, row, split, place, column: -1, key: none, excluded: [])
+    }
+
+    init(_ inner: RowDecoder, _ row: Row, _ split: RowSplit, _ place: Int, column: Int, key: String?, excluded: String[]) {
+        self.inner = inner
+        self.row = row
+        self.split = split
+        self.place = place
+        self.column = column
+        self.key = key
+        self.excluded = excluded
+    }
+
+    var start: Int => split.starts[place]
+    var end: Int => split.starts[place + 1]
+    var isScalar: Bool => column >= 0 || (column == -1 && end - start == 1)
+
+    // The column at that place of the row. Of a value of one column the inner
+    // decoder is that column's already.
+    fn at(_ i: Int, _ key: String?) -> PartDecoder {
+        return PartDecoder(isScalar ? inner : inner.element(i), row, split, place, column: i, key: key, excluded: [])
+    }
+
+    fn missing(_ key: String?) -> PartDecoder {
+        return PartDecoder(inner.element(-1), row, split, place, column: -2, key: key, excluded: [])
+    }
+
+    // The value's column a key names: the last, as `Row` has it, by the name
+    // as it is written, or else folded.
+    fn index(of key: String) -> Int? {
+        if column != -1 || excluded.contains(key) {
+            return none
+        }
+
+        for i in (start..<end).reversed() {
+            if split.columns[i].name == key {
+                return i
+            }
+        }
+
+        let same = folded(key)
+        for i in (start..<end).reversed() {
+            if split.foldedNames[i] == same {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    /// `$2` for the second value, and `$2.name` for a column of it.
+    var path: String {
+        get {
+            if let key = key {
+                return "$\(place + 1).\(key)"
+            }
+
+            return column < 0 ? "$\(place + 1)" : "$\(place + 1)[\(column - start)]"
+        }
+    }
+
+    var isMissing: Bool => column == -2
+
+    var isNull: Bool {
+        get {
+            if column != -1 {
+                return inner.isNull
+            }
+
+            for i in start..<end {
+                if !row.values[i].isNull {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    var kind: DecodedKind => isScalar || isMissing ? inner.kind : .Map
+
+    // An error of the inner decoder says its own path; this says this one's.
+    fn placed(_ error: SerializeError) -> SerializeError {
+        return match error {
+            case .TypeMismatch(_, let expected, let found) => .TypeMismatch(path: path, expected: expected, found: found)
+            case .MissingField(_)                          => .MissingField(path: path)
+            case _                                         => error
+        }
+    }
+
+    fn mismatch(_ expected: String) -> SerializeError {
+        if isMissing {
+            return .MissingField(path: path)
+        }
+
+        if isScalar {
+            return placed(inner.mismatch(expected))
+        }
+
+        return .TypeMismatch(path: path, expected: expected, found: "\(end - start) columns")
+    }
+
+    fn invalid(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: reason)
+    }
+
+    fn unknownCase(_ name: String) -> SerializeError {
+        return .UnknownCase(path: path, name: name)
+    }
+
+    // ---- Values --------------------------------------------------------------
+
+    // What the inner decoder reads of a column, or of a value of one.
+    fn scalar<T>(_ expected: String, _ read: (RowDecoder) throws(SerializeError) -> T) throws(SerializeError) -> T {
+        if !isScalar {
+            throw mismatch(expected)
+        }
+
+        do {
+            return try read(inner)
+        } catch {
+            throw placed(error)
+        }
+    }
+
+    fn decodeBool() throws(SerializeError) -> Bool {
+        return try scalar("a Bool") { try $0.decodeBool() }
+    }
+
+    fn decodeInt() throws(SerializeError) -> Int {
+        return try scalar("an integer") { try $0.decodeInt() }
+    }
+
+    fn decodeUInt() throws(SerializeError) -> U64 {
+        return try scalar("an unsigned integer") { try $0.decodeUInt() }
+    }
+
+    fn decodeFloat() throws(SerializeError) -> F64 {
+        return try scalar("a number") { try $0.decodeFloat() }
+    }
+
+    fn decodeNumberText() throws(SerializeError) -> String {
+        return try scalar("a number") { try $0.decodeNumberText() }
+    }
+
+    fn decodeString() throws(SerializeError) -> String {
+        return try scalar("a string") { try $0.decodeString() }
+    }
+
+    fn decodeBytes() throws(SerializeError) -> U8[] {
+        return try scalar("bytes") { try $0.decodeBytes() }
+    }
+
+    fn caseName() throws(SerializeError) -> String {
+        return try scalar("a case's name") { try $0.caseName() }
+    }
+
+    fn casePayload() -> PartDecoder {
+        return missing(none)
+    }
+
+    // ---- The value's columns -------------------------------------------------
+
+    fn decodeSequence() throws(SerializeError) -> PartDecoder[] {
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        return (start..<end).map { at($0, none) }
+    }
+
+    /// The columns, each decoded; the bytes of a column of them.
+    fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        if isScalar && inner.kind == .Bytes {
+            return try scalar("bytes") { try $0.decodeElements(type) }
+        }
+
+        var all: T[] = []
+        for one in try decodeSequence() {
+            all.append(try T.decode(from: one))
+        }
+
+        return all
+    }
+
+    fn element(_ index: Int) -> PartDecoder {
+        if column == -1 && index >= 0 && index < end - start {
+            return at(start + index, none)
+        }
+
+        return missing(none)
+    }
+
+    fn decodeMap() throws(SerializeError) -> DecodedMember<PartDecoder>[] {
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        var all: DecodedMember<PartDecoder>[] = []
+        for i in start..<end {
+            let name = split.columns[i].name
+            if !excluded.contains(name) {
+                all.append(DecodedMember { key: name, value: at(i, name) })
+            }
+        }
+
+        return all
+    }
+
+    fn beginStruct(_ name: String) throws(SerializeError) {
+        if column != -1 {
+            throw mismatch("a row (\(name))")
+        }
+    }
+
+    fn field(_ key: String) -> PartDecoder {
+        if let i = index(of: key) {
+            return at(i, key)
+        }
+
+        return missing(key)
+    }
+
+    fn hasField(_ key: String) -> Bool {
+        return index(of: key) != none
+    }
+
+    fn excluding(_ keys: String[]) -> PartDecoder {
+        var all = excluded
+        all.append(contentsOf: keys)
+        return PartDecoder(inner, row, split, place, column: column, key: key, excluded: all)
+    }
+}

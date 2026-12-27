@@ -1,0 +1,58 @@
+module PlaceholderTextTests
+
+import Db
+import Sable.Data
+import Sable.Testing
+
+@test(arguments: [
+    ("id IN ($1) AND x = $2", "id IN ($1, $2) AND x = $3"),
+    ("x = $2 AND id IN ($1) OR y = $2", "x = $3 AND id IN ($1, $2) OR y = $3"),
+    ("id IN (?) AND x = ?", "id IN (?, ?) AND x = ?"),
+    ("id IN (?1) AND x = ?2", "id IN (?1, ?2) AND x = ?3"),
+    // PostgreSQL's own '?', where the placeholders are $1.
+    ("tags ? 'a' AND id IN ($1) AND x = $2", "tags ? 'a' AND id IN ($1, $2) AND x = $3"),
+    // None of these is a placeholder.
+    ("'$1 it''s ?' \"$1\"\"?\" `?$1` $1 $2", "'$1 it''s ?' \"$1\"\"?\" `?$1` $1, $2 $3"),
+    ("-- $1 ?\n$1 /* $2 ? */ $2 -- ?", "-- $1 ?\n$1, $2 /* $2 ? */ $3 -- ?"),
+    ("$$ $1 $$ $1 $tag$ $2 $$ $tag$ $2", "$$ $1 $$ $1, $2 $tag$ $2 $$ $tag$ $3"),
+    ("E'\\' $1' e'\\\\' $1 $2", "E'\\' $1' e'\\\\' $1, $2 $3"),
+    ("a$1 é$1 $1 $2", "a$1 é$1 $1, $2 $3"),
+    ("$1 = $2 - $ 'open $1", "$1, $2 = $3 - $ 'open $1"),
+    ("? ? /* open ?", "?, ? ? /* open ?"),
+    ("? ? $$ open ?", "?, ? ? $$ open ?"),
+    ("? ?", "?, ? ?"),
+])
+fn eachPlaceholderBecomesItsValues(_ sql: String, _ expected: String) throws {
+    let statement = try Statement(sql, expanding: [[.Int(1), .Int(2)], [.Text("x")]])
+    expect(statement.sql == expected)
+    expect(statement == Statement(expected, [.Int(1), .Int(2), .Text("x")]))
+}
+
+@test(arguments: [
+    ("? ? ?", "3 placeholders"),
+    ("?", "1 placeholders"),
+    ("$1", "no placeholder $2"),
+    ("$1 $2 $3", "placeholder $3"),
+    ("$0 $1 $2", "both"),
+    ("$1 $2 $99999999999999999999999", "placeholder $"),
+    ("? ?2", "both"),
+    ("?1", "no placeholder ?2"),
+    ("SELECT 1", "0 placeholders"),
+])
+fn placeholdersThatAreNotTheValuesAreRefused(_ sql: String, _ reason: String) {
+    let error = expectThrows(DataError.self) { _ = try Statement(sql, expanding: [[.Int(1)], [.Text("secret")]]) }
+    expect(error?.kind == .Usage && error?.message.contains(reason) == true, "\(error:?)")
+    expect(error?.message.contains("secret") == false)
+}
+
+@test
+fn anEmptyListIsRefused() {
+    let error = expectThrows(DataError.self) { _ = try Statement("id IN ($1) AND x IN ($2)", expanding: [[.Int(1)], []]) }
+    expect(error?.kind == .Usage && error?.message.contains("list 2 is empty") == true)
+}
+
+@test
+fn sqlWithoutPlaceholdersStays() throws {
+    expect(try Statement("SELECT '?'", expanding: []) == Statement("SELECT '?'"))
+    expect(try Statement("", expanding: []) == Statement(""))
+}

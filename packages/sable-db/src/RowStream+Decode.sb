@@ -1,0 +1,137 @@
+module Db
+
+import Sable.Collections
+import Sable.Data
+import Sable.Serialize
+
+extension RowStream {
+    /// Every row left, each read as two values: `Row.decode`'s.
+    ///
+    /// ```sable
+    /// import Sable.Data
+    ///
+    /// @derive(Serializable)
+    /// struct Order {
+    ///     var id: Int
+    /// }
+    ///
+    /// @derive(Serializable)
+    /// struct Customer {
+    ///     var customerId: Int
+    ///     var name: String
+    /// }
+    ///
+    /// let sql = "SELECT o.id, c.customer_id, c.name FROM orders o LEFT JOIN customers c USING (customer_id)"
+    /// let driver = TestDriver()
+    /// driver.on(sql, columns: ["id", "customer_id", "name"], rows: [[.Int(7), .Int(1), .Text("Ada")], [.Int(8), .Null, .Null]])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let orders = try! await (try! await connection.query(sql)).decode(Order.self, Customer?.self, splitOn: ["customer_id"])
+    /// assert(orders.count == 2 && orders[0].1?.name == "Ada" && orders[1].1 == none)
+    /// ```
+    public async fn decode<A: Serializable, B: Serializable>(_ a: A.Type, _ b: B.Type, splitOn names: String[] = ["id"]) throws -> (A, B)[] {
+        let split = try await split(into: 2, on: names)
+        var all: (A, B)[] = []
+        while let row = try await next() {
+            all.append((try split.decode(a, row, 0), try split.decode(b, row, 1)))
+        }
+
+        return all
+    }
+
+    /// Every row left, each read as three values: `Row.decode`'s.
+    public async fn decode<A: Serializable, B: Serializable, C: Serializable>(
+        _ a: A.Type, _ b: B.Type, _ c: C.Type, splitOn names: String[] = ["id"]
+    ) throws -> (A, B, C)[] {
+        let split = try await split(into: 3, on: names)
+        var all: (A, B, C)[] = []
+        while let row = try await next() {
+            all.append((try split.decode(a, row, 0), try split.decode(b, row, 1), try split.decode(c, row, 2)))
+        }
+
+        return all
+    }
+
+    /// Every row left, each read as four values: `Row.decode`'s.
+    public async fn decode<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(
+        _ a: A.Type, _ b: B.Type, _ c: C.Type, _ d: D.Type, splitOn names: String[] = ["id"]
+    ) throws -> (A, B, C, D)[] {
+        let split = try await split(into: 4, on: names)
+        var all: (A, B, C, D)[] = []
+        while let row = try await next() {
+            all.append((try split.decode(a, row, 0), try split.decode(b, row, 1), try split.decode(c, row, 2), try split.decode(d, row, 3)))
+        }
+
+        return all
+    }
+
+    /// Every row left of a one-to-many join: each parent once, with its
+    /// children. A parent is known by its key. Parents are in the order of
+    /// their first rows, and children in that of theirs, so the rows of one
+    /// parent need not be together. A parent of an outer join without any
+    /// child has none.
+    ///
+    /// The parent is read from its first row.
+    ///
+    /// ```sable
+    /// import Sable.Data
+    ///
+    /// @derive(Serializable)
+    /// struct Order {
+    ///     var id: Int
+    /// }
+    ///
+    /// @derive(Serializable)
+    /// struct Line {
+    ///     var id: Int
+    ///     var part: String
+    /// }
+    ///
+    /// let sql = "SELECT o.id, l.id, l.part FROM orders o LEFT JOIN lines l ON l.order_id = o.id"
+    /// let driver = TestDriver()
+    /// driver.on(sql, columns: ["id", "id", "part"], rows: [
+    ///     [.Int(7), .Int(1), .Text("bolt")], [.Int(7), .Int(2), .Text("nut")], [.Int(8), .Null, .Null],
+    /// ])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let orders = try! await (try! await connection.query(sql)).decodeGroups(Order.self, Line.self, by: { $0.id })
+    /// assert(orders.count == 2 && orders[0].1.map { $0.part } == ["bolt", "nut"] && orders[1].1.isEmpty)
+    /// ```
+    public async fn decodeGroups<Parent: Serializable, Child: Serializable, Key: Hashable>(
+        _ parent: Parent.Type, _ child: Child.Type, by key: (Parent) -> Key, splitOn names: String[] = ["id"]
+    ) throws -> (Parent, Child[])[] {
+        let split = try await split(into: 2, on: names)
+        var places: Dictionary<Key, Int> = [:]
+        var parents: Parent[] = []
+        var children: Child[][] = []
+        while let row = try await next() {
+            let read = try split.decode(parent, row, 0)
+            let its = key(read)
+            let place = places[its] ?? parents.count
+            if place == parents.count {
+                places[its] = place
+                parents.append(read)
+                children.append([])
+            }
+
+            if let one = try split.decode(Child?.self, row, 1) {
+                children[place].append(one)
+            }
+        }
+
+        var all: (Parent, Child[])[] = []
+        for i in 0..<parents.count {
+            all.append((parents[i], children[i]))
+        }
+
+        return all
+    }
+
+    // Where its rows are split; closed if they cannot be.
+    async fn split(into count: Int, on names: String[]) throws -> RowSplit {
+        do {
+            return try RowSplit(columns, into: count, on: names)
+        } catch {
+            try await close()
+            throw error
+        }
+    }
+}

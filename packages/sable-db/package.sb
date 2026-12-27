@@ -1,0 +1,25 @@
+import Sable.Build
+
+// The drivers are for the tests alone: a program brings its own.
+// `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-db",
+    version: "0.1.0",
+    edition: 2027,
+    description: "A query layer on Sable.Data, for any of its drivers.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["database", "sql", "query", "mapping"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+    ],
+    modules: [
+        .core("Db"),
+    ],
+    dependencies: [],
+    devDependencies: [
+        .path("sable-sqlite", "../sable-sqlite"),
+    ],
+}

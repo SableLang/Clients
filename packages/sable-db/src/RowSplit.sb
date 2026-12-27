@@ -1,0 +1,70 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// Where the columns of a joined row are split into its values: the first of
+// each value's columns, and the end. Worked out once for the rows of a
+// statement.
+@immutable
+final class RowSplit {
+    let columns: Column[]
+    let foldedNames: String[]
+    let starts: Int[]
+
+    /// The columns split into so many values, each after the first starting
+    /// at the next column of its name; one name is every value's.
+    init(_ columns: Column[], into count: Int, on names: String[]) throws(DataError) {
+        if names.count != 1 && names.count != count - 1 {
+            throw DataError(.Usage, "\(count) values are split on one name, or on \(count - 1), and not on \(names.count)")
+        }
+
+        var starts = [0]
+        for i in 1..<count {
+            let name = names.count == 1 ? names[0] : names[i - 1]
+            guard let start = Self.next(name, in: columns, after: starts[i - 1]) else {
+                throw DataError(.Usage, "there is no column '\(name)' after column \(starts[i - 1]) for value \(i + 1) of \(count) to start at")
+            }
+
+            starts.append(start)
+        }
+
+        starts.append(columns.count)
+        self.columns = columns
+        foldedNames = columns.map { folded($0.name) }
+        self.starts = starts
+    }
+
+    // The next column of the name: as it is written, or else as `folded`.
+    static fn next(_ name: String, in columns: Column[], after start: Int) -> Int? {
+        for i in (start + 1)..<columns.count {
+            if columns[i].name == name {
+                return i
+            }
+        }
+
+        let same = folded(name)
+        for i in (start + 1)..<columns.count {
+            if folded(columns[i].name) == same {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    /// The value of that place, read from its columns.
+    fn decode<T: Serializable>(_ type: T.Type, _ row: Row, _ place: Int) throws(DataError) -> T {
+        do {
+            return try T.decode(from: PartDecoder(RowDecoder(row), row, self, place))
+        } catch {
+            throw DataError(.Data, error.description())
+        }
+    }
+}
+
+// A name whatever its case and without its underscores, as `Row` matches
+// a field `createdAt` with a column `created_at`.
+fn folded(_ name: String) -> String {
+    return name.lowercased().replacing("_", with: "")
+}
