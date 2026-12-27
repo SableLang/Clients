@@ -1,0 +1,57 @@
+module BuildSqlite
+
+import Sable.IO
+import Sable.Process
+
+// Compiles the copy of SQLite in c/, or with the 'system' feature links the
+// machine's own (#18). For the machine that builds: a build for another needs
+// its C compiler and headers, which this does not look for.
+fn main() {
+    let system = Environment.variable("SABLE_TARGET_OS") ?? ""
+    let isWindows = system.lowercased() == "windows"
+    if (Environment.variable("SABLE_FEATURES") ?? "").split(separator: ',').contains(where: { $0 == "system" }) {
+        print("sable:link-lib=\(isWindows ? "winsqlite3" : "sqlite3")")
+        return
+    }
+
+    let folder = Environment.variable("OUT_DIR")!
+    let object = "\(folder)/sqlite3.o"
+    let archive = isWindows ? "\(folder)/sable_sqlite3.lib" : "\(folder)/libsable_sqlite3.a"
+    var arguments = ["-c", "-O2", "-w"]
+    for option in [
+        // One thread at a time uses a connection, which the driver sees to.
+        "SQLITE_THREADSAFE=2",
+        "SQLITE_ENABLE_FTS5",
+        "SQLITE_ENABLE_RTREE",
+        "SQLITE_ENABLE_MATH_FUNCTIONS",
+        "SQLITE_DEFAULT_MEMSTATUS=0",
+    ] {
+        arguments.append("-D\(option)")
+    }
+
+    if !isWindows {
+        arguments.append("-fPIC")
+    }
+
+    arguments.append(contentsOf: ["c/sqlite3.c", "-o", object])
+    run("clang", arguments)
+    run(isWindows ? "llvm-ar" : "ar", ["rcs", archive, object])
+    print("sable:link-lib=sable_sqlite3")
+    if system.lowercased() == "linux" {
+        print("sable:link-lib=m")
+    }
+
+    print("sable:link-search=\(folder)")
+    print("sable:rerun-if-changed=c/sqlite3.c")
+}
+
+fn run(_ program: String, _ arguments: String[]) {
+    do {
+        let done = try Process.run(program, arguments)
+        if !done.succeeded {
+            fatalError("\(program) failed (\(done.status)): \(done.errors)")
+        }
+    } catch {
+        fatalError("\(program), which compiles SQLite, could not be run: \(error). Install LLVM's clang, or use the 'system' feature")
+    }
+}

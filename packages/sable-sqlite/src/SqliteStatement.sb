@@ -1,0 +1,21 @@
+module Sqlite
+
+import Sable.Data
+
+/// A statement kept compiled for as long as the program has it.
+final class SqliteStatement: DriverStatement {
+    let connection: SqliteConnection
+    let statement: CompiledStatement
+
+    init(_ connection: SqliteConnection, _ statement: CompiledStatement) {
+        self.connection = connection
+        self.statement = statement
+    }
+
+    async fn execute(_ parameters: Parameter[]) throws -> any DriverResult {
+        return try await connection.start(sql: none, statement, parameters)
+    }
+
+    /// Does nothing: the statement goes with this.
+    async fn close() { }
+}

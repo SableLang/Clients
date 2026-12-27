@@ -11,9 +11,9 @@ only that one. No client wraps a C library but SQLite's, as SQLite is one.
 ## Status
 
 What the clients share is written: the wire layer, SASL and the test support.
-PostgreSQL's driver runs statements and transactions, with exact values. Every
-other client is still planned: its package is empty. None is published
-(`publish: false` in each `package.sb`).
+PostgreSQL's driver runs statements and transactions, with exact values, and so
+does SQLite's. Every other client is still planned: its package is empty. None
+is published (`publish: false` in each `package.sb`).
 [#1](https://github.com/SableLang/Clients/issues/1) tracks the work client by
 client, in the order it has to happen.
 
@@ -22,7 +22,7 @@ client, in the order it has to happen.
 | Package | Module | What it is | State | Issues |
 |---|---|---|---|---|
 | `sable-postgres` | `Postgres` | PostgreSQL, the reference driver for `Sable.Data` | the driver works: exact values, prepared statements, batches in one round trip | [#10](https://github.com/SableLang/Clients/issues/10)–[#17](https://github.com/SableLang/Clients/issues/17) |
-| `sable-sqlite` | `Sqlite` | SQLite, for `Sable.Data` | planned | [#18](https://github.com/SableLang/Clients/issues/18)–[#21](https://github.com/SableLang/Clients/issues/21) |
+| `sable-sqlite` | `Sqlite` | SQLite, for `Sable.Data` | the driver works: files and memory, transactions, cancelling | [#18](https://github.com/SableLang/Clients/issues/18)–[#21](https://github.com/SableLang/Clients/issues/21) |
 | `sable-mysql` | `MySql` | MySQL and MariaDB, for `Sable.Data` | planned | [#22](https://github.com/SableLang/Clients/issues/22)–[#24](https://github.com/SableLang/Clients/issues/24) |
 | `sable-sqlserver` | `SqlServer` | SQL Server, for `Sable.Data` | planned | [#25](https://github.com/SableLang/Clients/issues/25)–[#28](https://github.com/SableLang/Clients/issues/28) |
 | `sable-redis` | `Redis` | Redis and Valkey | planned | [#39](https://github.com/SableLang/Clients/issues/39)–[#45](https://github.com/SableLang/Clients/issues/45), [#47](https://github.com/SableLang/Clients/issues/47) |
@@ -69,6 +69,18 @@ resets a session before it lends a connection again, and PgBouncer would give
 that to any session it has free.
 
 Tested with PgBouncer 1.25, with the setting at 100 and at 0.
+
+## How SQLite is linked
+
+`sable-sqlite` has SQLite's source in it (3.55.0, with FTS5, R*Tree and JSON)
+and compiles it, which needs `clang` on the machine that builds, and `ar`, or
+`llvm-ar` on Windows. With the feature `system` it links the machine's own
+instead: `libsqlite3`, or `winsqlite3` on Windows, from 3.37 on.
+
+The bundled copy is tested on Linux, macOS and Windows; `system` was tested on
+macOS alone. Building for another system than the one that builds, a phone's
+say, is not provided for yet
+([#18](https://github.com/SableLang/Clients/issues/18)).
 
 ## Building
 

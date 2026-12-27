@@ -4,8 +4,15 @@ module Sqlite
 // a server, so this is the one package here that calls C. It is a package of
 // its own so that no other client brings that library.
 //
-// Planned in #18 to #21; how the library is linked is decided in #18.
-// Microsoft.Data.Sqlite is the .NET counterpart.
+// Here so far: SQLite itself, built from the source in c/ or, with the
+// 'system' feature, the machine's (#18); and the driver over it (#19). Own
+// functions, collations, backup and blobs are planned (#20).
+// Microsoft.Data.Sqlite is the .NET counterpart, whose connection string keys
+// and stored forms these are where there was no reason to differ.
+//
+// What goes by the C API is in SqliteDatabase and CompiledStatement, whose
+// calls block and are made on threads kept for that. The rest is of
+// Sable.Data's protocols.
 //
 // This file is the module's index and declares nothing: each type has a file
-// of its own, named after it.
+// of its own, named after it, and the C functions are declared in Bindings.sb.

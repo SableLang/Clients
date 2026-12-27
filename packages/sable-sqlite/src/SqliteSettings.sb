@@ -1,0 +1,214 @@
+module Sqlite
+
+import Sable.Data
+import Sable.Text
+import Sable.Time
+
+/// Which database is opened, and how: what a connection string says, with
+/// the keys of Microsoft.Data.Sqlite where it has them.
+///
+/// | Key | What it is |
+/// |---|---|
+/// | `Data Source`, `Filename` | the file, or `:memory:` |
+/// | `Mode` | `ReadWriteCreate`, `ReadWrite`, `ReadOnly` or `Memory` |
+/// | `Cache` | `Shared`: the connections in memory of one name have one database |
+/// | `Busy Timeout` | how long another's lock is waited for, in milliseconds: 30000 |
+/// | `Transaction Mode` | `Deferred`, `Immediate` or `Exclusive`: `Immediate` |
+/// | `Journal Mode` | `Wal`, `Delete`, `Truncate`, `Persist`, `Memory` or `Off`: the file's own |
+/// | `Synchronous` | `Off`, `Normal`, `Full` or `Extra`: SQLite's default |
+/// | `Foreign Keys` | whether foreign keys are held to: `True` |
+/// | `Recursive Triggers` | whether triggers set off themselves: `False` |
+/// | `Max Auto Prepare` | how many statements a connection keeps prepared: 100 |
+///
+/// ```sable
+/// let settings = try! SqliteSettings.parse("Data Source=parts.db;Journal Mode=Wal;Busy Timeout=500")
+/// assert(settings.path == "parts.db" && settings.journalMode == "WAL")
+/// assert(settings.busyTimeout == .milliseconds(500) && settings.enforcesForeignKeys)
+/// ```
+@derive(Equatable, Debug)
+public struct SqliteSettings: Sendable {
+    /// The file, or the name of a database in memory.
+    public var path: String
+    public var mode: SqliteMode = .ReadWriteCreate
+
+    /// Whether the connections of the program to a database in memory of this
+    /// name have the same one, which is there as long as one of them is: with
+    /// a pool alone, which closes those not used for long, say
+    /// `Minimum Pool Size=1`.
+    public var isShared: Bool = false
+
+    /// How long a statement waits for a lock another connection has, before
+    /// it fails with a `DataError` of the kind `.Conflict`. Zero fails at once.
+    public var busyTimeout: Duration = .seconds(30)
+    public var locking: SqliteLocking = .Immediate
+
+    /// SQLite's name of a journal mode, `WAL` say, that the file is changed
+    /// to; none leaves it.
+    public var journalMode: String? = none
+
+    /// SQLite's name of how often it has the disk write out; none for its
+    /// default, `FULL`.
+    public var synchronous: String? = none
+
+    /// SQLite itself holds to foreign keys only where it is told to.
+    public var enforcesForeignKeys: Bool = true
+    public var hasRecursiveTriggers: Bool = false
+
+    /// How many statements a connection keeps prepared; zero keeps none.
+    public var maximumPreparedStatements: Int = 100
+
+    public init(path: String) {
+        self.path = path
+        if path == ":memory:" {
+            mode = .Memory
+        }
+    }
+
+    /// The settings of a connection string.
+    public static fn parse(_ text: String) throws(DataError) -> SqliteSettings {
+        guard let settings = try? ConnectionString.parse(text) else {
+            throw DataError(.Usage, "the connection string is not of the form 'key=value;key=value'; a value with a ';' is to be quoted")
+        }
+
+        return try SqliteSettings(settings)
+    }
+
+    /// The settings the connection string's keys give, those of
+    /// `PoolOptions` left to it.
+    public init(_ settings: ConnectionString) throws(DataError) {
+        guard let path = settings.first(of: ["Data Source", "DataSource", "Filename"]), !path.isEmpty else {
+            throw DataError(.Usage, "the connection string has no Data Source")
+        }
+
+        self.init(path: path)
+        for key in settings.keys {
+            let value = settings[key]!
+            match SqliteSettings.plain(key) {
+                case "datasource"             => { }
+                case "filename"               => { }
+                case "maximumpoolsize"        => { }
+                case "maxpoolsize"            => { }
+                case "minimumpoolsize"        => { }
+                case "minpoolsize"            => { }
+                case "connectionidlelifetime" => { }
+                case "connectionlifetime"     => { }
+                case "loadbalancetimeout"     => { }
+                case "timeout"                => { }
+                case "connecttimeout"         => { }
+                case "connectiontimeout"      => { }
+                case "validateconnection"     => { }
+                case "pooling"                => { }
+                case "mode" => {
+                    mode = match SqliteSettings.plain(value) {
+                        case "readwritecreate" => path == ":memory:" ? .Memory : .ReadWriteCreate
+                        case "readwrite"       => .ReadWrite
+                        case "readonly"        => .ReadOnly
+                        case "memory"          => .Memory
+                        default                => throw DataError(.Usage, "Mode is ReadWriteCreate, ReadWrite, ReadOnly or Memory")
+                    }
+                }
+                case "cache" => {
+                    isShared = match SqliteSettings.plain(value) {
+                        case "shared"  => true
+                        case "private" => false
+                        case "default" => false
+                        default        => throw DataError(.Usage, "Cache is Shared, Private or Default")
+                    }
+                }
+                case "busytimeout" => busyTimeout = .milliseconds(try SqliteSettings.whole(value, "Busy Timeout", 0...86_400_000))
+                case "transactionmode" => {
+                    locking = match SqliteSettings.plain(value) {
+                        case "deferred"  => .Deferred
+                        case "immediate" => .Immediate
+                        case "exclusive" => .Exclusive
+                        default          => throw DataError(.Usage, "Transaction Mode is Deferred, Immediate or Exclusive")
+                    }
+                }
+                case "journalmode"       => journalMode = try SqliteSettings.one(of: ["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"], value, "Journal Mode")
+                case "synchronous"       => synchronous = try SqliteSettings.one(of: ["OFF", "NORMAL", "FULL", "EXTRA"], value, "Synchronous")
+                case "foreignkeys"       => enforcesForeignKeys = try SqliteSettings.flag(value, "Foreign Keys")
+                case "recursivetriggers" => hasRecursiveTriggers = try SqliteSettings.flag(value, "Recursive Triggers")
+                case "maxautoprepare"    => maximumPreparedStatements = try SqliteSettings.whole(value, "Max Auto Prepare", 0...10000)
+                case "password"          => throw DataError(.Usage, "SQLite has no encryption, and so takes no Password")
+                default                  => throw DataError(.Usage, "'\(key)' is no setting this driver has")
+            }
+        }
+
+        try check()
+    }
+
+    /// Throws where one setting makes no sense with another.
+    fn check() throws(DataError) {
+        if isShared && mode != .Memory {
+            throw DataError(.Usage, "Cache=Shared is for a database in memory: connections to a file share it by its locks")
+        }
+
+        if isShared && path == ":memory:" {
+            throw DataError(.Usage, "a database in memory that is shared has a name: Data Source=parts;Mode=Memory;Cache=Shared")
+        }
+
+        if path.utf8Bytes().contains(0) {
+            throw DataError(.Usage, "the Data Source has a NUL in it")
+        }
+
+        for name in [journalMode, synchronous] {
+            if let name, !name.utf8Bytes().allSatisfy({ $0 >= 0x41 && $0 <= 0x5A }) {
+                throw DataError(.Usage, "a journal mode and a synchronous setting are SQLite's names, in capital letters")
+            }
+        }
+    }
+
+    /// What SQLite is given to open.
+    var address: String {
+        get {
+            if mode != .Memory {
+                return path
+            }
+
+            if !isShared {
+                return ":memory:"
+            }
+
+            // SQLite's 'memdb' has databases by name, each as a file has its
+            // locks. The older shared cache locks tables instead, and does
+            // not wait for them.
+            var name = ""
+            for byte in path.utf8Bytes() {
+                let isPlain = byte >= 0x30 && byte <= 0x39 || byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A
+                name += isPlain ? .fromUtf8Lossy([byte]) : "%\(Hex.encode([byte]))"
+            }
+
+            return "file:/\(name)?vfs=memdb"
+        }
+    }
+
+    /// The text without its case, spaces, '_' and '-'.
+    static fn plain(_ text: String) -> String {
+        return text.lowercased().replacing(" ", with: "").replacing("_", with: "").replacing("-", with: "")
+    }
+
+    static fn one(of names: String[], _ value: String, _ key: String) throws(DataError) -> String {
+        let name = value.trimmed().uppercased()
+        guard names.contains(name) else {
+            throw DataError(.Usage, "\(key) is one of \(names.joined(separator: ", "))")
+        }
+
+        return name
+    }
+
+    static fn flag(_ text: String, _ key: String) throws(DataError) -> Bool {
+        return match text.trimmed().lowercased() {
+            case "true"  => true
+            case "false" => false
+            default      => throw DataError(.Usage, "\(key) is True or False")
+        }
+    }
+
+    static fn whole(_ text: String, _ key: String, _ range: ClosedRange<Int>) throws(DataError) -> Int {
+        guard let value = try? Int.parse(text.trimmed()), range.contains(value) else {
+            throw DataError(.Usage, "\(key) is a whole number from \(range.lowerBound) to \(range.upperBound)")
+        }
+
+        return value
+    }
+}

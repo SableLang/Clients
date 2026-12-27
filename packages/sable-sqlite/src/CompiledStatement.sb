@@ -1,0 +1,265 @@
+module Sqlite
+
+import Sable.Collections
+import Sable.Data
+import Sable.Interop
+import Sable.Text
+import Sable.Time
+
+/// A `sqlite3_stmt *`: one statement, compiled, to be run many times. What
+/// it does blocks, and is for `SqliteDatabase.run`.
+@immutable
+final class CompiledStatement: Sendable {
+    /// Rows are read ahead until there are so many, or so many bytes, or it
+    /// took so long: one that comes slowly is not kept waiting for the next.
+    static const rowsAhead: Int = 256
+    static const bytesAhead: Int = 262_144
+    static let timeAhead: Duration = .milliseconds(5)
+
+    let database: SqliteDatabase
+    let address: Int
+
+    /// Whether running it changes nothing.
+    let isReadOnly: Bool
+
+    init(_ database: SqliteDatabase, _ pointer: RawPtr<Opaque>) {
+        self.database = database
+        address = pointer.address
+        isReadOnly = unsafe { sqlite3_stmt_readonly(pointer) != 0 }
+    }
+
+    deinit {
+        unsafe {
+            _ = sqlite3_finalize(pointer)
+        }
+    }
+
+    var pointer: RawPtr<Opaque> => RawPtr(address: address)
+
+    /// The first statement of the SQL, none if it has none, and the SQL after
+    /// it.
+    static fn compile(_ database: SqliteDatabase, _ sql: String) throws(DataError) -> (statement: CompiledStatement?, rest: String) {
+        var bytes = sql.utf8Bytes()
+        if bytes.contains(0) {
+            throw DataError(sqlState: .syntaxError, message: "the SQL has a NUL in it")
+        }
+
+        let count = bytes.count
+        guard count < 1_000_000_000 else {
+            throw DataError(sqlState: .syntaxError, message: "the SQL is longer than SQLite takes")
+        }
+
+        bytes.append(0)
+        var made: RawPtr<Opaque> = .null
+        var end: RawPtr<U8> = .null
+        let (code, used) = unsafe {
+            bytes.withPointer { start in
+                // SQLITE_PREPARE_PERSISTENT: it is kept.
+                let code = Memory.withPointer(to: &made) { made in
+                    Memory.withPointer(to: &end) { end in
+                        sqlite3_prepare_v3(database.pointer, start, CInt(count), 1, made, end)
+                    }
+                }
+
+                return (ResultCode(code), end.isNull ? count : end.address - start.address)
+            }
+        }
+
+        if code != .ok {
+            throw database.failure(code, isPreparing: true)
+        }
+
+        let rest = String.fromUtf8Lossy(bytes[used..<count].toArray()).trimmed()
+        return (made.isNull ? none : CompiledStatement(database, made), rest)
+    }
+
+    var columns: Column[] {
+        get {
+            var all: Column[] = []
+            unsafe {
+                for i in 0..<sqlite3_column_count(pointer) {
+                    let name = sqlite3_column_name(pointer, i)
+                    let declared = sqlite3_column_decltype(pointer, i)
+                    all.append(Column(name.isNull ? "" : CStr.viewing(name).string, typeName: declared.isNull ? "" : CStr.viewing(declared).string))
+                }
+            }
+
+            return all
+        }
+    }
+
+    // MARK: Parameters
+
+    /// Binds the values in place of those bound before.
+    ///
+    /// `?1` and `$1` take the value of that place, a `?` the next one, and
+    /// `:id`, `@id` and `$id` the value named `id`.
+    fn bind(_ parameters: Parameter[]) throws(DataError) {
+        unsafe {
+            _ = sqlite3_clear_bindings(pointer)
+        }
+
+        let placed = parameters.filter { $0.name == none }
+        var used = Set<String>()
+        var next = 0
+        var last = 0
+        let count = unsafe { sqlite3_bind_parameter_count(pointer) }
+        var i: CInt = 1
+        while i <= count {
+            let found = unsafe { sqlite3_bind_parameter_name(pointer, i) }
+            let name = found.isNull ? "" : unsafe { CStr.viewing(found).string }
+            let bare = name.dropFirst(1).toString()
+            if name.isEmpty || name.hasPrefix("?") || name.hasPrefix("$") && bare.utf8Bytes().allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                let place = name.isEmpty ? next + 1 : (try? Int.parse(bare)) ?? 0
+                if place < 1 || place > placed.count {
+                    throw DataError(.Usage, "the statement has a parameter \(place), and \(placed.count) values were given")
+                }
+
+                next = place
+                last = last < place ? place : last
+                try bind(placed[place - 1].value, at: i)
+            } else {
+                guard let given = parameters.first(where: { $0.name == bare }) else {
+                    throw DataError(.Usage, "the statement has a parameter '\(name)', which no value was given for")
+                }
+
+                used.insert(bare)
+                try bind(given.value, at: i)
+            }
+
+            i += 1
+        }
+
+        if last < placed.count {
+            throw DataError(.Usage, "\(placed.count) values were given, and the statement has parameters for \(last)")
+        }
+
+        for parameter in parameters {
+            if let name = parameter.name, !used.contains(name) {
+                throw DataError(.Usage, "a value was given for '\(name)', which the statement has no parameter of")
+            }
+        }
+    }
+
+    fn bind(_ value: DataValue, at i: CInt) throws(DataError) {
+        let code = match ValueFormat.stored(value) {
+            case .Int(let it)   => unsafe { sqlite3_bind_int64(pointer, i, I64(it)) }
+            case .Float(let it) => unsafe { sqlite3_bind_double(pointer, i, it) }
+            case .Text(let it)  => try bind(it.utf8Bytes(), at: i, isText: true)
+            case .Bytes(let it) => try bind(it, at: i, isText: false)
+            default             => unsafe { sqlite3_bind_null(pointer, i) }
+        }
+
+        if code != 0 {
+            throw database.failure(ResultCode(code))
+        }
+    }
+
+    fn bind(_ given: U8[], at i: CInt, isText: Bool) throws(DataError) -> CInt {
+        guard given.count < 2_147_483_647 else {
+            throw DataError(sqlState: .stringDataRightTruncation, message: "a value of \(given.count) bytes is more than SQLite takes")
+        }
+
+        // A byte more, as the pointer of no bytes binds NULL.
+        var bytes = given
+        let count = CInt(bytes.count)
+        bytes.append(0)
+        // SQLITE_TRANSIENT: SQLite keeps a copy.
+        let copied: RawPtr<Opaque> = RawPtr(address: -1)
+        return unsafe {
+            bytes.withPointer { isText ? sqlite3_bind_text(pointer, i, $0, count, copied) : sqlite3_bind_blob(pointer, i, $0, count, copied) }
+        }
+    }
+
+    // MARK: Rows
+
+    /// The next rows, as far as they are read ahead; once there are no more,
+    /// or it failed, it is ready to be run again. Which columns have decimals
+    /// is found out with the first step, as that compiles the statement anew
+    /// where a table was changed since.
+    fn read(_ isDecimal: inout Bool[]?) -> RowChunk {
+        var chunk = RowChunk()
+        let start = Instant.now()
+        var byteCount = 0
+        while true {
+            let code = ResultCode(unsafe { sqlite3_step(pointer) })
+            if code == .row {
+                let known = isDecimal ?? columns.map { ValueFormat.isDecimal($0.typeName) }
+                isDecimal = known
+                chunk.rows.append(row(known, &byteCount))
+                if chunk.rows.count >= CompiledStatement.rowsAhead || byteCount >= CompiledStatement.bytesAhead || start.elapsed >= CompiledStatement.timeAhead {
+                    return chunk
+                }
+
+                continue
+            }
+
+            if code != .done {
+                chunk.failure = database.failure(code)
+            }
+
+            chunk.isLast = true
+            // Its error is the one had already.
+            _ = reset()
+            return chunk
+        }
+    }
+
+    /// Every row, for a statement of the driver's own.
+    fn readAll() throws(DataError) -> DataValue[][] {
+        var isDecimal: Bool[]? = none
+        var rows: DataValue[][] = []
+        while true {
+            let chunk = read(&isDecimal)
+            rows.append(contentsOf: chunk.rows)
+            if let failure = chunk.failure {
+                throw failure
+            }
+
+            if chunk.isLast {
+                return rows
+            }
+        }
+    }
+
+    fn row(_ isDecimal: Bool[], _ byteCount: inout Int) -> DataValue[] {
+        var values: DataValue[] = []
+        values.reserveCapacity(isDecimal.count)
+        for i in 0..<isDecimal.count {
+            let value = column(CInt(i), &byteCount)
+            values.append(isDecimal[i] ? ValueFormat.decimal(value) : value)
+        }
+
+        return values
+    }
+
+    fn column(_ i: CInt, _ byteCount: inout Int) -> DataValue {
+        unsafe {
+            match sqlite3_column_type(pointer, i) {
+                case 1 => return .Int(Int(sqlite3_column_int64(pointer, i)))
+                case 2 => return .Float(sqlite3_column_double(pointer, i))
+                case 3 => {
+                    // The bytes first: asked for their count, they are there.
+                    let bytes = sqlite3_column_text(pointer, i)
+                    let count = Int(sqlite3_column_bytes(pointer, i))
+                    byteCount += count
+                    return .Text(count == 0 ? "" : .fromUtf8Lossy(bytes.copied(count: count)))
+                }
+                case 4 => {
+                    let bytes = sqlite3_column_blob(pointer, i)
+                    let count = Int(sqlite3_column_bytes(pointer, i))
+                    byteCount += count
+                    return .Bytes(count == 0 ? [] : bytes.copied(count: count))
+                }
+                default => return .Null
+            }
+        }
+    }
+
+    /// Ready to be run again, its locks let go: outside a transaction what it
+    /// did is committed, if that was still to be done.
+    fn reset() -> DataError? {
+        let code = ResultCode(unsafe { sqlite3_reset(pointer) })
+        return code == .ok ? none : database.failure(code)
+    }
+}

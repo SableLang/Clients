@@ -5,3 +5,6 @@
 
 # A fuzz target's seeds are bytes, carriage returns and all: none is text.
 packages/*/fuzz/** binary
+
+# SQLite's source is as sqlite.org publishes it: not ours to count or review.
+packages/sable-sqlite/c/sqlite3.* linguist-vendored

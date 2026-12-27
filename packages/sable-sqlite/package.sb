@@ -18,4 +18,10 @@ let manifest = Package {
         .core("Sqlite"),
     ],
     dependencies: [],
+    features: [
+        "system": [],
+    ],
+    build: .script(
+        "build.sb", allowExec: ["clang", "ar", "llvm-ar"], allowRead: ["c/"], allowWrite: ["$OUT_DIR"],
+    ),
 }

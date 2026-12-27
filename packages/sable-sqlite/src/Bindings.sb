@@ -1,0 +1,116 @@
+module Sqlite
+
+import Sable.Interop
+
+// What the driver calls of SQLite's C API (c/sqlite3.h). A connection, a
+// `sqlite3 *`, and a statement, a `sqlite3_stmt *`, are opaque here.
+
+@extern("c")
+fn sqlite3_libversion_number() -> CInt
+
+@extern("c")
+fn sqlite3_libversion() -> RawPtr<CChar>
+
+@extern("c")
+unsafe fn sqlite3_open_v2(_ name: RawPtr<U8>, _ connection: RawPtr<RawPtr<Opaque>>, _ flags: CInt, _ vfs: RawPtr<CChar>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_close_v2(_ connection: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_extended_result_codes(_ connection: RawPtr<Opaque>, _ isOn: CInt) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_db_config(_ connection: RawPtr<Opaque>, _ option: CInt, _ values: CVarArg...) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_errmsg(_ connection: RawPtr<Opaque>) -> RawPtr<CChar>
+
+@extern("c")
+unsafe fn sqlite3_interrupt(_ connection: RawPtr<Opaque>)
+
+@extern("c")
+unsafe fn sqlite3_get_autocommit(_ connection: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_total_changes(_ connection: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_changes(_ connection: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_busy_handler(_ connection: RawPtr<Opaque>, _ call: CFunction<(RawPtr<Opaque>, CInt) -> CInt>, _ context: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_progress_handler(_ connection: RawPtr<Opaque>, _ steps: CInt, _ call: CFunction<(RawPtr<Opaque>) -> CInt>, _ context: RawPtr<Opaque>)
+
+@extern("c")
+fn sqlite3_sleep(_ milliseconds: CInt) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_prepare_v3(_ connection: RawPtr<Opaque>, _ sql: RawPtr<U8>, _ byteCount: CInt, _ flags: CUnsignedInt,
+    _ statement: RawPtr<RawPtr<Opaque>>, _ rest: RawPtr<RawPtr<U8>>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_finalize(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_step(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_reset(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_clear_bindings(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_stmt_readonly(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_bind_parameter_count(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_bind_parameter_name(_ statement: RawPtr<Opaque>, _ index: CInt) -> RawPtr<CChar>
+
+@extern("c")
+unsafe fn sqlite3_bind_null(_ statement: RawPtr<Opaque>, _ index: CInt) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_bind_int64(_ statement: RawPtr<Opaque>, _ index: CInt, _ value: I64) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_bind_double(_ statement: RawPtr<Opaque>, _ index: CInt, _ value: F64) -> CInt
+
+// The last is what frees the bytes: -1 has SQLite copy them.
+@extern("c")
+unsafe fn sqlite3_bind_text(_ statement: RawPtr<Opaque>, _ index: CInt, _ bytes: RawPtr<U8>, _ count: CInt, _ free: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_bind_blob(_ statement: RawPtr<Opaque>, _ index: CInt, _ bytes: RawPtr<U8>, _ count: CInt, _ free: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_column_count(_ statement: RawPtr<Opaque>) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_column_name(_ statement: RawPtr<Opaque>, _ column: CInt) -> RawPtr<CChar>
+
+@extern("c")
+unsafe fn sqlite3_column_decltype(_ statement: RawPtr<Opaque>, _ column: CInt) -> RawPtr<CChar>
+
+@extern("c")
+unsafe fn sqlite3_column_type(_ statement: RawPtr<Opaque>, _ column: CInt) -> CInt
+
+@extern("c")
+unsafe fn sqlite3_column_int64(_ statement: RawPtr<Opaque>, _ column: CInt) -> I64
+
+@extern("c")
+unsafe fn sqlite3_column_double(_ statement: RawPtr<Opaque>, _ column: CInt) -> F64
+
+@extern("c")
+unsafe fn sqlite3_column_text(_ statement: RawPtr<Opaque>, _ column: CInt) -> RawPtr<U8>
+
+@extern("c")
+unsafe fn sqlite3_column_blob(_ statement: RawPtr<Opaque>, _ column: CInt) -> RawPtr<U8>
+
+@extern("c")
+unsafe fn sqlite3_column_bytes(_ statement: RawPtr<Opaque>, _ column: CInt) -> CInt

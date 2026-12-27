@@ -1,0 +1,108 @@
+module Sqlite
+
+import Sable.Data
+import Sable.Interop
+
+/// SQL that was started: the statement whose rows are read, the first of
+/// them, and how many rows were changed so far.
+struct StartedStatement: Sendable {
+    /// None for SQL without a statement, a comment say.
+    var statement: CompiledStatement? = none
+
+    /// Whether the SQL is that statement alone, which may be kept for it.
+    var isWhole: Bool = true
+    var columns: Column[] = []
+    var isDecimal: Bool[]? = none
+    var chunk: RowChunk = RowChunk()
+
+    /// -1 if nothing that ran could change any.
+    var changeCount: Int = -1
+
+    /// SQLite's count of all changes before the last statement ran.
+    var before: CInt = 0
+
+    /// Runs the SQL, the statement kept for it if there is one, until the
+    /// rows of its last statement begin. Blocks.
+    static fn start(_ database: SqliteDatabase, _ sql: String, _ kept: CompiledStatement?, _ parameters: Parameter[]) throws(DataError) -> StartedStatement {
+        var started = StartedStatement()
+        if let kept {
+            try started.run(kept, parameters)
+            return started
+        }
+
+        var (statement, rest) = try CompiledStatement.compile(database, sql)
+        while let current = statement {
+            // What does not compile is one more: what it needs may be what
+            // this one makes.
+            let isLast = rest.isEmpty || StartedStatement.isBlank(database, rest)
+            if !isLast {
+                started.isWhole = false
+                if !parameters.isEmpty {
+                    throw DataError(.Usage, "several statements in one take no parameters: which of them each is for is not known")
+                }
+            }
+
+            try started.run(current, parameters)
+            if isLast {
+                return started
+            }
+
+            // Its rows are not the last statement's.
+            if let failure = started.chunk.failure ?? (started.chunk.isLast ? none : current.reset()) {
+                throw failure
+            }
+
+            (statement, rest) = try CompiledStatement.compile(database, rest)
+        }
+
+        if !parameters.isEmpty && started.statement == none {
+            throw DataError(.Usage, "values were given, and the SQL has no statement")
+        }
+
+        return started
+    }
+
+    /// Whether there is nothing in the SQL but comments.
+    static fn isBlank(_ database: SqliteDatabase, _ sql: String) -> Bool {
+        do {
+            return try CompiledStatement.compile(database, sql).statement == none
+        } catch {
+            return false
+        }
+    }
+
+    mutating fn run(_ next: CompiledStatement, _ parameters: Parameter[]) throws(DataError) {
+        statement = next
+        isDecimal = none
+        try next.bind(parameters)
+        before = totalChanges(next.database)
+        chunk = next.read(&isDecimal)
+        columns = next.columns
+        if chunk.rows.isEmpty, let failure = chunk.failure {
+            throw failure
+        }
+
+        if chunk.isLast {
+            changeCount = changes()
+        }
+    }
+
+    /// How many rows were changed, once the last statement is at its end: by
+    /// the statements themselves, their triggers' left out. SQLite keeps the
+    /// number past a statement that changes none, as CREATE.
+    fn changes() -> Int {
+        guard let statement, !statement.isReadOnly else {
+            return changeCount
+        }
+
+        let database = statement.database
+        let own = totalChanges(database) == before ? 0 : unsafe { Int(sqlite3_changes(database.pointer)) }
+        return (changeCount < 0 ? 0 : changeCount) + own
+    }
+}
+
+fn totalChanges(_ database: SqliteDatabase) -> CInt {
+    unsafe {
+        return sqlite3_total_changes(database.pointer)
+    }
+}

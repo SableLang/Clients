@@ -1,0 +1,283 @@
+module Sqlite
+
+import Sable.Data
+import Sable.Interop
+
+/// An open SQLite database, driven by `Sable.Data`'s `Connection`.
+///
+/// SQLite works in the calling thread and waits for the disk and for other
+/// connections' locks there, so all it does is run on threads kept for what
+/// blocks (`Task.blocking`): other tasks go on meanwhile.
+///
+/// ```sable
+/// import Sable.Data
+///
+/// fn count(_ path: String) async throws -> Int? {
+///     let connection = Connection(try await SqliteDriver.connect(SqliteSettings(path: path)), driverName: "sqlite")
+///     let count = try await connection.queryFirst(Int.self, "SELECT count(*) FROM parts WHERE price > ?", [.Int(5)])
+///     await connection.close()
+///     return count
+/// }
+/// ```
+public final class SqliteConnection: DriverConnection {
+    let database: SqliteDatabase
+    let settings: SqliteSettings
+    var cache: StatementCache
+
+    /// The transaction `begin` began, and whether it only reads.
+    var transaction: TransactionOptions? = none
+
+    init(_ database: SqliteDatabase, _ settings: SqliteSettings) {
+        self.database = database
+        self.settings = settings
+        cache = StatementCache(capacity: settings.maximumPreparedStatements)
+    }
+
+    /// SQLite's version, that the program has in it.
+    public var serverVersion: String => unsafe { CStr.viewing(sqlite3_libversion()).string }
+
+    // MARK: Statements
+
+    /// Runs the SQL: one statement, or several where they take no parameters,
+    /// of which the last one's rows are given.
+    ///
+    /// Rows are read ahead a few hundred at a time. What fails after some of
+    /// them were read is thrown once those are taken.
+    public async fn execute(_ statement: Statement) throws -> any DriverResult {
+        return try await start(sql: statement.sql, cache.take(statement.sql), statement.parameters)
+    }
+
+    public async fn prepare(_ sql: String) throws -> any DriverStatement {
+        let database = self.database
+        let made = try await database.run {
+            let (compiled, rest) = try CompiledStatement.compile(database, sql)
+            guard let statement = compiled, rest.isEmpty || StartedStatement.isBlank(database, rest) else {
+                throw DataError(.Usage, "what is prepared is one statement")
+            }
+
+            return statement
+        }
+
+        return SqliteStatement(self, made)
+    }
+
+    async fn start(sql: String?, _ kept: CompiledStatement?, _ parameters: Parameter[]) throws -> SqliteResult {
+        try checkTransaction()
+        let database = self.database
+        let started = try await database.run { try StartedStatement.start(database, sql ?? "", kept, parameters) }
+        return SqliteResult(self, started, keptFor: started.isWhole ? sql : none)
+    }
+
+    /// Runs the statements in one go, and gives the rows each changed.
+    ///
+    /// Outside a transaction they are one of their own: if one fails, none is
+    /// done, and the disk is waited for once. What SQLite runs in no
+    /// transaction, as `VACUUM`, is not for a batch.
+    public async fn executeBatch(_ statements: Statement[]) throws -> Int[] {
+        if statements.isEmpty {
+            return []
+        }
+
+        try checkTransaction()
+        var kept: [String: CompiledStatement] = [:]
+        for statement in statements {
+            if kept[statement.sql] == none, let found = cache.take(statement.sql) {
+                kept[statement.sql] = found
+            }
+        }
+
+        let database = self.database
+        let given = kept
+        let isOwn = transaction == none && database.isIdle
+        let (counts, used) = try await database.run {
+            var known = given
+            var counts: Int[] = []
+            if isOwn {
+                _ = try database.first("BEGIN IMMEDIATE")
+            }
+
+            do {
+                for statement in statements {
+                    if database.isStopped.load() {
+                        throw ResultCode.interrupted.error("stopped between two statements")
+                    }
+
+                    let started = try StartedStatement.start(database, statement.sql, known[statement.sql], statement.parameters)
+                    if let failure = started.chunk.failure ?? (started.chunk.isLast ? none : started.statement?.reset()) {
+                        throw failure
+                    }
+
+                    counts.append(started.chunk.isLast ? started.changeCount : started.changes())
+                    if started.isWhole, let made = started.statement {
+                        known[statement.sql] = made
+                    }
+                }
+            } catch {
+                var failure = error
+                failure.statementIndex = counts.count
+                SqliteConnection.rollBack(database, if: isOwn)
+                throw failure
+            }
+
+            if isOwn {
+                do {
+                    _ = try database.first("COMMIT")
+                } catch {
+                    SqliteConnection.rollBack(database, if: true)
+                    throw error
+                }
+            }
+
+            return (counts, known)
+        }
+
+        for (sql, statement) in used {
+            cache.put(statement, for: sql)
+        }
+
+        return counts
+    }
+
+    /// Ends a transaction that failed; SQLite may have done so by itself.
+    static fn rollBack(_ database: SqliteDatabase, if isOwn: Bool) {
+        if isOwn && !database.isIdle {
+            database.isStopped.store(false)
+            _ = try? database.first("ROLLBACK")
+        }
+    }
+
+    // MARK: Transactions
+
+    /// Begins a transaction, which is serializable whatever is asked for:
+    /// SQLite has no other. One that only reads takes no lock until it does,
+    /// and is held to it.
+    public async fn begin(_ options: TransactionOptions) throws {
+        let database = self.database
+        let how = options.readOnly ? "DEFERRED" : match settings.locking {
+            case .Deferred  => "DEFERRED"
+            case .Immediate => "IMMEDIATE"
+            case .Exclusive => "EXCLUSIVE"
+        }
+
+        try await database.run {
+            _ = try database.first("BEGIN \(how)")
+            if options.readOnly {
+                _ = try database.first("PRAGMA query_only = ON")
+            }
+        }
+
+        transaction = options
+    }
+
+    /// SQLite ends a transaction by itself on some errors: a full disk, or a
+    /// write that was cancelled. What came after would then be committed
+    /// statement by statement.
+    fn checkTransaction() throws(DataError) {
+        if transaction != none && database.isIdle {
+            throw DataError(sqlState: .inFailedTransaction, message: "SQLite rolled the transaction back when a statement in it failed")
+        }
+    }
+
+    public async fn commit() throws {
+        try checkTransaction()
+        let database = self.database
+        try await database.run { _ = try database.first("COMMIT") }
+        try await end()
+    }
+
+    public async fn rollback() throws {
+        let database = self.database
+        try await database.run(isCancellable: false) {
+            if !database.isIdle {
+                _ = try database.first("ROLLBACK")
+            }
+        }
+
+        try await end()
+    }
+
+    async fn end() throws {
+        let isReadOnly = transaction?.readOnly == true
+        transaction = none
+        if isReadOnly {
+            let database = self.database
+            try await database.run(isCancellable: false) { _ = try database.first("PRAGMA query_only = OFF") }
+        }
+    }
+
+    // MARK: The connection
+
+    public fn cancel() {
+        database.stop()
+    }
+
+    public async fn ping() -> Bool {
+        let database = self.database
+        return (try? await database.run { try database.first("SELECT 1") }) == "1"
+    }
+
+    /// What a program did to the connection by SQL undone, for the next to
+    /// borrow it from a pool: an open transaction rolled back, temporary
+    /// tables dropped, databases attached let go of, and the settings of the
+    /// connection string set again. Another `PRAGMA` it ran stays.
+    ///
+    /// It is short, and not cancelled with the task that borrows: a pool drops
+    /// a connection it is stopped on, and with its last one a database in
+    /// memory is gone.
+    public async fn reset() throws {
+        cache.removeAll()
+        let database = self.database
+        let settings = self.settings
+        try await database.run(isCancellable: false) {
+            if !database.isIdle {
+                _ = try database.first("ROLLBACK")
+            }
+
+            try SqliteConnection.dropTemporary(database)
+            guard let attached = try CompiledStatement.compile(database, "SELECT name FROM pragma_database_list WHERE seq > 1").statement else {
+                return
+            }
+
+            for row in try attached.readAll() {
+                _ = try database.first("DETACH \(SqliteConnection.quoted(row[0].description()))")
+            }
+
+            try SqliteConnection.apply(settings, database)
+        }
+    }
+
+    static fn dropTemporary(_ database: SqliteDatabase) throws(DataError) {
+        // A table's indexes and triggers go with it, and a virtual one's own
+        // tables, so each is looked for anew.
+        let sql = "SELECT type, name FROM temp.sqlite_schema WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite@_%' ESCAPE '@' ORDER BY sql LIKE 'CREATE VIRTUAL%' DESC LIMIT 1"
+        while let statement = try CompiledStatement.compile(database, sql).statement {
+            guard let found = try statement.readAll().first else {
+                return
+            }
+
+            _ = try database.first("DROP \(found[0].description()) temp.\(quoted(found[1].description()))")
+        }
+    }
+
+    static fn quoted(_ name: String) -> String {
+        return "\"\(name.replacing("\"", with: "\"\""))\""
+    }
+
+    /// What the settings say of a connection, but for what is the file's.
+    static fn apply(_ settings: SqliteSettings, _ database: SqliteDatabase) throws(DataError) {
+        _ = try database.first("PRAGMA query_only = OFF")
+        _ = try database.first("PRAGMA foreign_keys = \(settings.enforcesForeignKeys ? "ON" : "OFF")")
+        _ = try database.first("PRAGMA recursive_triggers = \(settings.hasRecursiveTriggers ? "ON" : "OFF")")
+        if let synchronous = settings.synchronous {
+            _ = try database.first("PRAGMA synchronous = \(synchronous)")
+        }
+    }
+
+    /// Closes the database: of a write-ahead log the last to close writes it
+    /// into the file.
+    public async fn close() {
+        cache.removeAll()
+        let database = self.database
+        _ = try? await database.run(isCancellable: false) { database.close() }
+    }
+}

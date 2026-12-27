@@ -1,0 +1,23 @@
+module Sqlite
+
+/// How a database is opened: the connection string's `Mode`.
+///
+/// ```sable
+/// let settings = try! SqliteSettings.parse("Data Source=parts.db;Mode=ReadOnly")
+/// assert(settings.mode == .ReadOnly)
+/// ```
+@derive(Equatable, Debug)
+public enum SqliteMode: Sendable {
+    /// Read and written, and made if it is not there.
+    ReadWriteCreate
+
+    /// Read and written; one that is not there is an error.
+    ReadWrite
+
+    ReadOnly
+
+    /// Kept in memory, and gone with its last connection. By itself each
+    /// connection has one of its own; those of a name share it where the
+    /// settings are `isShared`.
+    Memory
+}

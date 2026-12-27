@@ -1,0 +1,88 @@
+module Sqlite
+
+import Sable.Data
+
+/// What a statement gave: its rows, some read ahead, then how many it
+/// changed.
+final class SqliteResult: DriverResult {
+    let connection: SqliteConnection
+    var started: StartedStatement
+
+    /// The SQL to keep the statement for, once it is done; none for one that
+    /// is not to be kept.
+    let sql: String?
+    var position: Int = 0
+    var isDone: Bool = false
+
+    init(_ connection: SqliteConnection, _ started: StartedStatement, keptFor sql: String?) {
+        self.connection = connection
+        self.started = started
+        self.sql = sql
+        if started.chunk.isLast || started.statement == none {
+            finish()
+        }
+    }
+
+    var columns: Column[] => started.columns
+
+    var rowsAffected: Int => started.changeCount
+
+    async fn next() throws -> DataValue[]? {
+        while position >= started.chunk.rows.count {
+            if let failure = started.chunk.failure {
+                started.chunk = RowChunk()
+                throw failure
+            }
+
+            guard !isDone, let statement = started.statement else {
+                return none
+            }
+
+            let before = started
+            started = try await connection.database.run {
+                var after = before
+                after.chunk = statement.read(&after.isDecimal)
+                if after.chunk.isLast {
+                    after.changeCount = after.changes()
+                }
+
+                return after
+            }
+
+            position = 0
+            if started.chunk.isLast {
+                finish()
+            }
+        }
+
+        position += 1
+        return started.chunk.rows[position - 1]
+    }
+
+    async fn close() throws {
+        started.chunk = RowChunk()
+        position = 0
+        guard !isDone, let statement = started.statement else {
+            return
+        }
+
+        let before = started
+        finish()
+        let (count, failure) = try await connection.database.run(isCancellable: false) {
+            let failure = statement.reset()
+            return (before.changes(), failure)
+        }
+
+        started.changeCount = count
+        if let failure {
+            throw failure
+        }
+    }
+
+    fn finish() {
+        isDone = true
+        if let sql, let statement = started.statement {
+            connection.cache.put(statement, for: sql)
+        }
+    }
+}

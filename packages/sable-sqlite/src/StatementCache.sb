@@ -1,0 +1,46 @@
+module Sqlite
+
+/// The statements a connection keeps compiled, by their SQL: as many as the
+/// settings allow, those used last. One that runs is taken out, so that it
+/// is not run twice at a time.
+struct StatementCache {
+    let capacity: Int
+    var statements: [String: (statement: CompiledStatement, lastUse: Int)] = [:]
+    var clock: Int = 0
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    mutating fn take(_ sql: String) -> CompiledStatement? {
+        let found = statements[sql]?.statement
+        statements[sql] = none
+        return found
+    }
+
+    mutating fn put(_ statement: CompiledStatement, for sql: String) {
+        if capacity == 0 {
+            return
+        }
+
+        if statements[sql] == none && statements.count >= capacity {
+            var oldest: (sql: String, lastUse: Int)? = none
+            for (other, kept) in statements {
+                if kept.lastUse < (oldest?.lastUse ?? .max) {
+                    oldest = (other, kept.lastUse)
+                }
+            }
+
+            if let oldest {
+                statements[oldest.sql] = none
+            }
+        }
+
+        clock += 1
+        statements[sql] = (statement, clock)
+    }
+
+    mutating fn removeAll() {
+        statements = [:]
+    }
+}

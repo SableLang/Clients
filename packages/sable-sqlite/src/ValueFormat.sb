@@ -1,0 +1,60 @@
+module Sqlite
+
+import Sable.Data
+import Sable.Math
+
+/// How a value is stored. SQLite has integers, floats, text and bytes, and a
+/// column takes any of them; the rest is written as Microsoft.Data.Sqlite and
+/// SQLite's own functions write it:
+///
+/// | Value | Stored as |
+/// |---|---|
+/// | `.Bool` | 0 or 1 |
+/// | `.Decimal` | text, with all its digits |
+/// | `.Uuid` | text, in small letters |
+/// | `.Date`, `.Time` | text, `2026-12-27` and `18:30:00` |
+/// | `.DateTime` | text, `2026-12-27 18:30:00` |
+/// | `.Timestamp` | text, `2026-12-27T18:30:00Z` |
+/// | `.Interval` | an integer, its nanoseconds |
+///
+/// Read back they are what they were stored as, from which `Row` reads the
+/// type asked for. Only a decimal needs its column to say so: one declared
+/// `DECIMAL` or `NUMERIC` gives a `.Decimal`.
+struct ValueFormat {
+    /// The value as one of the five SQLite has.
+    static fn stored(_ value: DataValue) -> DataValue {
+        return match value {
+            case .Null             => value
+            case .Int(_)           => value
+            case .Float(_)         => value
+            case .Text(_)          => value
+            case .Bytes(_)         => value
+            case .Bool(let it)     => .Int(it ? 1 : 0)
+            case .Interval(let it) => .Int(it.totalNanoseconds)
+            case .DateTime(_)      => .Text(value.description().replacing("T", with: " "))
+            default                => .Text(value.description())
+        }
+    }
+
+    /// Whether a column of the declared type has decimals.
+    static fn isDecimal(_ declared: String) -> Bool {
+        let name = declared.uppercased()
+        return name.contains("DECIMAL") || name.contains("NUMERIC")
+    }
+
+    /// The value of a column that has decimals: what is none stays as it is.
+    static fn decimal(_ value: DataValue) -> DataValue {
+        let digits = match value {
+            case .Int(let it)   => "\(it)"
+            case .Float(let it) => "\(it)"
+            case .Text(let it)  => it
+            default             => ""
+        }
+
+        guard let exact = try? Decimal.parse(digits) else {
+            return value
+        }
+
+        return .Decimal(exact)
+    }
+}

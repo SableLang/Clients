@@ -1,0 +1,61 @@
+module Sqlite
+
+import Sable.Data
+
+/// What SQLite's functions return: a primary code in the low byte, and what
+/// it is of more exactly above.
+@derive(Equatable)
+struct ResultCode: Sendable {
+    let value: I32
+
+    static let ok: ResultCode = ResultCode(0)
+    static let interrupted: ResultCode = ResultCode(9)
+    static let row: ResultCode = ResultCode(100)
+    static let done: ResultCode = ResultCode(101)
+
+    init(_ value: I32) {
+        self.value = value
+    }
+
+    /// The error of the code with SQLite's message. SQLite has its own codes
+    /// and no SQLSTATE: one is given where SQL has one for the same.
+    fn error(_ message: String, isPreparing: Bool = false) -> DataError {
+        let text = "\(message) (SQLite's code \(value))"
+        let state: String? = match value {
+            case 787  => "23503"
+            case 1299 => "23502"
+            case 1555 => "23505"
+            case 2067 => "23505"
+            case 2579 => "23505"
+            case 275  => "23514"
+            case 517  => "40001"
+            default => match value & 0xFF {
+                case 1  => isPreparing ? (message.hasPrefix("no such table") ? "42P01" : "42601") : none
+                case 3  => "42501"
+                case 8  => "42501"
+                case 9  => "57014"
+                case 18 => "22001"
+                case 19 => "23000"
+                case 20 => "22000"
+                case 23 => "42501"
+                default => none
+            }
+        }
+
+        if let state {
+            return DataError(sqlState: SqlState(state), message: text)
+        }
+
+        let kind: DataErrorKind = match value & 0xFF {
+            // Another connection has the lock: BUSY and LOCKED.
+            case 5  => .Conflict
+            case 6  => .Conflict
+            case 14 => .Connection
+            case 21 => .Usage
+            case 25 => .Usage
+            default => .Other
+        }
+
+        return DataError(kind, text)
+    }
+}

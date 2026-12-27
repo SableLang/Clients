@@ -1,0 +1,192 @@
+module Sqlite
+
+import Sable.Concurrency
+import Sable.Data
+import Sable.Interop
+import Sable.Text
+import Sable.Time
+
+/// An open `sqlite3 *`. One thread at a time uses it, but for `stop`.
+///
+/// SQLite forgets a `sqlite3_interrupt` that comes just before a statement's
+/// first step, and does not look for one as it waits for a lock. So what
+/// stops a statement is kept here too, and asked for as it runs and as it
+/// waits.
+@immutable
+final class SqliteDatabase: Sendable {
+    /// How many of its instructions SQLite runs before it asks whether to
+    /// stop: some tens of microseconds.
+    static const stepsBetweenAsking: CInt = 2000
+
+    // The pointer, as a number: a RawPtr is not Sendable.
+    let address: Int
+    let isStopped: Atomic<Bool>
+    let state: Mutex<DatabaseState> = Mutex(DatabaseState())
+    let _busy: CCallback<(RawPtr<Opaque>, CInt) -> CInt>
+    let _progress: CCallback<(RawPtr<Opaque>) -> CInt>
+
+    /// Opens it. Blocks.
+    init(_ settings: SqliteSettings) throws(DataError) {
+        // SQLITE_OPEN_URI and NOMUTEX, and how.
+        let flags: CInt = 0x40 | 0x8000 | match settings.mode {
+            case .ReadOnly        => 0x1
+            case .ReadWrite       => 0x2
+            case .ReadWriteCreate => 0x2 | 0x4
+            case .Memory          => 0x2 | 0x4
+        }
+
+        var name = settings.address.utf8Bytes()
+        name.append(0)
+        var opened: RawPtr<Opaque> = .null
+        let code = unsafe {
+            name.withPointer { bytes in
+                Memory.withPointer(to: &opened) { sqlite3_open_v2(bytes, $0, flags, .null) }
+            }
+        }
+
+        let stopped = Atomic(false)
+        isStopped = stopped
+        address = opened.address
+        let limit = settings.busyTimeout
+        let since = Atomic(0)
+        _busy = CCallback(context: .First) { _, times in
+            let now = (Instant.now().durationSince(.origin)).totalNanoseconds
+            if times == 0 {
+                since.store(now)
+            }
+
+            let waited = now - since.load()
+            if stopped.load() || waited >= limit.totalNanoseconds {
+                return 0
+            }
+
+            let left = (limit.totalNanoseconds - waited) / 1_000_000 + 1
+            let pause = times < 5 ? 1 : times < 20 ? 5 : 20
+            _ = sqlite3_sleep(I32(left < pause ? left : pause))
+            return 1
+        }
+
+        _progress = CCallback(context: .First) { _ in stopped.load() ? 1 : 0 }
+
+        if code != 0 {
+            let error = ResultCode(code).error(opened.isNull ? "out of memory" : message)
+            close()
+            throw DataError(.Connection, "\(settings.path) could not be opened: \(error.message)")
+        }
+
+        unsafe {
+            _ = sqlite3_extended_result_codes(opened, 1)
+            // SQLITE_DBCONFIG_DQS_DML and DQS_DDL off: "text" in double quotes
+            // is a name, and one that is wrong an error, never a string.
+            let nowhere: RawPtr<CInt> = .null
+            for option in [1013 as CInt, 1014] {
+                _ = sqlite3_db_config(opened, option, 0 as CInt, nowhere)
+            }
+
+            _ = sqlite3_busy_handler(opened, _busy.function, _busy.context)
+            sqlite3_progress_handler(opened, SqliteDatabase.stepsBetweenAsking, _progress.function, _progress.context)
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    var pointer: RawPtr<Opaque> => RawPtr(address: address)
+
+    /// What SQLite says of its last error.
+    var message: String {
+        get {
+            unsafe {
+                return CStr.viewing(sqlite3_errmsg(pointer)).string
+            }
+        }
+    }
+
+    /// Whether no transaction is open.
+    var isIdle: Bool {
+        get {
+            unsafe {
+                return sqlite3_get_autocommit(pointer) != 0
+            }
+        }
+    }
+
+    /// The code as an error.
+    fn failure(_ code: ResultCode, isPreparing: Bool = false) -> DataError {
+        // A wait for a lock that was cut short says that it is busy.
+        if isStopped.load() && code != .interrupted {
+            return ResultCode.interrupted.error("stopped while it waited")
+        }
+
+        return code.error(message, isPreparing: isPreparing)
+    }
+
+    /// Runs what blocks on a thread kept for that, and may be stopped by
+    /// `stop` while it does.
+    async fn run<T: Sendable>(isCancellable: Bool = true, _ work: @Sendable () throws(DataError) -> T) throws -> T {
+        state.withLock { (state: inout DatabaseState) in
+            isStopped.store(false)
+            state.isRunning = isCancellable
+        }
+
+        defer {
+            state.withLock { $0.isRunning = false }
+        }
+
+        // Cancelled before, `stop` found nothing to stop.
+        if isCancellable && Task.isCanceled {
+            throw CancellationError()
+        }
+
+        return try await Task.blocking(work)
+    }
+
+    /// Stops what runs, from any thread; does nothing if nothing does.
+    fn stop() {
+        state.withLock { (state: inout DatabaseState) in
+            if state.isRunning && !state.isClosed {
+                isStopped.store(true)
+                unsafe {
+                    sqlite3_interrupt(pointer)
+                }
+            }
+        }
+    }
+
+    /// Runs one statement of the driver's own, and gives its first value as
+    /// text. Blocks.
+    fn first(_ sql: String) throws(DataError) -> String? {
+        guard let statement = try CompiledStatement.compile(self, sql).statement else {
+            return none
+        }
+
+        let rows = try statement.readAll()
+        guard let row = rows.first, let value = row.first else {
+            return none
+        }
+
+        return value.description()
+    }
+
+    /// Closes it; a statement still there keeps the file open until it goes.
+    /// Blocks.
+    fn close() {
+        let wasClosed = state.withLock { (state: inout DatabaseState) in
+            let was = state.isClosed
+            state.isClosed = true
+            return was
+        }
+
+        if !wasClosed && address != 0 {
+            unsafe {
+                _ = sqlite3_close_v2(pointer)
+            }
+        }
+    }
+}
+
+struct DatabaseState {
+    var isRunning: Bool = false
+    var isClosed: Bool = false
+}

@@ -1,0 +1,66 @@
+module SqliteSettingsTests
+
+import Sable.Data
+import Sable.Testing
+import Sable.Time
+import Sqlite
+
+@test
+fn everyKeyIsRead() throws {
+    let settings = try SqliteSettings.parse(
+        "Filename=a b.db;Mode=ReadWrite;Cache=Private;Busy Timeout=250;Transaction Mode=Exclusive;Journal Mode=wal;Synchronous=Normal;Foreign Keys=False;Recursive Triggers=True;Max Auto Prepare=3;Max Pool Size=4;Min Pool Size=1;Timeout=5;Pooling=True;Connection Idle Lifetime=1;Connection Lifetime=1;Validate Connection=True"
+    )
+    expect(settings.path == "a b.db" && settings.mode == .ReadWrite && !settings.isShared)
+    expect(settings.busyTimeout == .milliseconds(250) && settings.locking == .Exclusive)
+    expect(settings.journalMode == "WAL" && settings.synchronous == "NORMAL")
+    expect(!settings.enforcesForeignKeys && settings.hasRecursiveTriggers && settings.maximumPreparedStatements == 3)
+}
+
+@test
+fn whatIsNotSaidIsTheDefault() throws {
+    let settings = try SqliteSettings.parse("Data Source=parts.db")
+    expect(settings == SqliteSettings(path: "parts.db"))
+    expect(settings.mode == .ReadWriteCreate && settings.locking == .Immediate && settings.busyTimeout == .seconds(30))
+    expect(settings.journalMode == none && settings.synchronous == none && settings.enforcesForeignKeys)
+    expect(try SqliteSettings.parse("Data Source=:memory:").mode == .Memory)
+    expect(try SqliteSettings.parse("Data Source=:memory:;Mode=ReadWriteCreate").mode == .Memory)
+    expect(try SqliteSettings.parse("Data Source=parts;Mode=Memory;Cache=Shared").isShared)
+    expect(try SqliteSettings.parse("Data Source=x;Transaction Mode=Deferred;Cache=Default").locking == .Deferred)
+    expect(try SqliteSettings.parse("Data Source=x;Transaction Mode=Immediate").locking == .Immediate)
+}
+
+@test(arguments: [
+    ("", "Data Source"),
+    ("Data Source", "key=value"),
+    ("Data Source=", "Data Source"),
+    ("Data Source=a;Mode=Sideways", "Mode is"),
+    ("Data Source=a;Cache=Big", "Cache is"),
+    ("Data Source=a;Cache=Shared", "in memory"),
+    ("Data Source=:memory:;Cache=Shared", "has a name"),
+    ("Data Source=a;Busy Timeout=-1", "Busy Timeout"),
+    ("Data Source=a;Busy Timeout=soon", "Busy Timeout"),
+    ("Data Source=a;Transaction Mode=Fast", "Transaction Mode"),
+    ("Data Source=a;Journal Mode=WAL; DROP TABLE x", "key=value"),
+    ("Data Source=a;Journal Mode='WAL; DROP TABLE x'", "Journal Mode"),
+    ("Data Source=a;Synchronous=Sometimes", "Synchronous"),
+    ("Data Source=a;Foreign Keys=1", "Foreign Keys"),
+    ("Data Source=a;Recursive Triggers=maybe", "Recursive Triggers"),
+    ("Data Source=a;Max Auto Prepare=x", "Max Auto Prepare"),
+    ("Data Source=a;Password=hunter2", "no encryption"),
+    ("Data Source=a;Colour=red", "Colour"),
+])
+fn whatIsWrongIsSaid(_ text: String, _ reason: String) {
+    let error = expectThrows(DataError.self) { _ = try SqliteSettings.parse(text) }
+    expect(error?.kind == .Usage && error?.message.contains(reason) == true, "\(error:?)")
+    expect(error?.message.contains("hunter2") == false)
+}
+
+@test
+async fn settingsMadeInTheProgramAreCheckedToo() {
+    var settings = SqliteSettings(path: ":memory:")
+    settings.journalMode = "WAL; DROP TABLE parts"
+    let error = await expectThrows(DataError.self) { _ = try await SqliteDriver.connect(settings) }
+    expect(error?.kind == .Usage)
+    let split = await expectThrows(DataError.self) { _ = try await SqliteDriver.connect(SqliteSettings(path: "a\0b")) }
+    expect(split?.kind == .Usage)
+}

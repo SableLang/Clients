@@ -1,0 +1,23 @@
+module Sqlite
+
+/// When a transaction takes the database's one write lock: the connection
+/// string's `Transaction Mode`, SQLite's `BEGIN DEFERRED`, `IMMEDIATE` and
+/// `EXCLUSIVE`.
+///
+/// ```sable
+/// assert(SqliteSettings(path: "parts.db").locking == .Immediate)
+/// ```
+@derive(Equatable, Debug)
+public enum SqliteLocking: Sendable {
+    /// With its first write. Where another wrote since its first read, that
+    /// write fails at once, however long the busy timeout is: only running
+    /// the transaction again helps.
+    Deferred
+
+    /// As it begins, so that all the waiting is done there.
+    Immediate
+
+    /// As it begins, and no other reads meanwhile either, unless the
+    /// database has a write-ahead log.
+    Exclusive
+}

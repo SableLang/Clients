@@ -1,0 +1,12 @@
+module Sqlite
+
+import Sable.Data
+
+/// The rows read ahead in one go, and what came after them.
+struct RowChunk: Sendable {
+    var rows: DataValue[][] = []
+
+    /// Whether the statement is at its end, by its last row or by a failure.
+    var isLast: Bool = false
+    var failure: DataError? = none
+}

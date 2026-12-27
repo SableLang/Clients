@@ -1,0 +1,65 @@
+module Sqlite
+
+import Sable.Data
+
+/// The SQLite driver for `Sable.Data`, `"sqlite"`: databases in a file or in
+/// memory, by a connection string whose keys `SqliteSettings` lists.
+///
+/// The package has SQLite in it, and with its `system` feature links the
+/// machine's instead, from 3.37 on.
+///
+/// A program that has more than one connection write should have a
+/// write-ahead log (`Journal Mode=Wal`), with which reading goes on beside a
+/// write. There is one write at a time in any case: the next waits as long as
+/// the `Busy Timeout`, and then fails with an error of the kind `.Conflict`.
+///
+/// ```sable
+/// import Sable.Data
+///
+/// DataDrivers.register(SqliteDriver())
+///
+/// fn names(_ connectionString: String) async throws -> String[] {
+///     let source = try DataSource(driver: DataDrivers.named("sqlite")!, connectionString: try ConnectionString.parse(connectionString))
+///     let names = try await source.query(String.self, "SELECT name FROM parts WHERE id < $1", [.Int(100)])
+///     try await source.drain()
+///     return names
+/// }
+/// ```
+public struct SqliteDriver: DataDriver {
+    /// 3.37.0, the oldest with STRICT tables.
+    static const oldestVersion: I32 = 3_037_000
+
+    public init() { }
+
+    public var name: String => "sqlite"
+
+    public async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        return try await SqliteDriver.connect(try SqliteSettings(settings))
+    }
+
+    /// A connection of settings no connection string has, for
+    /// `Connection(_:driverName:)`.
+    public static async fn connect(_ settings: SqliteSettings) throws -> SqliteConnection {
+        try settings.check()
+        if sqlite3_libversion_number() < oldestVersion {
+            throw DataError(.Connection, "this machine's SQLite is older than 3.37")
+        }
+
+        let database = try await Task.blocking {
+            let database = try SqliteDatabase(settings)
+            try SqliteConnection.apply(settings, database)
+            if let mode = settings.journalMode, settings.mode != .ReadOnly {
+                let now = try database.first("PRAGMA journal_mode = \(mode)") ?? ""
+                if now.uppercased() != mode {
+                    throw DataError(.Usage, "the database's journal mode is \(now), and cannot be \(mode)")
+                }
+            }
+
+            // Reads the file, which is found here to be no database.
+            _ = try database.first("PRAGMA schema_version")
+            return database
+        }
+
+        return SqliteConnection(database, settings)
+    }
+}
