@@ -1,0 +1,48 @@
+module Db
+
+import Sable.Data
+
+// A statement for the rows of a relationship, run after that of the rows they
+// belong to and given their keys.
+struct FollowingLoad {
+    let name: String
+
+    // The places of what is equal: of the columns before, and of its own.
+    let keys: Int[]
+    let load: LoadPlan
+    let links: Int[]
+
+    // The statement but for the keys, made with the query it is of.
+    let plan: QueryPlan
+
+    const init(name: String, keys: Int[], load: LoadPlan, links: Int[]) {
+        self.name = name
+        self.keys = keys
+        self.load = load
+        self.links = links
+        plan = load.finished()
+    }
+
+    // SQLite takes no deeper condition than 1,000, which several columns for
+    // each key are.
+    static const mostPairs: Int = 500
+
+    async fn rows(_ keys: DataValue[][], on connection: Connection) throws -> LoadedStatement {
+        let dialect = try SqlDialects.dialect(connection.driverName)
+        // The other half is for the values its own conditions have.
+        let most = links.count == 1 ? dialect.mostValues / 2 : FollowingLoad.mostPairs
+        var rows: DataValue[][] = []
+        var from = 0
+        while from < keys.count {
+            let end = from + most < keys.count ? from + most : keys.count
+            var plan = self.plan
+            plan.filter([.Keys(links.map { load.columns[$0].parts }, keys[from..<end].toArray())])
+            var writer = SqlWriter(dialect)
+            try writer.write(plan)
+            rows.append(contentsOf: try await connection.valuesOfRows(Statement(writer.sql, writer.values)))
+            from = end
+        }
+
+        return LoadedStatement(rows, load, links: links)
+    }
+}

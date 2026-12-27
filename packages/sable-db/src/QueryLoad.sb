@@ -1,0 +1,48 @@
+module Db
+
+import Sable.Data
+
+/// How a query's rows are read with what is loaded beside them: what a
+/// `QueryRunner` is given to run.
+public struct QueryLoad<R> {
+    var plan: LoadPlan
+    let part: any RowPart<R>
+
+    const init(_ plan: LoadPlan, _ part: any RowPart<R>) {
+        self.plan = plan
+        self.part = part
+    }
+
+    const fn include(_ path: RelationPath, _ target: LoadPlan, isMany: Bool, by strategy: LoadStrategy) -> LoadPlan {
+        var plan = self.plan
+        plan.include(path, target, isMany: isMany, by: strategy)
+        return plan
+    }
+
+    // The first statement: what follows it depends on its rows.
+    fn statement(_ dialect: any SqlDialect) throws -> Statement {
+        if let mistake = plan.mistake() {
+            throw DataError(.Usage, mistake)
+        }
+
+        var writer = SqlWriter(dialect)
+        try writer.write(plan.finished())
+        return Statement(writer.sql, writer.values)
+    }
+
+    /// Its rows, by one statement and one for each relationship loaded by a
+    /// query of its own.
+    public async fn run(on connection: Connection) throws -> R[] {
+        let first = try statement(try SqlDialects.dialect(connection.driverName))
+        let rows = LoadedStatement(try await connection.valuesOfRows(first), plan, links: [])
+        let view = LoadView(rows, plan)
+        try await view.follow(on: connection)
+        var all: R[] = []
+        all.reserveCapacity(rows.count)
+        for i in 0..<rows.count {
+            all.append(try part.read(view, rows.place(i)))
+        }
+
+        return all
+    }
+}

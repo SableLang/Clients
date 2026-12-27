@@ -1,0 +1,450 @@
+module IncludedTests
+
+import ClientTesting
+import Db
+import Postgres
+import Sable.Data
+import Sable.Net
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sqlite
+
+// What is loaded beside a query's rows: the statements it takes, and the same
+// rows by each strategy, on SQLite and PostgreSQL.
+
+@entity(table: "regions")
+@derive(Serializable, Equatable, Debug)
+struct Region {
+    @key
+    var code: String
+
+    var name: String
+}
+
+@entity(table: "customers")
+@derive(Serializable, Equatable, Debug)
+struct Customer {
+    @key
+    var id: Int
+
+    var fullName: String
+    var regionCode: String?
+
+    @belongsTo("regionCode")
+    var area: Region? => inQuery()
+
+    @hasMany("customerId")
+    var orders: Many<Order> => inQuery()
+}
+
+@entity(table: "orders")
+@derive(Serializable, Equatable, Debug)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int?
+    var total: Int
+
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
+
+    @hasOne("orderId")
+    var invoice: Invoice? => inQuery()
+
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
+
+    @hasMany(through: OrderTag.self, "orderId", "tagId")
+    var tags: Many<Tag> => inQuery()
+}
+
+@entity(table: "invoices")
+@derive(Serializable, Equatable, Debug)
+struct Invoice {
+    @key
+    var id: UUID
+
+    var orderId: Int
+}
+
+@entity(table: "lines")
+@derive(Serializable, Equatable, Debug)
+struct Line {
+    @key
+    var orderId: Int
+
+    @key
+    var place: Int
+
+    var part: String
+
+    @belongsTo("orderId")
+    var order: Order => inQuery()
+
+    @hasMany("orderId", "place")
+    var parcels: Many<Parcel> => inQuery()
+}
+
+@entity(table: "parcels")
+@derive(Serializable, Equatable, Debug)
+struct Parcel {
+    @key
+    var id: Int
+
+    var orderId: Int
+    var place: Int
+
+    @belongsTo("orderId", "place")
+    var line: Line => inQuery()
+}
+
+@entity(table: "tags")
+@derive(Serializable, Equatable, Debug)
+struct Tag {
+    @key
+    var id: Int
+
+    var name: String
+}
+
+@entity(table: "order_tags")
+@derive(Serializable, Equatable, Debug)
+struct OrderTag {
+    @key
+    var orderId: Int
+
+    @key
+    var tagId: Int
+}
+
+const customers: Query<Customer> = from(Customer.self)
+const orders: Query<Order> = from(Order.self)
+const lines: Query<Line> = from(Line.self)
+const tags: Query<Tag> = from(Tag.self)
+const parcels: Query<Parcel> = from(Parcel.self)
+
+/// A query of a fixed shape is a constant, with what it loads too.
+const full: Included2<Order, Customer?, (Line, Parcel[])[]> = orders
+    .orderBy { $0.id }
+    .include { $0.customer }
+    .includeMany({ $0.lines }, lines.orderBy { $0.place }.includeMany({ $0.parcels }, parcels.orderBy { $0.id }))
+
+// ---- The statements ----------------------------------------------------------
+
+@test
+fn oneIsJoined() throws {
+    let query = orders.include { $0.customer }
+    let sql = "SELECT \"t\".\"id\", \"t\".\"customer_id\", \"t\".\"total\", \"t_customer\".\"id\", \"t_customer\".\"full_name\", \"t_customer\".\"region_code\" "
+        + "FROM \"orders\" \"t\" LEFT JOIN \"customers\" \"t_customer\" ON \"t_customer\".\"id\" = \"t\".\"customer_id\""
+    expect(try query.statement(PostgresDialect()).sql == sql)
+    expect(try query.statement(SqliteDialect()).sql == sql)
+
+    // Once, also where the query names it, and what is on the way.
+    let name = "Ada"
+    let same = lines.filter { $0.order.customer?.fullName == name }.include { $0.order.customer }.include { $0.order.customer?.area }
+    let text = try same.statement(PostgresDialect()).sql
+    expect(text.split(" JOIN ").count == 4)
+}
+
+@test
+fn manyAreJoined() throws {
+    let plain = orders.includeMany({ $0.lines }, by: .Join)
+    expect(try plain.statement(PostgresDialect()).sql == "SELECT \"t\".\"id\", \"t\".\"customer_id\", \"t\".\"total\", \"t_lines\".\"order_id\", \"t_lines\".\"place\", \"t_lines\".\"part\" "
+        + "FROM \"orders\" \"t\" LEFT JOIN \"lines\" \"t_lines\" ON \"t_lines\".\"order_id\" = \"t\".\"id\"")
+
+    let part = "bolt"
+    let some1 = orders.orderBy { $0.total }.page(2).includeMany({ $0.lines }, lines.filter { $0.part == part }.orderBy { $0.place }, by: .Join)
+    let statement = try some1.statement(PostgresDialect())
+    expect(statement.sql == "SELECT \"t\".\"c0\", \"t\".\"c1\", \"t\".\"c2\", \"t_lines\".\"c0\", \"t_lines\".\"c1\", \"t_lines\".\"c2\" FROM "
+        + "(SELECT \"t\".\"id\" AS \"c0\", \"t\".\"customer_id\" AS \"c1\", \"t\".\"total\" AS \"c2\", row_number() OVER (ORDER BY \"t\".\"total\") AS \"place\" "
+        + "FROM \"orders\" \"t\" ORDER BY \"place\" LIMIT $1) \"t\" LEFT JOIN "
+        + "(SELECT \"t\".\"order_id\" AS \"c0\", \"t\".\"place\" AS \"c1\", \"t\".\"part\" AS \"c2\", row_number() OVER (ORDER BY \"t\".\"place\") AS \"place\" "
+        + "FROM \"lines\" \"t\" WHERE (\"t\".\"part\" = $2)) \"t_lines\" ON \"t_lines\".\"c0\" = \"t\".\"c0\" ORDER BY \"t\".\"place\", \"t_lines\".\"place\"")
+    expect(statement.parameters.map { $0.value } == [.Int(2), .Text("bolt")])
+}
+
+/// How many statements each kind takes, whatever the number of rows.
+@test
+async fn statementsAreCounted() throws {
+    // Of 1,000 rows, whose columns are all their number but for one of text.
+    async fn count<Q: IncludedRows>(_ query: Q, text: Int = -1) throws -> Int {
+        let driver = TestDriver(name: "sqlite")
+        let shop = try await Connection.open(driver, ConnectionString())
+        let rows: DataValue[][] = (0..<1000).map { row in
+            (0..<8).map { $0 == text ? DataValue.Text("bolt") : .Int(row) }
+        }
+
+        driver.on(try query.statement(SqliteDialect()).sql, columns: (0..<8).map { "c\($0)" }, rows: rows)
+        expect(try await query.all(on: shop).count == 1000)
+        return driver.statements.count
+    }
+
+    expect(try await count(orders.includeMany({ $0.lines }, by: .Join), text: 5) == 1)
+    expect(try await count(orders.includeMany { $0.lines }) == 2)
+    expect(try await count(orders.includeMany { $0.tags }) == 2)
+    expect(try await count(orders.includeMany { $0.lines }.includeMany { $0.tags }) == 3)
+    expect(try await count(orders.include({ $0.customer }, by: .Query)) == 2)
+    expect(try await count(orders.includeMany({ $0.lines }, by: .Join).includeMany { $0.tags }, text: 5) == 2)
+
+    // Two columns for each of 1,000 keys are more than a condition may be deep.
+    expect(try await count(lines.includeMany { $0.parcels }, text: 2) == 3)
+}
+
+/// What follows is given each key once, and none that is NULL.
+@test
+async fn whatFollows() throws {
+    async fn following<Q: IncludedRows>(_ query: Q, _ rows: DataValue[][]) throws -> Statement {
+        let driver = TestDriver(name: "postgresql")
+        driver.on(try query.statement(PostgresDialect()).sql, columns: ["a", "b", "c"], rows: rows)
+        _ = try await query.all(on: try await Connection.open(driver, ConnectionString()))
+        return driver.statements[1]
+    }
+
+    let of: DataValue[][] = [[.Int(7), .Int(1), .Int(5)], [.Int(8), .Int(1), .Int(5)], [.Int(9), .Null, .Int(5)]]
+    let owners = await expectThrows(DataError.self) { _ = try await following(lines.include({ $0.order }, by: .Query), [[.Int(1), .Int(1), .Text("nut")]]) }
+    expect(owners?.kind == .Data)
+    expect(try await following(orders.include({ $0.customer }, by: .Query), of)
+        == Statement("SELECT \"t\".\"id\", \"t\".\"full_name\", \"t\".\"region_code\" FROM \"customers\" \"t\" WHERE \"t\".\"id\" IN ($1)", [.Int(1)]))
+    expect(try await following(orders.includeMany({ $0.tags }, tags.filter { $0.name != "red" }.orderBy { $0.name }), of)
+        == Statement("SELECT \"t\".\"id\", \"t\".\"name\", \"b\".\"order_id\" FROM \"tags\" \"t\" JOIN \"order_tags\" \"b\" ON \"b\".\"tag_id\" = \"t\".\"id\" "
+            + "WHERE NOT (\"t\".\"name\" = $1) AND \"b\".\"order_id\" IN ($2, $3, $4) ORDER BY \"t\".\"name\"", [.Text("red"), .Int(7), .Int(8), .Int(9)]))
+    let pairs = try await following(lines.includeMany { $0.parcels }, [[.Int(1), .Int(2), .Text("nut")], [.Int(1), .Int(3), .Text("nut")]])
+    expect(pairs.sql.hasSuffix("WHERE ((\"t\".\"order_id\" = $1 AND \"t\".\"place\" = $2) OR (\"t\".\"order_id\" = $3 AND \"t\".\"place\" = $4))"))
+}
+
+@test
+async fn nothingIsAskedForNothing() throws {
+    let driver = TestDriver(name: "sqlite")
+    let shop = try await Connection.open(driver, ConnectionString())
+    expect(try await full.all(on: shop).isEmpty)
+    expect(driver.statements.count == 1)
+}
+
+@test
+async fn mistakes() throws {
+    let shop = try await Connection.open(TestDriver(name: "sqlite"), ConnectionString())
+    for strategy in [LoadStrategy.Join, .Query] {
+        let paged = orders.includeMany({ $0.lines }, lines.page(1), by: strategy)
+        let error = await expectThrows(DataError.self) { _ = try await paged.all(on: shop) }
+        expect(error?.kind == .Usage && error?.message.contains("page") == true)
+    }
+
+    let deep = orders.includeMany({ $0.lines }, lines.includeMany({ $0.parcels }, parcels.page(1)))
+    await expectThrows(DataError.self) { _ = try await deep.all(on: shop) }
+
+    // Each is a compile error where a closure is given.
+    const column: Expression<(Order) -> Int> = { $0.total }
+    expectThrows(ExpressionError.self) { _ = try OneTerm(column) }
+    const whole: Expression<(Order) -> Order> = { $0 }
+    expectThrows(ExpressionError.self) { _ = try OneTerm(whole) }
+}
+
+/// One whose other is not there, though it is never none.
+@test
+async fn aMissingOne() throws {
+    let shop = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    try await create(shop)
+    _ = try await shop.execute("INSERT INTO lines VALUES (99, 1, 'nut')")
+    let error = await expectThrows(DataError.self) { _ = try await lines.include({ $0.order }, by: .Query).all(on: shop) }
+    expect(error?.kind == .Data && error?.message.contains("'order'") == true)
+    expect(try await lines.include({ $0.order }, by: .Join).all(on: shop).isEmpty)
+    await shop.close()
+}
+
+/// Text that is equal for the database alone is no row that is left out.
+@test
+async fn aKeyInOtherLetters() throws {
+    let shop = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    _ = try await shop.execute("CREATE TABLE regions (code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL)")
+    _ = try await shop.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, region_code TEXT)")
+    _ = try await shop.execute("INSERT INTO regions VALUES ('EU', 'Europe')")
+    _ = try await shop.execute("INSERT INTO customers VALUES (1, 'Ada', 'eu')")
+    expect(try await customers.include { $0.area }.all(on: shop)[0].1?.name == "Europe")
+    let error = await expectThrows(DataError.self) { _ = try await customers.include({ $0.area }, by: .Query).all(on: shop) }
+    expect(error?.kind == .Data)
+    await shop.close()
+}
+
+// ---- The rows ----------------------------------------------------------------
+
+let europe: Region = Region(code: "eu", name: "Europe")
+let ada: Customer = Customer(id: 1, fullName: "Ada", regionCode: "eu")
+let bob: Customer = Customer(id: 2, fullName: "Bob", regionCode: none)
+let first: Order = Order(id: 10, customerId: 1, total: 50)
+let second: Order = Order(id: 11, customerId: 1, total: 150)
+let third: Order = Order(id: 12, customerId: 2, total: 100)
+let fourth: Order = Order(id: 13, customerId: none, total: 350)
+let bill: Invoice = Invoice(id: try! UUID.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), orderId: 11)
+
+let shopLines: Line[] = [
+    Line(orderId: 10, place: 1, part: "bolt"), Line(orderId: 11, place: 1, part: "nail"), Line(orderId: 11, place: 2, part: "bolt"), Line(orderId: 12, place: 1, part: "nut"),
+]
+
+let red: Tag = Tag(id: 1, name: "red")
+let new: Tag = Tag(id: 2, name: "new")
+
+async fn create(_ shop: Connection) throws {
+    for table in [
+        "regions (code TEXT PRIMARY KEY, name TEXT NOT NULL)",
+        "customers (id BIGINT PRIMARY KEY, full_name TEXT NOT NULL, region_code TEXT)",
+        "orders (id BIGINT PRIMARY KEY, customer_id BIGINT, total INTEGER NOT NULL)",
+        "invoices (id UUID PRIMARY KEY, order_id INTEGER NOT NULL)",
+        "lines (order_id BIGINT NOT NULL, place INTEGER NOT NULL, part TEXT NOT NULL, PRIMARY KEY (order_id, place))",
+        "parcels (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, place INTEGER NOT NULL)",
+        "tags (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        "order_tags (order_id BIGINT NOT NULL, tag_id BIGINT NOT NULL, PRIMARY KEY (order_id, tag_id))",
+    ] {
+        _ = try await shop.execute("CREATE TABLE \(table)")
+    }
+}
+
+async fn fill(_ shop: Connection) throws {
+    try await create(shop)
+    try await insert([europe]).run(on: shop)
+    try await insert([ada, bob]).run(on: shop)
+    try await insert([first, second, third, fourth]).run(on: shop)
+    try await insert([bill]).run(on: shop)
+    try await insert(shopLines).run(on: shop)
+    try await insert([Parcel(id: 1, orderId: 11, place: 1), Parcel(id: 2, orderId: 11, place: 1), Parcel(id: 3, orderId: 10, place: 1)]).run(on: shop)
+    try await insert([red, new]).run(on: shop)
+    try await insert([OrderTag(orderId: 10, tagId: 1), OrderTag(orderId: 11, tagId: 1), OrderTag(orderId: 11, tagId: 2)]).run(on: shop)
+}
+
+async fn ones(_ shop: Connection, _ strategy: LoadStrategy) throws {
+    let byId = orders.orderBy { $0.id }
+    let withCustomers = try await byId.include({ $0.customer }, by: strategy).all(on: shop)
+    expect(withCustomers.map { $0.0 } == [first, second, third, fourth])
+    expect(withCustomers.map { $0.1 } == [ada, ada, bob, none])
+
+    let bills = try await byId.include({ $0.invoice }, by: strategy).all(on: shop)
+    expect(bills.map { $0.1 } == [none, bill, none, none])
+
+    // Beside each other, and one that is reached by another.
+    let three = try await lines.orderBy { $0.orderId }.orderBy { $0.place }
+        .include({ $0.order }, by: strategy).include({ $0.order.customer }, by: strategy).include({ $0.order.customer?.area }, by: strategy).all(on: shop)
+    expect(three.map { $0.0 } == shopLines)
+    expect(three.map { $0.1 } == [first, second, second, third])
+    expect(three.map { $0.2 } == [ada, ada, ada, bob])
+    expect(three.map { $0.3 } == [europe, europe, europe, none])
+}
+
+async fn manies(_ shop: Connection, _ strategy: LoadStrategy) throws {
+    let byId = orders.orderBy { $0.id }
+    let inOrder = lines.orderBy { $0.place }
+    let withLines = try await byId.includeMany({ $0.lines }, inOrder, by: strategy).all(on: shop)
+    expect(withLines.map { $0.0 } == [first, second, third, fourth])
+    expect(withLines.map { $0.1.count } == [1, 2, 1, 0])
+    expect(withLines[1].1 == [shopLines[1], shopLines[2]])
+
+    let part = "bolt"
+    let bolts = byId.includeMany({ $0.lines }, lines.filter { $0.part == part }, by: strategy)
+    expect(try await bolts.all(on: shop).map { $0.1.count } == [1, 1, 0, 0])
+    let ofAda = "Ada"
+    let through = byId.includeMany({ $0.lines }, lines.filter { $0.order.customer?.fullName == ofAda }, by: strategy)
+    expect(try await through.all(on: shop).map { $0.1.count } == [1, 2, 0, 0])
+
+    let tagged = try await byId.includeMany({ $0.tags }, tags.orderBy { $0.name }, by: strategy).all(on: shop)
+    expect(tagged.map { $0.1 } == [[red], [new, red], [], []])
+
+    // Two of them, which joined are each with each.
+    let both = try await byId.includeMany({ $0.lines }, inOrder, by: strategy).includeMany({ $0.tags }, tags.orderBy({ $0.id }, descending: true), by: strategy).all(on: shop)
+    expect(both.map { $0.1.map { $0.place } } == [[1], [1, 2], [1], []])
+    expect(both.map { $0.2 } == [[red], [new, red], [], []])
+
+    // One relationship twice.
+    let twice = byId.includeMany({ $0.lines }, lines.filter { $0.place == 1 }, by: strategy).includeMany({ $0.lines }, lines.filter { $0.place > 1 }, by: strategy)
+    let split = try await twice.all(on: shop)
+    expect(split.map { $0.1.count } == [1, 1, 1, 0] && split.map { $0.2.count } == [0, 1, 0, 0])
+
+    // Those of another row, by a key it may not have.
+    let siblings = try await byId.includeMany({ $0.customer!.orders }, orders.orderBy({ $0.total }, descending: true), by: strategy).all(on: shop)
+    expect(siblings.map { $0.1.map { $0.id } } == [[11, 10], [11, 10], [12], []])
+
+    // A page is of the rows, however many are beside them.
+    let page = orders.orderBy({ $0.total }, descending: true).page(2, from: 1).include({ $0.customer }, by: strategy).includeMany({ $0.lines }, inOrder, by: strategy)
+    let paged = try await page.all(on: shop)
+    expect(paged.map { $0.0.id } == [11, 12] && paged.map { $0.1 } == [ada, bob] && paged.map { $0.2.count } == [2, 1])
+    expect(try await orders.page(3).includeMany({ $0.lines }, by: strategy).all(on: shop).count == 3)
+}
+
+/// As many as a query can have, of either kind in the last place.
+async fn four(_ shop: Connection, _ strategy: LoadStrategy) throws {
+    let three = orders.filter { $0.id == 11 }.include({ $0.customer }, by: strategy).includeMany({ $0.lines }, by: strategy).includeMany({ $0.tags }, by: strategy)
+    let one = try await three.include({ $0.invoice }, by: strategy).only(on: shop)
+    expect(one?.0 == second && one?.1 == ada && one?.2.count == 2 && one?.3.count == 2 && one?.4 == bill)
+    let many = try await three.includeMany({ $0.customer!.orders }, by: strategy).only(on: shop)
+    expect(many?.1 == ada && many?.2.count == 2 && many?.3.count == 2 && many?.4.count == 2)
+}
+
+async fn nested(_ shop: Connection, _ outer: LoadStrategy, _ inner: LoadStrategy) throws {
+    let withParcels = lines.orderBy({ $0.place }, descending: true).include({ $0.order }, by: inner).includeMany({ $0.parcels }, parcels.orderBy({ $0.id }, descending: true), by: inner)
+    let all = try await orders.orderBy { $0.id }.includeMany({ $0.lines }, withParcels, by: outer).includeMany({ $0.tags }, by: outer).all(on: shop)
+    expect(all.map { $0.0.id } == [10, 11, 12, 13])
+    expect(all.map { $0.2.count } == [1, 2, 0, 0])
+    let its = all[1].1
+    expect(its.map { $0.0 } == [shopLines[2], shopLines[1]] && its.map { $0.1 } == [second, second])
+    expect(its.map { $0.2.map { $0.id } } == [[], [2, 1]])
+    expect(all[0].1[0].2.map { $0.id } == [3] && all[3].1.isEmpty)
+}
+
+async fn reading(_ shop: Connection) throws {
+    let all = orders.orderBy { $0.id }.includeMany({ $0.lines }, by: .Join)
+    expect(try await all.first(on: shop)?.0 == first)
+    expect(try await all.first(on: shop)?.1.count == 1)
+    expect(try await orders.filter { $0.id == 11 }.includeMany({ $0.lines }, by: .Join).only(on: shop)?.1.count == 2)
+    expect(try await orders.filter { $0.id == 99 }.includeMany { $0.lines }.only(on: shop) == none)
+    await expectThrows(DataError.self) { _ = try await all.only(on: shop) }
+    let order = try await full.all(on: shop)[1]
+    expect(order.0 == second && order.1 == ada && order.2.map { $0.1.count } == [2, 0])
+}
+
+async fn everything(_ shop: Connection) throws {
+    try await fill(shop)
+    for strategy in [LoadStrategy.Join, .Query] {
+        try await ones(shop, strategy)
+        try await manies(shop, strategy)
+        try await four(shop, strategy)
+        for inner in [LoadStrategy.Join, .Query] {
+            try await nested(shop, strategy, inner)
+        }
+    }
+
+    try await reading(shop)
+    await shop.close()
+}
+
+@test
+async fn onSqlite() throws {
+    try await everything(try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:")))
+}
+
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    // The length, the protocol's version 3.0, and the user.
+    var startup: U8[] = [0, 0, 0, 23, 0, 3, 0, 0]
+    startup.append(contentsOf: "user\0postgres\0\0".utf8Bytes())
+    try await connection.write(startup)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+@test
+async fn onPostgres() throws {
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = ["POSTGRES_PASSWORD": "pencil"]
+    image.arguments = ["postgres", "-c", "fsync=off"]
+    let server = try await TestServer.start(image, isReady: takesLogins)
+    let settings = try ConnectionString.parse("Host=127.0.0.1;Port=\(server.address.port);Username=postgres;Password=pencil")
+    try await everything(try await Connection.open(PostgresDriver(), settings))
+}
+
+/// All statements of one load are run on one connection of a source.
+@test
+async fn onADataSource() throws {
+    let source = try DataSource(driver: SqliteDriver(), connectionString: try ConnectionString.parse("Data Source=:memory:;Maximum Pool Size=1"))
+    try await source.withConnection { try await fill($0) }
+    let rows = try await full.all(on: source)
+    expect(rows.map { $0.2.count } == [1, 2, 1, 0])
+    source.close()
+}

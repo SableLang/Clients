@@ -1,0 +1,77 @@
+module Db
+
+import Sable.Data
+
+// The rows a statement gave, and where each of what they were loaded for is.
+final class LoadedStatement {
+    let rows: DataValue[][]
+
+    // The rows that are one each: in their order, with others that are of the
+    // same. None where each row is one of its own.
+    let places: RowPlace[]?
+
+    // Whether a joined row may be there several times for one it belongs to:
+    // once for each of another relationship's.
+    let isRepeating: Bool
+
+    init(_ rows: DataValue[][], _ plan: LoadPlan, links: Int[]) {
+        self.rows = rows
+        isRepeating = plan.manyCount > 1
+        var keys = plan.keys
+        for link in links {
+            if !keys.contains(link) {
+                keys.append(link)
+            }
+        }
+
+        places = plan.manies.isEmpty ? none : Self.distinct(rows, RowPlace(0, count: rows.count).rows, keys, from: 0)
+    }
+
+    var count: Int => places?.count ?? rows.count
+
+    fn place(_ i: Int) -> RowPlace => places == none ? RowPlace(i) : places![i]
+
+    // The rows of the places with the same key as one, in the order of the
+    // first of each. Those without a key are left out: nothing was joined.
+    static fn distinct(_ rows: DataValue[][], _ among: Int[], _ keys: Int[], from start: Int) -> RowPlace[] {
+        var all: RowPlace[] = []
+        var known: Dictionary<RowKey, Int> = [:]
+
+        // The row before, where it is of the one added last.
+        var last = -1
+        for row in among {
+            // The rows of one are most often together.
+            if last >= 0 && Self.isSame(rows[row], rows[last], keys, from: start) {
+                all[all.count - 1].add(row)
+                last = row
+                continue
+            }
+
+            guard let key = RowKey.of(rows[row], keys, from: start) else {
+                continue
+            }
+
+            if let i = known[key] {
+                all[i].add(row)
+                last = -1
+                continue
+            }
+
+            known[key] = all.count
+            all.append(RowPlace(row))
+            last = row
+        }
+
+        return all
+    }
+
+    static fn isSame(_ a: DataValue[], _ b: DataValue[], _ keys: Int[], from start: Int) -> Bool {
+        for key in keys {
+            if a[start + key] != b[start + key] || a[start + key].isNull {
+                return false
+            }
+        }
+
+        return true
+    }
+}

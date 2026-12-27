@@ -1,0 +1,90 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// A type for each number of relationships (#98, Rikarin/Sable#6520).
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// A query's rows with one relationship loaded beside each: `(T, A)`.
+/// `Query.include` and `includeMany` make it, and its own load more.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "singers")
+/// @derive(Serializable)
+/// struct Singer {
+///     @key
+///     var id: Int
+///     var name: String
+///
+///     @hasMany("singerId")
+///     var songs: Many<Song> => inQuery()
+/// }
+///
+/// @entity(table: "songs")
+/// @derive(Serializable)
+/// struct Song {
+///     @key
+///     var id: Int
+///     var singerId: Int
+///
+///     @belongsTo("singerId")
+///     var singer: Singer => inQuery()
+/// }
+///
+/// let songs = from(Song.self).orderBy { $0.id }.include { $0.singer }
+/// let sql = try! songs.statement(SqliteDialect()).sql
+/// assert(sql.contains("JOIN \"singers\" \"t_singer\" ON \"t_singer\".\"id\" = \"t\".\"singer_id\""))
+/// // For all rows: `for (singer, songs) in try await all.all(on: connection)`.
+/// let all = from(Singer.self).includeMany({ $0.songs }, from(Song.self).orderBy { $0.id })
+/// assert(!(try! all.statement(SqliteDialect()).sql.contains("songs")))
+/// ```
+public struct Included<T: Entity & Serializable, A>: IncludedRows {
+    public alias Root = T
+    public alias Result = (T, A)
+
+    /// How its rows are read.
+    public let load: QueryLoad<(T, A)>
+    let a: any RowPart<A>
+
+    const init(_ plan: LoadPlan, _ a: any RowPart<A>) {
+        self.a = a
+        load = QueryLoad(plan, IncludedRow<T, A>(a: a))
+    }
+
+    /// Each row with the one of a relationship, `{ $0.customer }`: none where it
+    /// may be none, and is. Joined, unless `by` says otherwise.
+    public const fn include<V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included2<T, A, V> {
+        let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
+        return Included2(plan, a, OneBeside<V>(plan.includes.count - 1))
+    }
+
+    /// Each row with all those of a relationship, `{ $0.lines }`. By a statement
+    /// of its own for all of them, unless `by` says otherwise.
+    public const fn includeMany<E: Entity & Serializable>(_ many: ManyTerm<T, E>, by strategy: LoadStrategy = .Query) -> Included2<T, A, E[]> {
+        return includeMany(many, from(E.self), by: strategy)
+    }
+
+    /// Each row with those of a relationship that the query has, in its order:
+    /// `includeMany({ $0.lines }, lines.filter { $0.isOpen })`. What the query
+    /// loads itself is beside each of them.
+    public const fn includeMany<E: Entity & Serializable, Q: EntityRows>(
+        _ many: ManyTerm<T, E>, _ query: Q, by strategy: LoadStrategy = .Query
+    ) -> Included2<T, A, Q.Result[]> where Q.Root == E {
+        let inner = query.load
+        let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
+        return Included2(plan, a, ManyBeside(plan.includes.count - 1, inner.part))
+    }
+}
+
+struct IncludedRow<T: Serializable, A>: RowPart<(T, A)> {
+    let a: any RowPart<A>
+
+    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A) {
+        return (try view.row(T.self, place), try a.read(view, place))
+    }
+}

@@ -1,0 +1,31 @@
+module Db
+
+// The rows of a statement that are of one: several, where many rows were joined
+// to it. Those after the first are most often right behind it, and are counted
+// then; the others are listed.
+struct RowPlace {
+    let first: Int
+    var count: Int
+    var others: Int[] = []
+
+    init(_ first: Int, count: Int = 1) {
+        self.first = first
+        self.count = count
+    }
+
+    mutating fn add(_ row: Int) {
+        if others.isEmpty && row == first + count {
+            count += 1
+        } else {
+            others.append(row)
+        }
+    }
+
+    var rows: Int[] {
+        get {
+            var rows = (first..<(first + count)).map { $0 }
+            rows.append(contentsOf: others)
+            return rows
+        }
+    }
+}

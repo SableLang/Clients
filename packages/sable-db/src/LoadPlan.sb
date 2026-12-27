@@ -1,0 +1,236 @@
+module Db
+
+// The statement that reads an entity's rows with what is joined to them, and
+// those that follow it: a value's columns are known by their places, not by
+// their names.
+struct LoadPlan {
+    let model: EntityModel
+
+    // The rows' own query, whose columns are left empty: `columns` has them.
+    var plan: QueryPlan
+    var columns: LoadColumn[] = []
+
+    // The tables of many rows for each of these, which are joined last: a page
+    // is of the rows without them.
+    var manies: JoinedMany[] = []
+    var includes: Inclusion[] = []
+
+    const init(_ model: EntityModel, _ plan: QueryPlan) {
+        self.model = model
+        self.plan = plan
+        self.plan.columns = []
+        for column in model.columns {
+            columns.append(LoadColumn(parts: SqlTranslator.column("t", column.name)))
+        }
+    }
+
+    const var keys: Int[] => places(of: model.keyNames())
+
+    // The entity's own columns come first.
+    const fn places(of names: String[]) -> Int[] {
+        var places: Int[] = []
+        for name in names {
+            for i in 0..<model.columns.count {
+                if model.columns[i].name == name {
+                    places.append(i)
+                }
+            }
+        }
+
+        return places
+    }
+
+    mutating const fn add(_ label: String, _ names: String[]) -> Int[] {
+        var places: Int[] = []
+        for name in names {
+            places.append(columns.count)
+            columns.append(LoadColumn(parts: SqlTranslator.column(label, name)))
+        }
+
+        return places
+    }
+
+    // Whether it is a table's rows, all of them and no more.
+    const var isTable: Bool => plan.joins.isEmpty && plan.filter.isEmpty && plan.order.isEmpty && manies.isEmpty && columns.count == model.columns.count
+
+    // How many tables of many rows its statement joins, one in another too.
+    var manyCount: Int {
+        get {
+            var count = 0
+            for include in includes {
+                if case .Many(_, let load) = include {
+                    count += 1 + load.manyCount
+                }
+            }
+
+            return count
+        }
+    }
+
+    // ---- What is loaded with the rows ----------------------------------------
+
+    mutating const fn include(_ path: RelationPath, _ target: LoadPlan, isMany: Bool, by strategy: LoadStrategy) {
+        plan.join(strategy == .Join && !isMany ? path.joins : path.way)
+        if strategy == .Join && !isMany {
+            let start = columns.count
+            for column in target.model.columns {
+                columns.append(LoadColumn(parts: SqlTranslator.column(path.label, column.name)))
+            }
+
+            includes.append(.One(start: start, target.model))
+            return
+        }
+
+        // The columns that say which rows belong together, on both sides.
+        let relation = path.relation
+        let ownNames = relation.kind == .BelongsTo ? path.source.names(of: relation.fields) : path.source.keyNames()
+        let own = path.from == "t" ? places(of: ownNames) : add(path.from, ownNames)
+        var other = target
+        var links: Int[] = []
+        if let through = relation.through {
+            let between = through.entityModel()
+            var parts: SqlPart[] = [.Text(" JOIN ")]
+            parts.append(contentsOf: SqlTranslator.table(between.table, between.schema, "b"))
+            parts.append(.Text(" ON "))
+            parts.append(contentsOf: SqlTranslator.link(between.step(target.model.keyNames(), between.names(of: relation.throughFields)), "t", "b"))
+            other.plan.join([JoinedTable(label: "b", parts: parts)])
+            links = other.add("b", between.names(of: relation.fields))
+        } else {
+            links = other.places(of: relation.kind == .BelongsTo ? target.model.keyNames() : target.model.names(of: relation.fields))
+        }
+
+        if strategy == .Query {
+            includes.append(.Following(FollowingLoad(name: relation.name, keys: own, load: other, links: links)))
+            return
+        }
+
+        var label = path.label
+        for many in manies {
+            if many.label == label {
+                label = "\(path.label)_\(manies.count)"
+            }
+        }
+
+        let start = columns.count
+        let many = JoinedMany(label, other, keys: own, links: links)
+        for part in many.columns {
+            columns.append(LoadColumn(parts: part, isOfMany: true))
+        }
+
+        manies.append(many)
+        includes.append(.Many(start: start, other))
+    }
+
+    // ---- The statement -------------------------------------------------------
+
+    // Its queries' pages where they have no meaning: a database would take the
+    // page of all rows, and not of each parent's.
+    const fn mistake() -> String? {
+        for include in includes {
+            let load: LoadPlan? = match include {
+                case .One(_, _)          => none
+                case .Many(_, let load)  => load
+                case .Following(let one) => one.load
+            }
+
+            if let load = load {
+                if load.plan.isPaged {
+                    return "the rows of a relationship are loaded without a page: it would be one of all of them"
+                }
+
+                if let inner = load.mistake() {
+                    return inner
+                }
+            }
+        }
+
+        return none
+    }
+
+    const fn finished() -> QueryPlan {
+        var plan = self.plan
+        var all: SqlPart[][] = []
+        for column in columns {
+            all.append(column.parts)
+        }
+
+        if !manies.isEmpty && plan.isPaged {
+            // The page is of these rows, before others are joined to them.
+            var inner = plan
+            inner.columns = []
+            for i in 0..<columns.count {
+                if !columns[i].isOfMany {
+                    inner.columns.append(contentsOf: Self.named(columns[i].parts, i, isFirst: inner.columns.isEmpty))
+                    all[i] = SqlTranslator.column("t", "c\(i)")
+                }
+            }
+
+            if !plan.order.isEmpty {
+                inner.columns.append(contentsOf: Self.place(plan.order))
+                inner.order = [.Name("place")]
+            }
+
+            plan = QueryPlan(columns: [], of: inner)
+            if !inner.order.isEmpty {
+                plan.order = SqlTranslator.column("t", "place")
+            }
+        }
+
+        for many in manies {
+            var parts = many.table
+            for i in 0..<many.keys.count {
+                parts.append(.Text(i == 0 ? " ON " : " AND "))
+                parts.append(contentsOf: many.columns[many.links[i]])
+                parts.append(.Text(" = "))
+                parts.append(contentsOf: all[many.keys[i]])
+            }
+
+            plan.join([JoinedTable(label: many.label, parts: parts)])
+            if many.isOrdered {
+                plan.order(SqlTranslator.column(many.label, "place"), descending: false, isOptional: false)
+            }
+        }
+
+        for column in all {
+            if !plan.columns.isEmpty {
+                plan.columns.append(.Text(", "))
+            }
+
+            plan.columns.append(contentsOf: column)
+        }
+
+        return plan
+    }
+
+    // As a table within another statement, whose columns are `c0`, `c1` and so
+    // on, with a row's place where they have an order.
+    const fn within() -> QueryPlan {
+        var plan = finished()
+        let order = plan.order
+        plan.order = []
+        plan.columns = []
+        for i in 0..<columns.count {
+            plan.columns.append(contentsOf: Self.named(columns[i].parts, i, isFirst: i == 0))
+        }
+
+        if !order.isEmpty {
+            plan.columns.append(contentsOf: Self.place(order))
+        }
+
+        return plan
+    }
+
+    static const fn named(_ parts: SqlPart[], _ place: Int, isFirst: Bool) -> SqlPart[] {
+        var all: SqlPart[] = isFirst ? [] : [.Text(", ")]
+        all.append(contentsOf: parts)
+        all.append(contentsOf: [.Text(" AS "), .Name("c\(place)")])
+        return all
+    }
+
+    static const fn place(_ order: SqlPart[]) -> SqlPart[] {
+        var all: SqlPart[] = [.Text(", row_number() OVER (ORDER BY ")]
+        all.append(contentsOf: order)
+        all.append(contentsOf: [.Text(") AS "), .Name("place")])
+        return all
+    }
+}

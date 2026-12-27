@@ -1,0 +1,39 @@
+module Db
+
+import Sable.Data
+
+/// A query with relationships loaded, which can be run.
+public protocol IncludedRows: EntityRows { }
+
+extension IncludedRows {
+    /// The first statement, as the dialect writes it. Those for relationships
+    /// loaded by a query of their own follow it, with the keys it gave.
+    public fn statement(_ dialect: any SqlDialect) throws -> Statement => try load.statement(dialect)
+
+    /// All of its rows. On a `DataSource` its statements have one connection.
+    ///
+    /// Each statement sees what is written by then. For all to see the same,
+    /// run it in a transaction with `.RepeatableRead`.
+    public async fn all<C: QueryRunner>(on runner: C) throws -> Result[] => try await runner.loadRows(load)
+
+    /// Its first row, or none.
+    public async fn first<C: QueryRunner>(on runner: C) throws -> Result? => try await atMost(1, on: runner).first
+
+    /// Its only row, or none. Throws a `DataError` of kind `.Data` where
+    /// there are more.
+    public async fn only<C: QueryRunner>(on runner: C) throws -> Result? {
+        let rows = try await atMost(2, on: runner)
+        if rows.count > 1 {
+            throw DataError(.Data, "the query has more than one row")
+        }
+
+        return rows.first
+    }
+
+    async fn atMost<C: QueryRunner>(_ count: Int, on runner: C) throws -> Result[] {
+        var few = load
+        let limit = few.plan.plan.limit
+        few.plan.plan.limit = limit == none || limit! > count ? count : limit
+        return try await runner.loadRows(few)
+    }
+}

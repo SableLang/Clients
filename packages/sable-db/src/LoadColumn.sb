@@ -1,0 +1,12 @@
+module Db
+
+// A column a load reads, and whether it is of a table with many rows for each.
+struct LoadColumn {
+    let parts: SqlPart[]
+    let isOfMany: Bool
+
+    const init(parts: SqlPart[], isOfMany: Bool = false) {
+        self.parts = parts
+        self.isOfMany = isOfMany
+    }
+}

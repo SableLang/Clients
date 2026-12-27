@@ -1,0 +1,42 @@
+module Db
+
+// Where a closure such as `{ $0.order.customer }` leads: the last relationship
+// of it, and the row that one is of, which what is before it is joined for.
+struct RelationPath {
+    let relation: EntityRelation
+
+    // The entity it is a relationship of, and the name its table has.
+    let source: EntityModel
+    let from: String
+
+    // The tables on the way, and with that of a relationship to one.
+    let way: JoinedTable[]
+    let joins: JoinedTable[]
+
+    const var label: String => "\(from)_\(relation.name)"
+
+    // All rows of the entity it leads to.
+    const var target: LoadPlan {
+        get {
+            let model = relation.target.entityModel()
+            return LoadPlan(model, QueryPlan(columns: [], source: SqlTranslator.table(model.table, model.schema, "t")))
+        }
+    }
+
+    const init(_ body: ExpressionNode, _ entity: any Entity.Type, isMany: Bool) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", entity)])
+        guard let (of, owner, relation) = translator.relation(body) else {
+            throw ExpressionError("this is no relationship of the row", at: body)
+        }
+
+        from = try translator.row(of).label
+        way = translator.joins[0]
+        if !isMany {
+            _ = try translator.row(body)
+        }
+
+        self.relation = relation
+        source = owner.entityModel()
+        joins = translator.joins[0]
+    }
+}

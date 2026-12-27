@@ -1,0 +1,9 @@
+module Db
+
+// What is loaded with a row, and where it is: from the column on, or in the
+// rows of another statement.
+union Inclusion {
+    One(start: Int, EntityModel)
+    Many(start: Int, LoadPlan)
+    Following(FollowingLoad)
+}

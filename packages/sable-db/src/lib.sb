@@ -12,9 +12,10 @@ module Db
 // databases write differently. And writing (#35): entities (EntityWrite,
 // EntityWrites), by a query (QueryUpdate, QueryDeletion), and several of them
 // in the order they can be done in (UnitOfWork), all by way of RowWrite.
+// And loading what belongs to the rows with them (#34): `include` and
+// `includeMany`, planned by LoadPlan while compiling and read by LoadView.
 //
-// Planned in #34, #36 and #37: loading relationships, a database's schema and
-// migrations. docs/query-layer.md has the design (#30).
+// Planned in #36 and #37: a database's schema and migrations. docs/query-layer.md has the design (#30).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it, and what extends a type of Sable.Data is in one

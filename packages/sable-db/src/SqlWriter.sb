@@ -90,15 +90,16 @@ public struct SqlWriter {
                     values.append(try ValueEncoder.value(value))
                     appendStored(values.count)
                 }
-                case .Equals(let of, let value)  => try writeEquals(of, try ValueEncoder.value(value))
-                case .In(let of, let list)       => try writeIn(of, try ValueEncoder.list(list))
-                case .Between(let of, let range) => try writeBetween(of, range)
-                case .InQuery(let of, let query) => try writeInQuery(of, query)
-                case .Call(let function, let of) => try dialect.write(function, of.map { SqlArgument(parts: $0) }, to: &self)
-                case .Key(let name)              => try writeKey(name)
-                case .Nulls(let isFirst)         => sql += dialect.nulls(first: isFirst)
-                case .Query(let plan)            => try write(plan)
-                case .Raw(let text, let values)  => try writeRaw(text, values)
+                case .Equals(let of, let value)   => try writeEquals(of, try ValueEncoder.value(value))
+                case .In(let of, let list)        => try writeIn(of, try ValueEncoder.list(list))
+                case .Between(let of, let range)  => try writeBetween(of, range)
+                case .InQuery(let of, let query)  => try writeInQuery(of, query)
+                case .Keys(let columns, let keys) => try writeKeys(columns, keys)
+                case .Call(let function, let of)  => try dialect.write(function, of.map { SqlArgument(parts: $0) }, to: &self)
+                case .Key(let name)               => try writeKey(name)
+                case .Nulls(let isFirst)          => sql += dialect.nulls(first: isFirst)
+                case .Query(let plan)             => try write(plan)
+                case .Raw(let text, let values)   => try writeRaw(text, values)
             }
         }
     }
@@ -138,6 +139,34 @@ public struct SqlWriter {
         sql += values.count == list.count ? ") AND " : ") OR "
         try write(of)
         sql += values.count == list.count ? " IS NOT NULL)" : " IS NULL)"
+    }
+
+    mutating fn writeKeys(_ columns: SqlPart[][], _ keys: DataValue[][]) throws {
+        if columns.count == 1 {
+            try write(columns[0])
+            sql += " IN ("
+            for i in 0..<keys.count {
+                sql += i == 0 ? "" : ", "
+                append(value: keys[i][0])
+            }
+
+            sql += ")"
+            return
+        }
+
+        for i in 0..<keys.count {
+            sql += i == 0 ? "((" : " OR ("
+            for column in 0..<columns.count {
+                sql += column == 0 ? "" : " AND "
+                try write(columns[column])
+                sql += " = "
+                append(value: keys[i][column])
+            }
+
+            sql += ")"
+        }
+
+        sql += ")"
     }
 
     mutating fn writeBetween(_ of: SqlPart[], _ range: any Any) throws {

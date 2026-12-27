@@ -1,0 +1,35 @@
+module Db
+
+import Sable.Data
+
+// A key's values, to find rows by.
+@derive(Hashable)
+union RowKey {
+    Number(Int)
+    Text(String)
+
+    // None where one of them is NULL: such a key is no row's.
+    static fn of(_ values: DataValue[], _ places: Int[], from start: Int) -> RowKey? {
+        if places.count == 1 {
+            return match values[start + places[0]] {
+                case .Null            => none
+                case .Int(let value)  => .Number(value)
+                case .Text(let value) => .Text(value)
+                case let value        => .Text(value.description())
+            }
+        }
+
+        var text = ""
+        for place in places {
+            let value = values[start + place]
+            if value.isNull {
+                return none
+            }
+
+            let one = value.description()
+            text += "\(one.count):\(one)"
+        }
+
+        return .Text(text)
+    }
+}

@@ -38,7 +38,7 @@ And what they share, which is not for programs:
 |---|---|---|---|---|
 | `sable-wire` | `Wire` | framed reading, TCP and Unix sockets, and changing to TLS midway | written | [#6](https://github.com/SableLang/Clients/issues/6) |
 | | `Wire.Sasl` | PLAIN, SCRAM and OAUTHBEARER | written | [#7](https://github.com/SableLang/Clients/issues/7) |
-| `sable-db` | `Db` | a query layer on `Sable.Data`, for any driver | joined rows as several values, one-to-many joins, lists as parameters, entities, [typed queries and writes](docs/query-layer.md) on PostgreSQL and SQLite, and a unit of work | [#29](https://github.com/SableLang/Clients/issues/29)–[#38](https://github.com/SableLang/Clients/issues/38) |
+| `sable-db` | `Db` | a query layer on `Sable.Data`, for any driver | joined rows as several values, one-to-many joins, lists as parameters, entities, [typed queries and writes](docs/query-layer.md) on PostgreSQL and SQLite, relationships loaded with the rows, and a unit of work | [#29](https://github.com/SableLang/Clients/issues/29)–[#38](https://github.com/SableLang/Clients/issues/38) |
 | `sable-client-testing` | `ClientTesting` | for the clients' tests, never published: servers in containers, a scripted peer, certificates | written | [#5](https://github.com/SableLang/Clients/issues/5) |
 
 These are decided to be packages of their own too, and are added by the

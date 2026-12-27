@@ -2,9 +2,10 @@
 
 The typed queries of `sable-db`: how they are made and what they mean. Reading
 ([#32](https://github.com/SableLang/Clients/issues/32),
-[#33](https://github.com/SableLang/Clients/issues/33)) and writing
-([#35](https://github.com/SableLang/Clients/issues/35)) are built; loading
-relationships and migrations are not.
+[#33](https://github.com/SableLang/Clients/issues/33)), loading relationships
+([#34](https://github.com/SableLang/Clients/issues/34)) and writing
+([#35](https://github.com/SableLang/Clients/issues/35)) are built; migrations
+are not.
 
 ## In short
 
@@ -155,8 +156,7 @@ when the customer was not loaded. If it is `none`, "not loaded" and "has none"
 look the same, and an empty `lines` is a wrong answer without an error. So a
 value has its columns only, and what was loaded with it is beside it in the
 result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
-`decodeGroups` give already. Loading is
-[#34](https://github.com/SableLang/Clients/issues/34)'s.
+`decodeGroups` give too. "Loading relationships" says how.
 
 **What it costs.** `order.customer` on a value compiles, and traps with a
 message, as Sable has no way to say that a member is for expressions alone
@@ -184,6 +184,73 @@ Each is a `Selection`, which `all`, `first`, `only` and `stream` run on a
 connection or a data source. Another query may ask whether it contains a value.
 
 A tuple is no result, as it has no names for its columns.
+
+## Loading relationships
+
+```sable
+let found = try await orders
+    .filter { $0.total > least }
+    .include { $0.customer }                                  // Customer?
+    .includeMany { $0.lines }                                 // Line[]
+    .all(on: source)
+for (order, customer, lines) in found { … }
+
+// Filtered and ordered, and with what belongs to those: any query of the entity.
+orders.includeMany({ $0.lines }, lines.filter { $0.isOpen }.orderBy { $0.place }.include { $0.part })   // (Order, (Line, Part)[])
+
+// One further on, without what is between.
+lines.include { $0.order.customer }                           // (Line, Customer?)
+```
+
+They come last, as `select` does, up to four in a query and any number deep.
+`all`, `first` and `only` run it.
+
+**How they are loaded** is the caller's to say, by `by: .Join` or `by: .Query`:
+
+| | `.Join`: in the same statement | `.Query`: a statement for each relationship |
+|---|---|---|
+| `include` | **the default** | the rows' keys are given to a second statement |
+| `includeMany` | each row is sent once for each of its many; with two such relationships, once for each pair | **the default** |
+
+- **The number of statements** does not depend on the number of rows: one, and
+  one for each relationship that has its own, also for those within others. Only
+  very many keys are split: more than half of what a statement may have values
+  (16,383 on SQLite, 32,767 on PostgreSQL), or 500 where a key is of several
+  columns. Where there are no rows, or no keys, nothing more is asked.
+- **A page is of the rows**, also where many are joined to them: the page is a
+  query within then. A page of what is loaded is an error, as it would be one
+  of all the rows' together, and not of each one's.
+- **Order:** the rows have the query's, and the many beside each that of their
+  own query; without one, any.
+- **Several statements** each see what is written by then. For all to see the
+  same, run them in a transaction with `.RepeatableRead`. On a `DataSource` they
+  have one connection.
+- **A row whose other is missing** though it is never none, as a foreign key
+  would not allow: with `.Join` the row is left out, as in any query, and with
+  `.Query` it is an error.
+- **Text as a key** that only the database finds equal, in a column that ignores
+  case, is found with `.Join`, and is an error with `.Query`: never a row left
+  out unnoticed.
+
+**Nothing is loaded on first use.** `order.customer` could not say that it asks
+the database, which is how a program comes to ask once for each row.
+
+### What it costs
+
+1,000 orders of 100 customers with three lines each, in SQLite's memory:
+
+| | This layer | ADO.NET, the SQL given | EF Core, compiled |
+|---|---|---|---|
+| one order, its customer and lines | 10.3 µs | 8.9 µs | 20 µs |
+| all, with the customers joined | 0.48 ms | 0.53 ms | 1.2 ms |
+| all, with the lines by a query (the default) | 2.3 ms | 5.2 ms | 5.1 ms |
+| all, with the lines joined | 2.3 ms | 2.0 ms | 6.7 ms |
+
+Two are behind SQL and reading written by hand for ADO.NET: its join reads an
+order's columns once where they are sent three times, and a statement for few
+rows is as long in `Sable.Data` as in the database (Rikarin/Sable#6513). These
+are `sable bench -p sable-db IncludesBench`, and the program in
+[#34](https://github.com/SableLang/Clients/issues/34), in runs that alternated.
 
 ## Writing
 

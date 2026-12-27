@@ -1,0 +1,13 @@
+module Db
+
+/// How the rows of a relationship are loaded with those they belong to.
+@derive(Equatable, Debug)
+public enum LoadStrategy: Sendable {
+    /// In the same statement. A row with several others is sent once for each,
+    /// and with two such relationships once for each pair.
+    Join
+
+    /// By a statement of its own, for all the rows at once, whose keys it is
+    /// given.
+    Query
+}

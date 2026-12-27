@@ -1,0 +1,104 @@
+module IncludesBench
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+import Sqlite
+
+// What loading relationships costs (#34), on tables in memory: 1,000 orders of
+// 100 customers with three lines each, by each strategy, and one order.
+
+@entity(table: "customers")
+@derive(Serializable)
+struct Customer {
+    @key
+    var id: Int
+
+    var name: String
+}
+
+@entity(table: "orders")
+@derive(Serializable)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int
+    var total: Int
+    var note: String
+
+    @belongsTo("customerId")
+    var customer: Customer => inQuery()
+
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
+}
+
+@entity(table: "lines")
+@derive(Serializable)
+struct Line {
+    @key
+    var id: Int
+
+    var orderId: Int
+    var part: String
+
+    @belongsTo("orderId")
+    var order: Order => inQuery()
+}
+
+const orders: Query<Order> = from(Order.self)
+
+const customersJoined: Included<Order, Customer> = orders.orderBy { $0.id }.include { $0.customer }
+const customersAfter: Included<Order, Customer> = orders.orderBy { $0.id }.include({ $0.customer }, by: .Query)
+const linesJoined: Included<Order, Line[]> = orders.orderBy { $0.id }.includeMany({ $0.lines }, by: .Join)
+const linesAfter: Included<Order, Line[]> = orders.orderBy { $0.id }.includeMany { $0.lines }
+
+async fn shop() throws -> Connection {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    for sql in [
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT NOT NULL, total INT NOT NULL, note TEXT NOT NULL)",
+        "CREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INT NOT NULL, part TEXT NOT NULL)",
+        "CREATE INDEX lines_order ON lines (order_id)",
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO customers SELECT i, 'customer ' || i FROM n",
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO orders SELECT i, i % 100 + 1, i * 10, 'note ' || i FROM n",
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO lines SELECT i, i % 1000 + 1, 'part ' || i FROM n",
+    ] {
+        _ = try await connection.execute(sql)
+    }
+
+    return connection
+}
+
+@bench
+async fn oneWithLines(_ b: Bencher) {
+    let shop = try! await shop()
+    let id = 500
+    await b.iterateAsync { try! await orders.filter { $0.id == id }.include { $0.customer }.includeMany { $0.lines }.all(on: shop) }
+}
+
+@bench
+async fn manyWithCustomersJoined(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await customersJoined.all(on: shop) }
+}
+
+@bench
+async fn manyWithCustomersAfter(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await customersAfter.all(on: shop) }
+}
+
+@bench
+async fn manyWithLinesJoined(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await linesJoined.all(on: shop) }
+}
+
+@bench
+async fn manyWithLinesAfter(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await linesAfter.all(on: shop) }
+}

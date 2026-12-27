@@ -1,0 +1,17 @@
+module Db
+
+import Sable.Serialize
+
+/// A query of an entity's rows, alone or with what is loaded beside them: a
+/// `Query`, or one of those `include` and `includeMany` make of it. Each may be
+/// what is loaded of a relationship to many.
+public protocol EntityRows {
+    /// The entity.
+    associatedtype Root: Entity & Serializable
+
+    /// What each row is read as: the entity, or a tuple that begins with it.
+    associatedtype Result
+
+    /// How the rows are read.
+    const var load: QueryLoad<Result> { get }
+}

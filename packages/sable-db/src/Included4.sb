@@ -1,0 +1,31 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// A type for each number of relationships (#98, Rikarin/Sable#6520).
+
+/// A query's rows with four relationships loaded beside each: `(T, A, B, C, D)`.
+/// See `Included`.
+public struct Included4<T: Entity & Serializable, A, B, C, D>: IncludedRows {
+    public alias Root = T
+    public alias Result = (T, A, B, C, D)
+
+    /// How its rows are read.
+    public let load: QueryLoad<(T, A, B, C, D)>
+
+    const init(_ plan: LoadPlan, _ a: any RowPart<A>, _ b: any RowPart<B>, _ c: any RowPart<C>, _ d: any RowPart<D>) {
+        load = QueryLoad(plan, Included4Row<T, A, B, C, D>(a: a, b: b, c: c, d: d))
+    }
+}
+
+struct Included4Row<T: Serializable, A, B, C, D>: RowPart<(T, A, B, C, D)> {
+    let a: any RowPart<A>
+    let b: any RowPart<B>
+    let c: any RowPart<C>
+    let d: any RowPart<D>
+
+    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A, B, C, D) {
+        return (try view.row(T.self, place), try a.read(view, place), try b.read(view, place), try c.read(view, place), try d.read(view, place))
+    }
+}

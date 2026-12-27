@@ -30,7 +30,10 @@ import Sable.Serialize
 /// let statement = try! heavy.statement(PostgresDialect())
 /// assert(statement == Statement("SELECT \"t\".\"id\" FROM \"parcels\" \"t\" WHERE (\"t\".\"weight\" > $1) ORDER BY \"t\".\"id\"", [.Int(5)]))
 /// ```
-public struct Query<T: Entity & Serializable> {
+public struct Query<T: Entity & Serializable>: EntityRows {
+    public alias Root = T
+    public alias Result = T
+
     let plan: QueryPlan
 
     const init(_ plan: QueryPlan) {
@@ -82,6 +85,33 @@ public struct Query<T: Entity & Serializable> {
         plan.columns = choice.parts
         return Selection(plan)
     }
+
+    /// Each row with the one of a relationship, `{ $0.customer }`: none where it
+    /// may be none, and is. Joined, unless `by` says otherwise.
+    public const fn include<V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included<T, V> {
+        let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
+        return Included(plan, OneBeside<V>(plan.includes.count - 1))
+    }
+
+    /// Each row with all those of a relationship, `{ $0.lines }`. By a statement
+    /// of its own for all of them, unless `by` says otherwise.
+    public const fn includeMany<E: Entity & Serializable>(_ many: ManyTerm<T, E>, by strategy: LoadStrategy = .Query) -> Included<T, E[]> {
+        return includeMany(many, from(E.self), by: strategy)
+    }
+
+    /// Each row with those of a relationship that the query has, in its order:
+    /// `includeMany({ $0.lines }, lines.filter { $0.isOpen })`. What the query
+    /// loads itself is beside each of them.
+    public const fn includeMany<E: Entity & Serializable, Q: EntityRows>(
+        _ many: ManyTerm<T, E>, _ query: Q, by strategy: LoadStrategy = .Query
+    ) -> Included<T, Q.Result[]> where Q.Root == E {
+        let inner = query.load
+        let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
+        return Included(plan, ManyBeside(plan.includes.count - 1, inner.part))
+    }
+
+    /// How its rows are read, for one that loads them beside others.
+    public const var load: QueryLoad<T> => QueryLoad(LoadPlan(T.entityModel(), plan), WholeRow<T>())
 
     /// The rows with a column set to the value, once it is run: an `UPDATE`.
     /// More can be set after it. A none for a column that is never none is an

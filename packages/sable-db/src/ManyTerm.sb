@@ -1,0 +1,12 @@
+module Db
+
+/// A relationship to many, `{ $0.lines }`, or one of another row:
+/// `{ $0.order.lines }`. Anything else is a compile error there.
+public struct ManyTerm<T: Entity, E>: FromExpression {
+    public alias Function = (T) -> Many<E>
+    let path: RelationPath
+
+    public const init(_ expression: Expression<(T) -> Many<E>>) throws(ExpressionError) {
+        path = try RelationPath(expression.body, T.self, isMany: true)
+    }
+}

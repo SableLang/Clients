@@ -1,0 +1,60 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// A type for each number of relationships (#98, Rikarin/Sable#6520).
+
+/// A query's rows with three relationships loaded beside each: `(T, A, B, C)`.
+/// See `Included`.
+public struct Included3<T: Entity & Serializable, A, B, C>: IncludedRows {
+    public alias Root = T
+    public alias Result = (T, A, B, C)
+
+    /// How its rows are read.
+    public let load: QueryLoad<(T, A, B, C)>
+    let a: any RowPart<A>
+    let b: any RowPart<B>
+    let c: any RowPart<C>
+
+    const init(_ plan: LoadPlan, _ a: any RowPart<A>, _ b: any RowPart<B>, _ c: any RowPart<C>) {
+        self.a = a
+        self.b = b
+        self.c = c
+        load = QueryLoad(plan, Included3Row<T, A, B, C>(a: a, b: b, c: c))
+    }
+
+    /// Each row with the one of a relationship, `{ $0.customer }`: none where it
+    /// may be none, and is. Joined, unless `by` says otherwise.
+    public const fn include<V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included4<T, A, B, C, V> {
+        let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
+        return Included4(plan, a, b, c, OneBeside<V>(plan.includes.count - 1))
+    }
+
+    /// Each row with all those of a relationship, `{ $0.lines }`. By a statement
+    /// of its own for all of them, unless `by` says otherwise.
+    public const fn includeMany<E: Entity & Serializable>(_ many: ManyTerm<T, E>, by strategy: LoadStrategy = .Query) -> Included4<T, A, B, C, E[]> {
+        return includeMany(many, from(E.self), by: strategy)
+    }
+
+    /// Each row with those of a relationship that the query has, in its order:
+    /// `includeMany({ $0.lines }, lines.filter { $0.isOpen })`. What the query
+    /// loads itself is beside each of them.
+    public const fn includeMany<E: Entity & Serializable, Q: EntityRows>(
+        _ many: ManyTerm<T, E>, _ query: Q, by strategy: LoadStrategy = .Query
+    ) -> Included4<T, A, B, C, Q.Result[]> where Q.Root == E {
+        let inner = query.load
+        let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
+        return Included4(plan, a, b, c, ManyBeside(plan.includes.count - 1, inner.part))
+    }
+}
+
+struct Included3Row<T: Serializable, A, B, C>: RowPart<(T, A, B, C)> {
+    let a: any RowPart<A>
+    let b: any RowPart<B>
+    let c: any RowPart<C>
+
+    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A, B, C) {
+        return (try view.row(T.self, place), try a.read(view, place), try b.read(view, place), try c.read(view, place))
+    }
+}

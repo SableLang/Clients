@@ -1,0 +1,59 @@
+module Db
+
+import Sable.Data
+
+// Which rows of a following statement belong to which before it. Each distinct
+// key has a number; its rows are a chain, in the order they came in.
+final class LoadedLink {
+    // The key's number of each row before, or -1.
+    var numbers: Int[] = []
+    var keys: DataValue[][] = []
+    var known: Dictionary<RowKey, Int> = [:]
+
+    // The first and the last row of each key, and the one after each row.
+    var firsts: Int[] = []
+    var lasts: Int[] = []
+    var nexts: Int[] = []
+
+    init(_ rows: DataValue[][], _ places: Int[], from start: Int) {
+        numbers.reserveCapacity(rows.count)
+        for row in rows {
+            guard let key = RowKey.of(row, places, from: start) else {
+                numbers.append(-1)
+                continue
+            }
+
+            if let number = known[key] {
+                numbers.append(number)
+                continue
+            }
+
+            known[key] = keys.count
+            numbers.append(keys.count)
+            keys.append(places.map { row[start + $0] })
+        }
+    }
+
+    fn join(_ rows: LoadedStatement, _ following: FollowingLoad) throws(DataError) {
+        firsts = Int[](repeating: -1, count: keys.count)
+        lasts = firsts
+        nexts = Int[](repeating: -1, count: rows.count)
+        for i in 0..<rows.count {
+            // The database found it by the key, so it is there, unless what is
+            // equal there is not here: text in a column that ignores case.
+            guard let key = RowKey.of(rows.rows[rows.place(i).first], following.links, from: 0), let number = known[key] else {
+                throw DataError(.Data, "a row of '\(following.name)' has a key that is written unlike the one it belongs to")
+            }
+
+            if firsts[number] < 0 {
+                firsts[number] = i
+            } else {
+                nexts[lasts[number]] = i
+            }
+
+            lasts[number] = i
+        }
+    }
+
+    fn first(for row: Int) -> Int => numbers[row] < 0 ? -1 : firsts[numbers[row]]
+}

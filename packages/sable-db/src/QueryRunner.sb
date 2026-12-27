@@ -12,6 +12,9 @@ public protocol QueryRunner {
     /// `home.street` is the field `street` of the struct in the field `home`.
     fn allRows<R: Serializable>(_ type: R.Type, of statement: Statement) async throws -> R[]
 
+    /// The rows, with what is loaded beside them, all by one connection.
+    fn loadRows<R>(_ load: QueryLoad<R>) async throws -> R[]
+
     /// Runs the statement, and gives how many rows it changed.
     fn execute(_ statement: Statement) async throws -> Int
 
@@ -32,6 +35,19 @@ extension Connection: QueryRunner {
         return all
     }
 
+    public async fn loadRows<R>(_ load: QueryLoad<R>) throws -> R[] => try await load.run(on: self)
+
+    // The rows' values, not read as anything yet.
+    async fn valuesOfRows(_ statement: Statement) throws -> DataValue[][] {
+        let rows = try await query(statement)
+        var all: DataValue[][] = []
+        while let row = try await rows.next() {
+            all.append(row.values)
+        }
+
+        return all
+    }
+
     public async fn write(_ rows: RowWrite) throws -> DataValue[][] => try await rows.run(on: self)
 }
 
@@ -43,6 +59,13 @@ extension DataSource: QueryRunner {
         // connection's holds.
         return try await withConnection { connection in
             return unsafe { try await connection.allRows(type, of: statement) }
+        }
+    }
+
+    public async fn loadRows<R>(_ load: QueryLoad<R>) throws -> R[] {
+        // As above: the rows are values of the caller's alone.
+        return try await withConnection { connection in
+            return unsafe { try await load.run(on: connection) }
         }
     }
 

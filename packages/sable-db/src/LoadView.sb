@@ -1,0 +1,139 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// An entity's rows as they were loaded, in a statement's columns from one on,
+// and beside them what was loaded with them.
+final class LoadView {
+    let statement: LoadedStatement
+    let plan: LoadPlan
+    let start: Int
+    let shape: SelectedShape
+
+    // The place of a column that is never NULL in a row that is there.
+    let key: Int
+
+    // For each of the plan's: the columns, the rows, and which are whose.
+    var shapes: SelectedShape?[] = []
+    var views: LoadView?[] = []
+    var links: LoadedLink?[] = []
+
+    init(_ statement: LoadedStatement, _ plan: LoadPlan, from start: Int = 0) {
+        self.statement = statement
+        self.plan = plan
+        self.start = start
+        key = plan.keys[0]
+        shape = Self.shape(plan.model, start, statement)
+        for include in plan.includes {
+            shapes.append(none)
+            views.append(none)
+            links.append(none)
+            let i = shapes.count - 1
+            match include {
+                case .One(let from, let model) => shapes[i] = Self.shape(model, start + from, statement)
+                case .Many(let from, let load) => views[i] = LoadView(statement, load, from: start + from)
+                case .Following(_)             => { }
+            }
+        }
+    }
+
+    static fn shape(_ model: EntityModel, _ start: Int, _ statement: LoadedStatement) -> SelectedShape {
+        var names: String[] = []
+        var columns: Int[] = []
+        for column in model.columns {
+            columns.append(start + names.count)
+            names.append(column.field)
+        }
+
+        return SelectedShape(names, columns, path: "", width: statement.rows.first?.count ?? names.count)
+    }
+
+    // Runs what follows the statement, and what follows that.
+    async fn follow(on connection: Connection) throws {
+        for i in 0..<plan.includes.count {
+            if let view = views[i] {
+                try await view.follow(on: connection)
+            }
+
+            guard case .Following(let following) = plan.includes[i] else {
+                continue
+            }
+
+            let link = LoadedLink(statement.rows, following.keys, from: start)
+            let rows = try await following.rows(link.keys, on: connection)
+            try link.join(rows, following)
+            let view = LoadView(rows, following.load)
+            links[i] = link
+            views[i] = view
+            try await view.follow(on: connection)
+        }
+    }
+
+    // ---- Values --------------------------------------------------------------
+
+    fn row<T: Serializable>(_ type: T.Type, _ place: RowPlace) throws(DataError) -> T => try SelectedDecoder.value(type, shape, statement.rows[place.first])
+
+    // The one of a relationship: none where V may be, and there is none.
+    fn one<V: Serializable>(_ type: V.Type, _ i: Int, _ place: RowPlace) throws(DataError) -> V {
+        if let shape = shapes[i] {
+            return try SelectedDecoder.value(type, shape, statement.rows[place.first])
+        }
+
+        guard let view = views[i], let link = links[i], case .Following(let following) = plan.includes[i] else {
+            throw DataError(.Usage, "a relationship was read before it was loaded")
+        }
+
+        let first = link.first(for: place.first)
+        if first >= 0 {
+            return try view.row(type, view.statement.place(first))
+        }
+
+        if !SqlTypes.isOptional(type) {
+            throw DataError(.Data, "a row has no '\(following.name)', which is never none")
+        }
+
+        return try SelectedDecoder.value(type, SelectedShape([]), [])
+    }
+
+    fn many<R>(_ i: Int, _ place: RowPlace, _ part: any RowPart<R>) throws(DataError) -> R[] {
+        guard let view = views[i] else {
+            throw DataError(.Usage, "a relationship was read before it was loaded")
+        }
+
+        var all: R[] = []
+        if let link = links[i] {
+            var next = link.first(for: place.first)
+            while next >= 0 {
+                all.append(try part.read(view, view.statement.place(next)))
+                next = link.nexts[next]
+            }
+
+            return all
+        }
+
+        if !statement.isRepeating {
+            // The first alone may be of none.
+            if statement.rows[place.first][view.start + view.key].isNull {
+                return all
+            }
+
+            all.reserveCapacity(place.count)
+            for row in place.first..<(place.first + place.count) {
+                all.append(try part.read(view, RowPlace(row)))
+            }
+
+            for row in place.others {
+                all.append(try part.read(view, RowPlace(row)))
+            }
+
+            return all
+        }
+
+        for one in LoadedStatement.distinct(statement.rows, place.rows, view.plan.keys, from: view.start) {
+            all.append(try part.read(view, one))
+        }
+
+        return all
+    }
+}

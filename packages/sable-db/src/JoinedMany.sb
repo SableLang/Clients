@@ -1,0 +1,37 @@
+module Db
+
+// The rows of a relationship to many, joined to those they belong to: the
+// table itself where all of its rows are, or a query of them.
+struct JoinedMany {
+    let label: String
+    let table: SqlPart[]
+    let columns: SqlPart[][]
+
+    // The places of what is equal: of the columns joined to, and of these.
+    let keys: Int[]
+    let links: Int[]
+    let isOrdered: Bool
+
+    const init(_ label: String, _ load: LoadPlan, keys: Int[], links: Int[]) {
+        self.label = label
+        self.keys = keys
+        self.links = links
+        isOrdered = !load.finished().order.isEmpty
+        var table: SqlPart[] = [.Text(" LEFT JOIN ")]
+        var columns: SqlPart[][] = []
+        if load.isTable {
+            table.append(contentsOf: SqlTranslator.table(load.model.table, load.model.schema, label))
+            for column in load.model.columns {
+                columns.append(SqlTranslator.column(label, column.name))
+            }
+        } else {
+            table.append(contentsOf: [.Text("("), .Query(load.within()), .Text(") "), .Name(label)])
+            for i in 0..<load.columns.count {
+                columns.append(SqlTranslator.column(label, "c\(i)"))
+            }
+        }
+
+        self.table = table
+        self.columns = columns
+    }
+}

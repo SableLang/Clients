@@ -1,0 +1,12 @@
+module Db
+
+/// A relationship to one, `{ $0.customer }`, or one further on:
+/// `{ $0.order.customer }`. Anything else is a compile error there.
+public struct OneTerm<T: Entity, V>: FromExpression {
+    public alias Function = (T) -> V
+    let path: RelationPath
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        path = try RelationPath(expression.body, T.self, isMany: false)
+    }
+}

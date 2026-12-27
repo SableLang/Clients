@@ -25,6 +25,9 @@ union SqlPart {
     Between(SqlPart[], any Any)
     InQuery(SqlPart[], any Any)
 
+    // Whether the columns have the values of one of the keys, none of them NULL.
+    Keys(SqlPart[][], DataValue[][])
+
     Call(SqlFunction, SqlPart[][])
 
     // A group's key, or the part of it that has the name.
