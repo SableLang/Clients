@@ -28,7 +28,7 @@ fn whatWasNotSentIsNone() {
 }
 
 @test(arguments: [
-    ("23505", DataErrorKind.Constraint), ("40001", .Conflict), ("42601", .Syntax), ("57014", .Cancelled), ("28P01", .Connection),
+    ("23505", DataErrorKind.Constraint), ("40001", .Conflict), ("42601", .Syntax), ("57014", .Canceled), ("28P01", .Connection),
     ("57P01", .Connection), ("57P03", .Connection), ("53300", .Connection), ("XX000", .Other),
 ])
 fn theCodeGivesTheKind(_ code: String, _ kind: DataErrorKind) {
@@ -38,7 +38,7 @@ fn theCodeGivesTheKind(_ code: String, _ kind: DataErrorKind) {
 
 /// An error that leaves the session as it was does not break the connection,
 /// and one that ends it does, whatever the codes.
-@test(arguments: [("ERROR", "08P01", DataErrorKind.Usage), ("ERROR", "08001", .Other), ("ERROR", "57014", .Cancelled), ("FATAL", "25P03", .Connection), ("PANIC", "XX000", .Connection)])
+@test(arguments: [("ERROR", "08P01", DataErrorKind.Usage), ("ERROR", "08001", .Other), ("ERROR", "57014", .Canceled), ("FATAL", "25P03", .Connection), ("PANIC", "XX000", .Connection)])
 fn theSeverityTellsWhetherTheSessionEnds(_ severity: String, _ code: String, _ kind: DataErrorKind) {
     expect(ServerMessage([(0x56, severity), (0x43, code)]).dataError.kind == kind)
 }

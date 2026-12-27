@@ -172,8 +172,9 @@ final class PostgresResult: DriverResult {
     }
 }
 
+// Not private, as its '==' could then not be used here (#91, a workaround).
 @derive(Equatable)
-private enum ResultStage {
+enum ResultStage {
     /// The server's answer is not read to its end.
     Reading
 

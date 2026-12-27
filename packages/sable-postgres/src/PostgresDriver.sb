@@ -19,7 +19,7 @@ import Wire
 /// DataDrivers.register(PostgresDriver())
 ///
 /// fn count(_ connectionString: String) async throws -> Int? {
-///     let source = DataSource(driver: DataDrivers.named("postgresql")!, connectionString: try ConnectionString.parse(connectionString))
+///     let source = try DataSource(driver: DataDrivers.named("postgresql")!, connectionString: try ConnectionString.parse(connectionString))
 ///     let counts = try await source.query(Int.self, "SELECT count(*) FROM parts")
 ///     try await source.drain()
 ///     return counts.first
@@ -70,7 +70,7 @@ public struct PostgresDriver: DataDriver {
             session.transport.makeSteady()
             return PostgresConnection(session, settings, catalog)
         } catch {
-            if case .Wire(.Io(.Cancelled)) = error {
+            if case .Wire(.Io(.Canceled)) = error {
                 throw CancellationError()
             }
 

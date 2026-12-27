@@ -42,7 +42,7 @@ public final class PostgresSocket: AsyncReader, AsyncWriter {
         do {
             return try await socket.read(upTo: count)
         } catch {
-            guard case .Cancelled = error, isSteady.load() else {
+            guard case .Canceled = error, isSteady.load() else {
                 throw error
             }
         }
@@ -54,7 +54,7 @@ public final class PostgresSocket: AsyncReader, AsyncWriter {
         do {
             return try await socket.read(into: &bytes)
         } catch {
-            guard case .Cancelled = error, isSteady.load() else {
+            guard case .Canceled = error, isSteady.load() else {
                 throw error
             }
         }

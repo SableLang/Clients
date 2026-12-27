@@ -32,7 +32,7 @@ async fn inject(_ listener: TcpListener) throws {
     try await tcp.write([0x53])
     _ = try await tcp.read(upTo: 4096)
     try await tcp.write([0x45, 0x56, 0x49, 0x4C, 0x21, 0x21, 0x21, 0x21])
-    _ = try await tcp.readAll()
+    _ = try await tcp.readToEnd()
 }
 
 async fn connect(_ listener: TcpListener) throws -> WireConnection<WireSocket> {

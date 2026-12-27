@@ -114,7 +114,7 @@ public final class PostgresConnection: DriverConnection {
             forget()
         }
 
-        return failure.kind != .Connection && failure.kind != .Cancelled && session.status != .Failed
+        return failure.kind != .Connection && failure.kind != .Canceled && session.status != .Failed
     }
 
     /// Nothing prepared so far is used again.
@@ -372,7 +372,7 @@ public final class PostgresConnection: DriverConnection {
 
         // Cancelled before, 'cancel' found nothing to stop; cancelled from
         // here on, it finds the statement.
-        if isCancellable && Task.isCancelled {
+        if isCancellable && Task.isCanceled {
             canceller.end()
             throw CancellationError()
         }

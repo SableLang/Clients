@@ -375,7 +375,7 @@ async fn stall(_ listener: TcpListener, _ taken: Oneshot<Bool>) throws -> U8[] {
     taken.send(true)
     let request = try await listener.accept()
     let bytes = try await request.read(upTo: 64)
-    _ = try await session.readAll()
+    _ = try await session.readToEnd()
     return bytes
 }
 
@@ -418,7 +418,7 @@ async fn aCancelledLoginLeavesNoConnection() throws {
     let session = try await listener.accept()
     _ = try await session.read(upTo: 4096)
     expect(await wasCancelled(opening))
-    expect(try await session.readAll().isEmpty)
+    expect(try await session.readToEnd().isEmpty)
 }
 
 @test

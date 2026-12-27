@@ -42,7 +42,7 @@ async fn aWaitingReadIsCancelled() throws {
         do {
             _ = try await peer.read(upTo: 8)
             return false
-        } catch IoError.Cancelled {
+        } catch IoError.Canceled {
             return true
         } catch {
             return false

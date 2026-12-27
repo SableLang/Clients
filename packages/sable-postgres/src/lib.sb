@@ -17,7 +17,8 @@ module Postgres
 //
 // Waiting on Sable: a cancelled task's socket (#88), and a pool that lets a
 // driver reset a session (#89), and an error with the place of a batch's
-// statement (#90).
+// statement (#90), and the derived '==' of a private type in its own file
+// (#91).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

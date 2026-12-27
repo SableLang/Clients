@@ -278,7 +278,7 @@ async fn aSilentServerTimesOut() throws {
     }
 
     // The socket was closed: the server reads to its end.
-    _ = try await (try await accepted).readAll()
+    _ = try await (try await accepted).readToEnd()
 }
 
 @test
@@ -298,7 +298,7 @@ async fn overUnix(_ listener: UnixListener) throws -> U8[] {
     let stream = try await listener.accept()
     let first = try await stream.read(upTo: 4096)
     try await stream.write(together([ok, ready]))
-    _ = try await stream.readAll()
+    _ = try await stream.readToEnd()
     return first
 }
 

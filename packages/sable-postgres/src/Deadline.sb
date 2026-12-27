@@ -50,8 +50,9 @@ final class Deadline {
     }
 }
 
+// Not private, as its '==' could then not be used here (#91, a workaround).
 @derive(Equatable)
-private enum DeadlineState: Sendable {
+enum DeadlineState: Sendable {
     Running
     Ended
     Late

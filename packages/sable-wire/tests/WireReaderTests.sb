@@ -21,7 +21,7 @@ final class Faulty: AsyncReader {
         mostAsked = mostAsked.max(other: count)
         if failsAfter == 0 {
             failsAfter = none
-            throw .Cancelled
+            throw .Canceled
         }
 
         let given = bytes.prefix(count.min(other: failsAfter ?? count)).toArray()
@@ -192,7 +192,7 @@ async fn aDelimiterIsFoundAfterAFalseStart() throws {
 async fn aReadThatFailedMayBeMadeAgain() throws {
     let source = Faulty([1, 2, 3, 4], failsAfter: 2)
     let reader = WireReader(source, maximumByteCount: 64)
-    await expectThrows(saying: IoError.Cancelled.description()) { _ = try await reader.readBytes(4) }
+    await expectThrows(saying: IoError.Canceled.description()) { _ = try await reader.readBytes(4) }
     assertEqual((try await reader.readBytes(4)).toArray(), [1, 2, 3, 4])
 }
 

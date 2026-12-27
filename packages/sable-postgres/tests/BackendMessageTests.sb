@@ -41,8 +41,8 @@ fn messages() -> (U8, U8[], String)[] {
         (0x45, "SFEHLER\0VERROR\0C42601\0Msyntax\0\0".utf8Bytes(), "Error ERROR 42601 syntax"),
         (0x4E, "SNOTICE\0C00000\0Mhello\0\0".utf8Bytes(), "Notice NOTICE 00000 hello"),
         (0x76, body {
-            $0.writeU32(0x0003_0000);
-            $0.writeU32(2);
+            $0.writeU32(0x0003_0000)
+            $0.writeU32(2)
             $0.writeUtf8("_pq_.a\0_pq_.b\0")
         }, "NegotiateProtocolVersion 0 _pq_.a _pq_.b"),
         (0x54, body {

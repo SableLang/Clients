@@ -54,7 +54,7 @@ final class StatementBatch {
     /// Whether the batch failed by what was remembered of a statement, which
     /// may have changed, and left nothing done.
     fn canRunAgain(_ error: any Error) -> Bool {
-        guard let failure = error as? DataError, failure.kind != .Connection && failure.kind != .Cancelled, refusal == none else {
+        guard let failure = error as? DataError, failure.kind != .Connection && failure.kind != .Canceled, refusal == none else {
             return false
         }
 
@@ -202,7 +202,7 @@ final class StatementBatch {
             unnamed = none
         }
 
-        if Task.isCancelled {
+        if Task.isCanceled {
             throw CancellationError()
         }
 
