@@ -1,0 +1,7 @@
+module Db
+
+/// What a `SqlFunction` is of, for a dialect to write where it goes with
+/// `SqlWriter.append(_:)`, more than once if need be.
+public struct SqlArgument {
+    let parts: SqlPart[]
+}

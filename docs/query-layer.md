@@ -1,10 +1,9 @@
 # The query layer: design
 
-The design of the typed queries of `sable-db`
-([#30](https://github.com/SableLang/Clients/issues/30)). The prototype,
-[QueryPrototypeTests.sb](../packages/sable-db/tests/QueryPrototypeTests.sb),
-has the ten queries below with the SQL each becomes. What is not in the
-prototype is marked as such.
+The typed queries of `sable-db`: how they are made and what they mean. Reading
+is built ([#32](https://github.com/SableLang/Clients/issues/32),
+[#33](https://github.com/SableLang/Clients/issues/33)); writing, loading
+relationships and migrations are not.
 
 ## In short
 
@@ -54,20 +53,24 @@ struct Condition<T: Entity>: FromExpression {
 | | queries put together with `if`, from closures translated already |
 
 The text is not made for each database while compiling. That would fix the
-databases when a program is built, and leave a package no way to add one. What
-is left for run time is joining strings, which has not been measured
-([#33](https://github.com/SableLang/Clients/issues/33) asks for a benchmark).
+databases when a program is built, and leave a package no way to add one. Making
+it costs little: with SQLite in memory a row read by its key takes 12.7 µs, and
+10.5 µs where the same SQL is given to `Sable.Data`; 1,000 rows take the same
+either way (`sable bench -p sable-db --counters`, an Apple silicon Mac, one
+run). EF Core has not been compared yet.
 
 A dialect says how a name is quoted, a placeholder written, two values compared
 where either may be NULL, and a function called. One feature a database lacks
-is then an error when the query runs, not while compiling.
+is then an error when the query runs, not while compiling. `SqlDialects` finds
+one by the driver's name, and `SqlDialects.register` adds one.
 
 ### It means what it means in Sable
 
 | In Sable | In SQL |
 |---|---|
 | `$0.email == none` | `email IS NULL` |
-| `$0.email == other`, either optional | `email IS ?` on SQLite, `IS NOT DISTINCT FROM $1` on PostgreSQL |
+| `$0.email == other`, a value | `email = $1 AND email IS NOT NULL`, or `email IS NULL` where the value is none. An index on it is used |
+| `$0.email == $0.name`, two columns | `IS` on SQLite, `IS NOT DISTINCT FROM` on PostgreSQL |
 | `$0.email != other` | the same with `NOT`, so a NULL is not another's equal |
 | `$0.name.hasPrefix(start)`, `contains` | `instr`, `strpos`, `starts_with`: exact in case, and `%` is only a character. `LIKE` is neither on SQLite |
 | `ids.contains($0.id)` | `id IN (…)`, and false for an empty list, also under `!` |
@@ -75,8 +78,20 @@ is then an error when the query runs, not while compiling.
 As `==` never gives NULL, and Sable does not compare optionals with `<`, a
 condition is true or false and never SQL's third value.
 
-What still differs, and is to be documented: overflow, division by zero, the
-order of text, and the type a sum has.
+Nor do the databases agree with each other, so a query says what they would
+decide: a none is ordered before any value, on both.
+
+What still differs:
+
+- Overflow and division by zero are the database's: SQLite gives NULL for a
+  division by zero, PostgreSQL an error.
+- How text is ordered, and `<` of two texts, is the database's collation.
+- `lowercased()` and `uppercased()` change only ASCII's letters on SQLite.
+- SQLite computes with a `Decimal` as floating point, so past 15 digits it is
+  not exact. One that is only stored and read is.
+- A query's `contains` finds no none, also where the query has one.
+- What a query is ordered and paged by comes last, wherever it is written:
+  `page(10).filter { … }` is a page of what is filtered.
 
 ## Entities
 
@@ -133,12 +148,20 @@ A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 ## Results
 
 - `rows()`: whole entities.
-- `select { … }`: one column, or any `Serializable` struct by its initializer,
-  whose labels name the columns.
+- `select { … }`: one value, or any `Serializable` struct by its initializer,
+  whose labels name the columns. A field of it may be a struct made so too, or
+  a whole row: `select { Sale(order: $0, customer: $0.customer) }` reads both,
+  and the customer is none where there is none.
 - `group(by:)` gives groups, whose `filter` is `HAVING` and whose `select` may
   use the key and aggregates only. A column that is neither has no place to be
   written, so that error of SQL's cannot be made.
-- `count()` and the like: one value.
+- `join` and `leftJoin`: rows of two tables that no relationship links, with a
+  parameter for each.
+- `count()`, `exists()`, `sum`, `min`, `max` and `average`: one value.
+- `union`, `unionAll`, `intersect` and `except` of two selections.
+
+Each is a `Selection`, which `all`, `first`, `only` and `stream` run on a
+connection or a data source. Another query may ask whether it contains a value.
 
 A tuple is no result, as it has no names for its columns.
 
@@ -172,7 +195,7 @@ var query = from(Order.self)
 if let least = least {
     query = query.filter { $0.total > least }
 }
-query = query.filter(sql: ["\"t\".\"is_paid\" = ", ""], [1])
+query = query.filter(sql: "t.is_paid = ?", [.Bool(true)])
 
 // 9. One value, computed.
 orders.orderBy({ $0.total }, descending: true).page(1).select { $0.total + 1 }
@@ -195,13 +218,14 @@ HAVING (sum("t"."total") >= $1)
 ORDER BY sum("t"."total") DESC
 ```
 
-The tests run all ten on SQLite, and compare the PostgreSQL text of all but the
-eighth. Those, but for the sixth, were also run once by hand on PostgreSQL 19,
-the first and the fourth with the `id` alone, and gave the same rows.
+[QueryRowsTests.sb](../packages/sable-db/tests/QueryRowsTests.sb) runs all ten,
+and more, on SQLite and PostgreSQL and expects the same rows;
+[QueryTests.sb](../packages/sable-db/tests/QueryTests.sb) has the SQL of each
+feature on both.
 
-Not in the prototype: joins that are no relationship (a closure over two rows,
-`{ $0.customerId == $1.id }`, does reach the library), subqueries as values,
-set operations, window functions, writing, and reading rows as they come.
+Not there: window functions, grouping the rows of a `join`, more than one `join`
+in a query (relationships have no limit), and queries within that use the row
+around them, but for a relationship's.
 
 ## What others do
 

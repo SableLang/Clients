@@ -1,0 +1,25 @@
+module Db
+
+/// What rows are grouped by: one value, or several as a struct or a tuple,
+/// `{ ($0.customerId, $0.placedAt.year) }`.
+public struct GroupKey<T: Entity, K>: FromExpression {
+    public alias Function = (T) -> K
+    let keys: (name: String, parts: SqlPart[])[]
+    let joins: JoinedTable[]
+
+    public const init(_ expression: Expression<(T) -> K>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        var keys: (name: String, parts: SqlPart[])[] = []
+        if case .Made(_, let labels, let values) = expression.body.kind {
+            for i in 0..<values.count {
+                let name = labels[i] == "_" || labels[i].isEmpty ? "\(i)" : labels[i]
+                keys.append((name: name, parts: try translator.apart(values[i])))
+            }
+        } else {
+            keys.append((name: "", parts: try translator.apart(expression.body)))
+        }
+
+        self.keys = keys
+        joins = translator.joins[0]
+    }
+}

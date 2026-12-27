@@ -1,0 +1,17 @@
+module Db
+
+/// The columns of a result, from two joined rows.
+public struct PairChoice<A: Entity, B: Entity, W, R>: FromExpression {
+    public alias Function = (A, W) -> R
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+    let isNested: Bool
+
+    public const init(_ expression: Expression<(A, W) -> R>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", A.self), QueryScope(1, "u", B.self, isOptional: SqlTypes.isOptional(W.self))])
+        try translator.choose(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        isNested = translator.isNested
+    }
+}

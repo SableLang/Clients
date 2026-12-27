@@ -1,0 +1,28 @@
+module Db
+
+import Sable.Concurrency
+import Sable.Data
+
+/// The dialects there are, by the names of the drivers whose databases read
+/// them: `sqlite` and `postgresql`, and those a program or a package adds.
+///
+/// ```sable
+/// import Db
+///
+/// assert(SqlDialects.named("sqlite") != none && SqlDialects.named("other") == none)
+/// SqlDialects.register(SqliteDialect(), for: "other")
+/// assert(SqlDialects.named("other") != none)
+/// ```
+public enum SqlDialects {
+    static let all: Mutex<Dictionary<String, any SqlDialect>> = Mutex(["sqlite": SqliteDialect() as any SqlDialect, "postgresql": PostgresDialect() as any SqlDialect])
+
+    /// Has the driver's queries written so, in place of any dialect it had.
+    public static fn register(_ dialect: any SqlDialect, for driverName: String) {
+        all.withLock { $0[driverName] = dialect }
+    }
+
+    /// The driver's dialect.
+    public static fn named(_ driverName: String) -> (any SqlDialect)? {
+        return all.withLock { $0[driverName] }
+    }
+}

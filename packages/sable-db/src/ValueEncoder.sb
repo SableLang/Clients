@@ -1,0 +1,205 @@
+module Db
+
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Time
+
+// What a query's value is bound as. Those DataValue has a case for are that;
+// any other is what it is encoded as, one value or a list of them.
+final class ValueEncoder: Encoder {
+    var values: DataValue[] = []
+
+    // How many lists it is in: one, at most, and only where one is wanted.
+    var depth: Int = 0
+    let isList: Bool
+
+    init(isList: Bool) {
+        self.isList = isList
+    }
+
+    static fn value(_ value: any Any) throws(DataError) -> DataValue {
+        if let known = known(value) {
+            return known
+        }
+
+        let encoder = ValueEncoder(isList: false)
+        try encoder.encode(value)
+        guard encoder.values.count == 1 else {
+            throw DataError(.Usage, "a value of a query is encoded as \(encoder.values.count) values")
+        }
+
+        return encoder.values[0]
+    }
+
+    static fn list(_ list: any Any) throws(DataError) -> DataValue[] {
+        if let all = list as? Int[] {
+            return all.map { .Int($0) }
+        }
+
+        if let all = list as? String[] {
+            return all.map { .Text($0) }
+        }
+
+        if let all = list as? UUID[] {
+            return all.map { .Uuid($0) }
+        }
+
+        if let all = list as? Date[] {
+            return all.map { .Date($0) }
+        }
+
+        if let all = list as? UtcDateTime[] {
+            return all.map { .Timestamp($0) }
+        }
+
+        let encoder = ValueEncoder(isList: true)
+        try encoder.encode(list)
+        return encoder.values
+    }
+
+    static fn known(_ value: any Any) -> DataValue? {
+        if let it = value as? Int {
+            return .Int(it)
+        }
+
+        if let it = value as? String {
+            return .Text(it)
+        }
+
+        if let it = value as? Bool {
+            return .Bool(it)
+        }
+
+        if let it = value as? F64 {
+            return .Float(it)
+        }
+
+        if let it = value as? Decimal {
+            return .Decimal(it)
+        }
+
+        if let it = value as? UUID {
+            return .Uuid(it)
+        }
+
+        if let it = value as? Date {
+            return .Date(it)
+        }
+
+        if let it = value as? TimeOfDay {
+            return .Time(it)
+        }
+
+        if let it = value as? LocalDateTime {
+            return .DateTime(it)
+        }
+
+        if let it = value as? UtcDateTime {
+            return .Timestamp(it)
+        }
+
+        if let it = value as? Duration {
+            return .Interval(it)
+        }
+
+        if let it = value as? U8[] {
+            return .Bytes(it)
+        }
+
+        return none
+    }
+
+    fn encode(_ value: any Any) throws(DataError) {
+        guard let it = value as? any Serializable else {
+            throw DataError(.Usage, "a value of a query is of a type that cannot be encoded")
+        }
+
+        do {
+            try it.encode(to: self)
+        } catch {
+            throw DataError(.Usage, "a value of a query cannot be encoded: \(error.description())")
+        }
+    }
+
+    // ---- What is one value ---------------------------------------------------
+
+    fn encodeNull() throws(SerializeError) {
+        values.append(.Null)
+    }
+
+    fn encodeBool(_ value: Bool) throws(SerializeError) {
+        values.append(.Bool(value))
+    }
+
+    fn encodeInt(_ value: Int) throws(SerializeError) {
+        values.append(.Int(value))
+    }
+
+    fn encodeUInt(_ value: U64) throws(SerializeError) {
+        guard let whole = Int.exactly(value) else {
+            throw invalid("\(value) is more than a database's integer holds")
+        }
+
+        values.append(.Int(whole))
+    }
+
+    fn encodeFloat(_ value: F64) throws(SerializeError) {
+        values.append(.Float(value))
+    }
+
+    fn encodeString(_ value: String) throws(SerializeError) {
+        values.append(.Text(value))
+    }
+
+    fn encodeBytes(_ value: U8[]) throws(SerializeError) {
+        values.append(.Bytes(value))
+    }
+
+    fn flattenNext() throws(SerializeError) { }
+
+    fn encodeUnitCase(_ name: String, of _type: String) throws(SerializeError) {
+        values.append(.Text(name))
+    }
+
+    // ---- What is several -----------------------------------------------------
+
+    fn beginSequence(count _count: Int?) throws(SerializeError) {
+        depth += 1
+        if !isList || depth > 1 {
+            throw invalid("a list is no value of a column")
+        }
+    }
+
+    fn endSequence() throws(SerializeError) {
+        depth -= 1
+    }
+
+    fn beginMap(count _count: Int?) throws(SerializeError) {
+        throw invalid("a map is no value of a column")
+    }
+
+    fn encodeKey(_ _key: String) throws(SerializeError) { }
+
+    fn endMap() throws(SerializeError) { }
+
+    fn beginStruct(_ name: String, count _count: Int?) throws(SerializeError) {
+        throw invalid("'\(name)' is several values")
+    }
+
+    fn encodeField(_ _key: String) throws(SerializeError) { }
+
+    fn endStruct() throws(SerializeError) { }
+
+    fn beginCase(_ name: String, of _type: String) throws(SerializeError) {
+        throw invalid("the case '\(name)' has values of its own")
+    }
+
+    fn endCase() throws(SerializeError) { }
+
+    var path: String => "$"
+
+    fn invalid(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: reason)
+    }
+}

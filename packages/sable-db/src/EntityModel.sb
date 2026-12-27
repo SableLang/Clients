@@ -40,6 +40,17 @@ public struct EntityModel {
         return none
     }
 
+    // Whether the field is a struct in several columns.
+    const fn hasColumns(below field: String) -> Bool {
+        for column in columns {
+            if column.field.hasPrefix("\(field).") {
+                return true
+            }
+        }
+
+        return false
+    }
+
     /// The relationship of the property.
     public const fn relation(_ name: String) -> EntityRelation? {
         for relation in relations {

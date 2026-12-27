@@ -1,0 +1,128 @@
+module ValueEncoderTests
+
+import Db
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// What the values of a query are bound as, and how PostgreSQL is told their
+// types.
+
+@derive(Serializable, Equatable)
+enum Color {
+    Red
+}
+
+/// Encoded as text.
+@derive(Equatable)
+struct Email: Serializable {
+    var text: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeString(text)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Email {
+        return Email(text: try decoder.decodeString())
+    }
+}
+
+@entity
+@derive(Serializable)
+struct Everything {
+    @key
+    var id: UUID
+
+    var bool: Bool
+    var small: I16
+    var large: U32
+    var float: F64
+    var single: F32
+    var decimal: Decimal
+    var text: String
+    var color: Color
+
+    @column(as: .Text)
+    var email: Email
+
+    var bytes: U8[]
+    var date: Date
+    var time: TimeOfDay
+    var local: LocalDateTime
+    var moment: UtcDateTime
+    var length: Duration
+    var maybe: Int?
+}
+
+const all: Query<Everything> = from(Everything.self)
+
+/// The one value a query is bound with, and what stands for it where its type
+/// has to be said.
+fn expectBound(_ query: Query<Everything>, _ value: DataValue, _ type: String) throws {
+    let statement = try query.count().statement(PostgresDialect())
+    expect(statement.parameters == Statement("", [value]).parameters)
+    expect(PostgresDialect().placeholder(1, value, isTyped: true) == "$1\(type)")
+}
+
+@test
+fn values() throws {
+    let id = try UUID.parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    let moment = UtcDateTime.of(year: 2026, month: 12, day: 27, hour: 1, minute: 2, second: 3)!
+    let date = moment.date
+    let time = try TimeOfDay.parse("10:20:30")
+    let local = try LocalDateTime.parse("2026-12-27T10:20:30")
+    let length = Duration.seconds(5)
+    let decimal = Decimal(15, scale: 1)
+    let bytes: U8[] = [1, 2]
+    let color = Color.Red
+    let email = Email(text: "a@b")
+    let single: F32 = 0.5
+    let isThere = true
+    let small: I16 = 3
+    let large: U32 = 4
+    try expectBound(all.filter { $0.id == id }, .Uuid(id), "::uuid")
+    try expectBound(all.filter { $0.bool == isThere }, .Bool(true), "::bool")
+    try expectBound(all.filter { $0.small == small }, .Int(3), "::int8")
+    try expectBound(all.filter { $0.large == large }, .Int(4), "::int8")
+    try expectBound(all.filter { $0.float == 0.25 }, .Float(0.25), "::float8")
+    try expectBound(all.filter { $0.single == single }, .Float(0.5), "::float8")
+    try expectBound(all.filter { $0.decimal == decimal }, .Decimal(decimal), "::numeric")
+    try expectBound(all.filter { $0.text == "a" }, .Text("a"), "::text")
+    try expectBound(all.filter { $0.color == color }, .Text("Red"), "::text")
+    try expectBound(all.filter { $0.email == email }, .Text("a@b"), "::text")
+    try expectBound(all.filter { $0.bytes == bytes }, .Bytes([1, 2]), "::bytea")
+    try expectBound(all.filter { $0.date == date }, .Date(date), "::date")
+    try expectBound(all.filter { $0.time == time }, .Time(time), "::time")
+    try expectBound(all.filter { $0.local == local }, .DateTime(local), "::timestamp")
+    try expectBound(all.filter { $0.moment == moment }, .Timestamp(moment), "::timestamptz")
+    try expectBound(all.filter { $0.length == length }, .Interval(length), "::interval")
+    expect(PostgresDialect().placeholder(1, .Null, isTyped: true) == "$1")
+}
+
+@test
+fn lists() throws {
+    fn expectAll(_ query: Query<Everything>, _ values: DataValue[]) throws {
+        expect(try query.count().statement(SqliteDialect()).parameters == Statement("", values).parameters)
+    }
+
+    let id = try UUID.parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    let moment = UtcDateTime.of(year: 2026, month: 12, day: 27, hour: 1, minute: 2, second: 3)!
+    let ids = [id]
+    let texts = ["a", "b"]
+    let dates = [moment.date]
+    let moments = [moment]
+    let colors = [Color.Red]
+    let emails = [Email(text: "a"), Email(text: "b")]
+    let floats = [0.5, 1.5]
+    let maybe = [1, none]
+    try expectAll(all.filter { ids.contains($0.id) }, [.Uuid(id)])
+    try expectAll(all.filter { texts.contains($0.text) }, [.Text("a"), .Text("b")])
+    try expectAll(all.filter { dates.contains($0.date) }, [.Date(moment.date)])
+    try expectAll(all.filter { moments.contains($0.moment) }, [.Timestamp(moment)])
+    try expectAll(all.filter { colors.contains($0.color) }, [.Text("Red")])
+    try expectAll(all.filter { emails.contains($0.email) }, [.Text("a"), .Text("b")])
+    try expectAll(all.filter { floats.contains($0.float) }, [.Float(0.5), .Float(1.5)])
+    try expectAll(all.filter { maybe.contains($0.maybe) }, [.Int(1)])
+}

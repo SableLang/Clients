@@ -1,0 +1,21 @@
+module Db
+
+/// The rows with one key, for the closures of a `GroupedQuery` alone: a value
+/// of it is never made.
+public struct QueryGroup<K, T> {
+    /// What the rows are grouped by, or a part of it: `$0.key.year`.
+    public var key: K { get { return inQuery() } }
+
+    /// How many rows there are, or how many are as the closure says.
+    public fn count() -> Int => inQuery()
+    public fn count(_ _matches: (T) -> Bool) -> Int => inQuery()
+
+    public fn sum<V>(_ _of: (T) -> V) -> V => inQuery()
+
+    /// The least and the greatest.
+    public fn min<V>(_ _of: (T) -> V) -> V => inQuery()
+    public fn max<V>(_ _of: (T) -> V) -> V => inQuery()
+
+    /// The average of those that are not none.
+    public fn average<V>(_ _of: (T) -> V) -> F64? => inQuery()
+}

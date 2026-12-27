@@ -1,0 +1,351 @@
+module QueryRowsTests
+
+import ClientTesting
+import Db
+import Postgres
+import Sable.Data
+import Sable.IO
+import Sable.Math
+import Sable.Net
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sqlite
+
+// What queries give, the same on SQLite and PostgreSQL: the ten of
+// docs/query-layer.md first.
+
+@embeddable
+@derive(Serializable, Equatable, Debug)
+struct Address {
+    var street: String
+    var city: String?
+}
+
+@entity(table: "customers")
+@derive(Serializable, Equatable, Debug)
+struct Customer {
+    @key
+    var id: Int
+
+    var fullName: String
+    var email: String?
+    var home: Address?
+}
+
+@derive(Serializable, Equatable, Debug)
+enum Status {
+    Open
+    Shipped
+}
+
+@entity(table: "orders")
+@derive(Serializable, Equatable, Debug)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int?
+    var total: Int
+    var isPaid: Bool
+    var price: Decimal
+    var status: Status
+    var placedAt: UtcDateTime
+
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
+
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
+}
+
+@entity(table: "lines")
+@derive(Serializable, Equatable, Debug)
+struct Line {
+    @key
+    var id: Int
+
+    var orderId: Int
+    var part: String
+
+    @belongsTo("orderId")
+    var order: Order => inQuery()
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Summary {
+    var id: Int
+    var customer: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct CustomerTotal {
+    var customer: String?
+    var orders: Int
+    var total: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Sale {
+    var order: Order
+    var customer: Customer?
+}
+
+const orders: Query<Order> = from(Order.self)
+const customers: Query<Customer> = from(Customer.self)
+
+fn moment(_ month: Int, _ day: Int, _ hour: Int) -> UtcDateTime {
+    return UtcDateTime.of(year: 2026, month: month, day: day, hour: hour, minute: 30, second: 59)!
+}
+
+let ada: Customer = Customer(id: 1, fullName: "Ada", email: "ada@example.com", home: Address(street: "Main St", city: none))
+let bob: Customer = Customer(id: 2, fullName: "Bob", email: none, home: none)
+let adam: Customer = Customer(id: 3, fullName: "adam_%", email: none, home: Address(street: "Side St", city: "Brno"))
+
+let shopOrders: Order[] = [
+    Order(id: 10, customerId: 1, total: 50, isPaid: true, price: Decimal(100), status: .Open, placedAt: moment(1, 31, 23)),
+    Order(id: 11, customerId: 1, total: 150, isPaid: false, price: Decimal(1050, scale: 2), status: .Shipped, placedAt: moment(2, 1, 0)),
+    Order(id: 12, customerId: 2, total: 250, isPaid: true, price: Decimal(9), status: .Open, placedAt: moment(2, 1, 12)),
+    Order(id: 13, customerId: none, total: 350, isPaid: false, price: Decimal(5, scale: 1), status: .Shipped, placedAt: moment(3, 5, 7)),
+]
+
+/// The shop's tables and rows, written alike for both databases.
+async fn fill(_ connection: Connection, _ mark: String) throws {
+    for table in [
+        "customers (id BIGINT PRIMARY KEY, full_name TEXT NOT NULL, email TEXT, home_street TEXT, home_city TEXT)",
+        "orders (id BIGINT PRIMARY KEY, customer_id BIGINT, total INTEGER NOT NULL, is_paid BOOLEAN NOT NULL, price NUMERIC NOT NULL, status TEXT NOT NULL, placed_at TIMESTAMPTZ NOT NULL)",
+        "lines (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, part TEXT NOT NULL)",
+    ] {
+        _ = try await connection.execute("CREATE TEMPORARY TABLE \(table)")
+    }
+
+    for one in [ada, bob, adam] {
+        let home = one.home
+        let city = home?.city
+        _ = try await connection.execute(
+            "INSERT INTO customers VALUES (\(mark)1, \(mark)2, \(mark)3, \(mark)4, \(mark)5)",
+            [.Int(one.id), .Text(one.fullName), one.email == none ? .Null : .Text(one.email!), home == none ? .Null : .Text(home!.street), city == none ? .Null : .Text(city!)]
+        )
+    }
+
+    for one in shopOrders {
+        _ = try await connection.execute(
+            "INSERT INTO orders VALUES (\(mark)1, \(mark)2, \(mark)3, \(mark)4, \(mark)5, \(mark)6, \(mark)7)",
+            [.Int(one.id), one.customerId == none ? .Null : .Int(one.customerId!), .Int(one.total), .Bool(one.isPaid), .Decimal(one.price), .Text(one.status == .Open ? "Open" : "Shipped"), .Timestamp(one.placedAt)]
+        )
+    }
+
+    _ = try await connection.execute("INSERT INTO lines VALUES (1, 10, 'bolt'), (2, 11, 'nail'), (3, 12, 'bolt'), (4, 11, 'bolt')")
+}
+
+async fn tenQueries(_ shop: Connection) throws {
+    let limit = 100
+    let first = orders.filter { $0.total > limit && !$0.isPaid }.orderBy({ $0.total }, descending: true).page(1, from: 1).rows()
+    expect(try await first.all(on: shop) == [shopOrders[1]])
+
+    expect(try await customers.filter { $0.email == none }.count().all(on: shop) == [2])
+    for (email, same, other) in [(none as String?, 2, 1), ("ada@example.com" as String?, 1, 2)] {
+        expect(try await customers.filter { $0.email == email }.count().all(on: shop) == [same])
+        expect(try await customers.filter { $0.email != email }.count().all(on: shop) == [other])
+    }
+
+    let chosen = orders.orderBy { $0.id }.select { Summary(id: $0.id, customer: $0.customer?.fullName ?? "nobody") }
+    expect(try await chosen.all(on: shop).map { $0.customer } == ["Ada", "Ada", "Bob", "nobody"])
+
+    let start = "Ad"
+    let text = customers.filter { $0.fullName.hasPrefix(start) || $0.fullName.contains("_%") }.orderBy { $0.id }.rows()
+    expect(try await text.all(on: shop) == [ada, adam])
+
+    let ids = [10, 12, 99]
+    let nothing: Int[] = []
+    expect(try await orders.filter { ids.contains($0.id) }.count().all(on: shop) == [2])
+    expect(try await orders.filter { nothing.contains($0.id) }.count().all(on: shop) == [0])
+    expect(try await orders.filter { !nothing.contains($0.id) }.count().all(on: shop) == [4])
+
+    let name = "Ada"
+    expect(try await orders.filter { $0.customer?.fullName == name }.count().all(on: shop) == [2])
+
+    let part = "bolt"
+    expect(try await orders.filter { $0.lines.contains { $0.part == part } && $0.lines.count() < 2 }.count().all(on: shop) == [2])
+
+    for (least, isRaw, expected) in [(none as Int?, false, 4), (100 as Int?, false, 3), (none as Int?, true, 2), (100 as Int?, true, 1)] {
+        var query = orders
+        if let least = least {
+            query = query.filter { $0.total > least }
+        }
+
+        if isRaw {
+            query = query.filter(sql: "t.is_paid = ?", [.Bool(true)])
+        }
+
+        expect(try await query.count().all(on: shop) == [expected])
+    }
+
+    expect(try await orders.orderBy({ $0.total }, descending: true).page(1).select { $0.total + 1 }.all(on: shop) == [351])
+
+    let least = 200
+    let grouped = orders
+        .group(by: { $0.customer?.fullName })
+        .filter { $0.sum { $0.total } >= least }
+        .orderBy({ $0.sum { $0.total } }, descending: true)
+        .select { CustomerTotal(customer: $0.key, orders: $0.count(), total: $0.sum { $0.total }) }
+    expect(try await grouped.all(on: shop) == [
+        CustomerTotal(customer: none, orders: 1, total: 350), CustomerTotal(customer: "Bob", orders: 1, total: 250), CustomerTotal(customer: "Ada", orders: 2, total: 200),
+    ])
+}
+
+async fn conditions(_ shop: Connection) throws {
+    async fn ids(_ query: Query<Order>) throws -> Int[] => try await query.orderBy { $0.id }.select { $0.id }.all(on: shop)
+
+    // A none is not in a list, unless the list has one, and NOT turns that round.
+    let known = [1, none]
+    let some1: Int?[] = [1]
+    expect(try await ids(orders.filter { known.contains($0.customerId) }) == [10, 11, 13])
+    expect(try await ids(orders.filter { !known.contains($0.customerId) }) == [12])
+    expect(try await ids(orders.filter { !some1.contains($0.customerId) }) == [12, 13])
+    expect(try await ids(orders.filter { (11...12).contains($0.id) }) == [11, 12])
+
+    let withEmail = customers.filter { $0.email != none }.select { $0.id }
+    expect(try await ids(orders.filter { withEmail.contains($0.customerId ?? 0) }) == [10, 11])
+    expect(try await ids(orders.filter { !withEmail.contains($0.customerId ?? 0) }) == [12, 13])
+
+    let open = Status.Open
+    expect(try await ids(orders.filter { $0.status == open }) == [10, 12])
+    expect(try await ids(orders.filter { $0.status == .Shipped }) == [11, 13])
+    let ten = Decimal(10)
+    expect(try await ids(orders.filter { $0.price > ten }) == [10, 11])
+    expect(try await ids(orders.filter { $0.price / Decimal(4) == Decimal(225, scale: 2) }) == [12])
+    let when = moment(2, 1, 0)
+    expect(try await ids(orders.filter { $0.placedAt >= when }) == [11, 12, 13])
+    expect(try await ids(orders.filter { $0.placedAt.month == 2 && $0.placedAt.hour < 5 }) == [11])
+    expect(try await ids(orders.filter { $0.placedAt.year == 2026 && $0.placedAt.day == 31 && $0.placedAt.minute == 30 && $0.placedAt.second == 59 }) == [10])
+    let day = when.date
+    expect(try await ids(orders.filter { $0.placedAt.date == day }) == [11, 12])
+    expect(try await ids(orders.filter { F64($0.total) / 100.0 > 2.4 }) == [12, 13])
+    expect(try await ids(orders.filter { ($0.isPaid ? 1 : 0) == 1 }) == [10, 12])
+    expect(try await ids(orders.filter { $0.customer?.home?.city == none }) == [10, 11, 12, 13])
+    expect(try await ids(orders.filter { $0.customer == none }) == [13])
+    expect(try await ids(orders.filter { $0.lines.isEmpty }) == [13])
+    expect(try await ids(orders.filter { $0.lines.sum { $0.id } == 6 }) == [11])
+    expect(try await ids(orders.filter { $0.lines.max { $0.id } == none }) == [13])
+    expect(try await ids(orders.filter { $0.lines.count { $0.part == "bolt" } == 1 }) == [10, 11, 12])
+
+    let end = "_%"
+    let empty = ""
+    expect(try await customers.filter { $0.fullName.hasSuffix(end) }.select { $0.id }.all(on: shop) == [3])
+    expect(try await customers.filter { $0.fullName.hasSuffix(empty) && $0.fullName.hasPrefix(empty) && $0.fullName.contains(empty) }.count().all(on: shop) == [3])
+    expect(try await customers.filter { "\($0.fullName)!" == "Bob!" }.select { $0.fullName.uppercased() + $0.fullName.lowercased() }.all(on: shop) == ["BOBbob"])
+    expect(try await customers.filter { $0.fullName.count == 6 && !$0.fullName.isEmpty }.select { $0.id }.all(on: shop) == [3])
+}
+
+async fn results(_ shop: Connection) throws {
+    // Whole rows, with structs in several columns, beside each other.
+    expect(try await customers.orderBy { $0.id }.rows().all(on: shop) == [ada, bob, adam])
+    let owners = [ada as Customer?, ada, bob, none]
+    var sales: Sale[] = []
+    for i in 0..<4 {
+        sales.append(Sale(order: shopOrders[i], customer: owners[i]))
+    }
+
+    expect(try await orders.orderBy { $0.id }.select { Sale(order: $0, customer: $0.customer) }.all(on: shop) == sales)
+    let joined = orders.leftJoin(Customer.self, on: { $0.customerId == $1.id }).orderBy { $0.id }
+    expect(try await joined.select { Sale(order: $0, customer: $1) }.all(on: shop) == sales)
+    expect(try await joined.count().first(on: shop) == 4)
+    expect(try await orders.join(Customer.self, on: { $0.customerId == $1.id }).filter { $1.id > 1 }.select { $1.fullName }.all(on: shop) == ["Bob"])
+    expect(try await from(Line.self).filter { $0.order.customer?.fullName == "Bob" }.select { $0.id }.all(on: shop) == [3])
+
+    // A none is first, or last where the order is turned round.
+    expect(try await orders.orderBy { $0.customerId }.page(1).select { $0.id }.all(on: shop) == [13])
+    expect(try await orders.orderBy({ $0.customerId }, descending: true).orderBy { $0.id }.select { $0.id }.all(on: shop) == [12, 10, 11, 13])
+
+    expect(try await orders.sum { $0.total }.first(on: shop) == 800)
+    expect(try await orders.filter { $0.id > 99 }.sum { $0.total }.first(on: shop) == 0)
+    expect(try await orders.min { $0.total }.only(on: shop) == .Some(50))
+    expect(try await orders.filter { $0.id > 99 }.max { $0.total }.all(on: shop) == [none])
+    expect(try await orders.average { $0.total }.all(on: shop) == [200.0])
+    expect(try await orders.sum { $0.price }.all(on: shop) == [Decimal(1200, scale: 1)])
+    expect(try await orders.orderBy { $0.id }.page(2).sum { $0.total }.all(on: shop) == [200])
+    expect(try await orders.orderBy { $0.id }.page(9, from: 3).count().all(on: shop) == [1])
+    expect(try await orders.filter { $0.id > 12 }.exists().first(on: shop) == true)
+    expect(try await orders.filter { $0.id > 99 }.exists().first(on: shop) == false)
+
+    // The key has a value of its own, in three places.
+    let large = 100
+    let byKey = orders.group(by: { ($0.placedAt.month, $0.total > large) }).orderBy { $0.key.0 }.orderBy { $0.key.1 }.select { CustomerTotal(customer: $0.key.1 ? "large" : "small", orders: $0.count { $0.isPaid }, total: $0.key.0) }
+    expect(try await byKey.all(on: shop) == [
+        CustomerTotal(customer: "small", orders: 1, total: 1), CustomerTotal(customer: "large", orders: 1, total: 2), CustomerTotal(customer: "large", orders: 0, total: 3),
+    ])
+
+    let a = orders.filter { $0.id < 12 }.select { $0.id }
+    let b = orders.filter { $0.id > 10 }.orderBy { $0.id }.page(2).select { $0.id }
+    expect(try await a.union(b).orderBy { $0 }.all(on: shop) == [10, 11, 12])
+    expect(try await a.unionAll(b).count().all(on: shop) == [4])
+    expect(try await a.intersect(b).all(on: shop) == [11])
+    expect(try await a.except(b).all(on: shop) == [10])
+    expect(try await orders.select { $0.isPaid }.distinct().count().all(on: shop) == [2])
+}
+
+async fn reading(_ shop: Connection) throws {
+    let all = orders.orderBy { $0.id }.rows()
+    expect(try await all.first(on: shop) == shopOrders[0])
+    expect(try await all.page(0).first(on: shop) == none)
+    await expectThrows(DataError.self) { _ = try await all.only(on: shop) }
+    var read: Int[] = []
+    for try await order in try await all.stream(on: shop) {
+        read.append(order.id)
+    }
+
+    expect(read == [10, 11, 12, 13])
+    let few = try await customers.rows().stream(on: shop)
+    var rows = few.makeAsyncIterator()
+    expect(try await rows.next() != none)
+    try await few.close()
+    expect(try await customers.count().first(on: shop) == 3)
+}
+
+@test
+async fn onSqlite() throws {
+    let shop = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    try await fill(shop, "?")
+    try await tenQueries(shop)
+    try await conditions(shop)
+    try await results(shop)
+    try await reading(shop)
+}
+
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    // The length, the protocol's version 3.0, and the user.
+    var startup: U8[] = [0, 0, 0, 23, 0, 3, 0, 0]
+    startup.append(contentsOf: "user\0postgres\0\0".utf8Bytes())
+    try await connection.write(startup)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+@test
+async fn onPostgres() throws {
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = ["POSTGRES_PASSWORD": "pencil"]
+    image.arguments = ["postgres", "-c", "fsync=off"]
+    let server = try await TestServer.start(image, isReady: takesLogins)
+    let settings = try ConnectionString.parse("Host=127.0.0.1;Port=\(server.address.port);Username=postgres;Password=pencil")
+    let shop = try await Connection.open(PostgresDriver(), settings)
+    try await fill(shop, "$")
+    try await tenQueries(shop)
+    try await conditions(shop)
+    try await results(shop)
+    try await reading(shop)
+    await shop.close()
+}
+
+/// Any source of connections runs a query, and a driver without a dialect none.
+@test
+async fn runners() throws {
+    let source = try DataSource(driver: SqliteDriver(), connectionString: try ConnectionString.parse("Data Source=:memory:"))
+    const one: Selection<Bool> = orders.filter { $0.id == 1 }.exists()
+    await expectThrows(DataError.self) { _ = try await one.first(on: source) }
+    _ = try await source.withConnection { try await $0.execute("CREATE TABLE orders (id INT)") }
+    expect(try await one.first(on: source) == false)
+    source.close()
+}

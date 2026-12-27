@@ -1,0 +1,38 @@
+module Db
+
+import Sable.Data
+
+// A part of a query's SQL. All of it is made while compiling where the query's
+// shape is known then; a SqlWriter puts it into text, as the dialect says it.
+union SqlPart {
+    // The same on every database.
+    Text(String)
+    Name(String)
+
+    // Bound, and never in the text. A typed one is where a database cannot
+    // tell its type from what is around it.
+    Value(any Any, isTyped: Bool)
+
+    // Whether what may be NULL is the value, which may be none. Not a Call of
+    // .Same: what that becomes on PostgreSQL uses no index.
+    Equals(SqlPart[], any Any)
+
+    // Whether the first is one of a list, in a range, or of a query's rows.
+    In(SqlPart[], any Any)
+    Between(SqlPart[], any Any)
+    InQuery(SqlPart[], any Any)
+
+    Call(SqlFunction, SqlPart[][])
+
+    // A group's key, or the part of it that has the name.
+    Key(String)
+
+    // After what is ordered by: where its NULLs go.
+    Nulls(isFirst: Bool)
+
+    // A query within, without parentheses.
+    Query(QueryPlan)
+
+    // The program's own SQL, with its placeholders and their values.
+    Raw(String, DataValue[])
+}

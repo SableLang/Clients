@@ -1,0 +1,159 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// The rows of an entity's table, to filter, order, join and group. `from`
+/// begins one, and what is chosen of it is a `Selection`, which is run.
+///
+/// Its closures become SQL while the program is compiled; what has no SQL form
+/// is an error there. Each call gives another query, and leaves this one as it
+/// is, so that one can be put together with `if`.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+/// import Sable.Serialize
+///
+/// @entity(table: "parcels")
+/// @derive(Serializable)
+/// struct Parcel {
+///     @key
+///     var id: Int
+///     var weight: Int
+/// }
+///
+/// let least = 5
+/// let heavy = from(Parcel.self).filter { $0.weight > least }.orderBy { $0.id }.select { $0.id }
+/// let statement = try! heavy.statement(PostgresDialect())
+/// assert(statement == Statement("SELECT \"t\".\"id\" FROM \"parcels\" \"t\" WHERE (\"t\".\"weight\" > $1) ORDER BY \"t\".\"id\"", [.Int(5)]))
+/// ```
+public struct Query<T: Entity & Serializable> {
+    let plan: QueryPlan
+
+    const init(_ plan: QueryPlan) {
+        self.plan = plan
+    }
+
+    /// The rows as the closure says, too.
+    public const fn filter(_ condition: RowTerm<T, Bool>) -> Query<T> {
+        var plan = self.plan
+        plan.join(condition.joins)
+        plan.filter(condition.parts)
+        return Query(plan)
+    }
+
+    /// The rows the SQL is true of, too: the way out, for what a closure
+    /// cannot say. The table is `t` in it, and each `?`, or `$1`, `$2`, a
+    /// value, on any database.
+    ///
+    /// Never put a value into the text itself: that is how SQL is injected.
+    public const fn filter(sql: String, _ values: DataValue[] = []) -> Query<T> {
+        var plan = self.plan
+        plan.filter([.Text("("), .Raw(sql, values), .Text(")")])
+        return Query(plan)
+    }
+
+    /// Ordered by the value, after what it is ordered by already. A none is
+    /// less than any value. How text is ordered is the database's to say.
+    public const fn orderBy<V>(_ term: RowTerm<T, V>, descending: Bool = false) -> Query<T> {
+        var plan = self.plan
+        plan.join(term.joins)
+        plan.order(term.parts, descending: descending, isOptional: SqlTypes.isOptional(term.type))
+        return Query(plan)
+    }
+
+    /// At most as many rows, after leaving out some. Of the rows as they are
+    /// filtered and ordered, wherever those are written.
+    public const fn page(_ limit: Int, from offset: Int = 0) -> Query<T> {
+        var plan = self.plan
+        plan.limit = limit
+        plan.offset = offset
+        return Query(plan)
+    }
+
+    /// What the closure makes of each row: one value, or a struct by its
+    /// initializer. A whole row may be a field of it.
+    public const fn select<R: Serializable>(_ choice: RowChoice<T, R>) -> Selection<R> {
+        var plan = self.plan
+        plan.join(choice.joins)
+        plan.columns = choice.parts
+        plan.isNested = choice.isNested
+        return Selection(plan)
+    }
+
+    /// How many rows there are.
+    public const fn count() -> Selection<Int> {
+        return Selection(plan.reduced([.Text("1")], []) { _ in [.Text("count(*)")] })
+    }
+
+    /// Whether there are any.
+    public const fn exists() -> Selection<Bool> => Selection(plan.exists())
+
+    /// The rows whole.
+    public const fn rows() -> Selection<T> => Selection(plan)
+
+    /// The sum of the values: 0 where there are no rows.
+    public const fn sum<V: Serializable>(_ term: RowTerm<T, V>) -> Selection<V> {
+        return Selection(plan.reduced(term.parts, term.joins) { SqlTranslator.orZero(SqlTranslator.reduced("sum(_:)", $0, term.type)!) })
+    }
+
+    /// The least of the values: none where there are no rows.
+    public const fn min<V: Serializable>(_ term: RowTerm<T, V>) -> Selection<V?> {
+        return Selection(plan.reduced(term.parts, term.joins) { SqlTranslator.reduced("min(_:)", $0, term.type)! })
+    }
+
+    /// The greatest of the values: none where there are no rows.
+    public const fn max<V: Serializable>(_ term: RowTerm<T, V>) -> Selection<V?> {
+        return Selection(plan.reduced(term.parts, term.joins) { SqlTranslator.reduced("max(_:)", $0, term.type)! })
+    }
+
+    /// The average of the values that are not none: none where there are none.
+    public const fn average<V: Serializable>(_ term: RowTerm<T, V>) -> Selection<F64?> {
+        return Selection(plan.reduced(term.parts, term.joins) { SqlTranslator.reduced("average(_:)", $0, term.type)! })
+    }
+
+    /// The rows by a value they have in common.
+    public const fn group<K>(by key: GroupKey<T, K>) -> GroupedQuery<K, T> {
+        var plan = self.plan
+        plan.join(key.joins)
+        plan.keys = key.keys
+        return GroupedQuery(plan)
+    }
+
+    /// Each row with each of the other table's that the condition is true of.
+    /// A relationship needs none: `$0.customer` is enough.
+    public const fn join<B: Entity & Serializable>(_ type: B.Type, on condition: JoinCondition<T, B>) -> JoinedQuery<T, B, B> {
+        return JoinedQuery(joined(type, " JOIN ", condition))
+    }
+
+    /// As `join`, and also each row the condition is true of none for, with
+    /// none beside it.
+    public const fn leftJoin<B: Entity & Serializable>(_ type: B.Type, on condition: JoinCondition<T, B>) -> JoinedQuery<T, B, B?> {
+        return JoinedQuery(joined(type, " LEFT JOIN ", condition))
+    }
+
+    const fn joined<B: Entity>(_ _type: B.Type, _ word: String, _ condition: JoinCondition<T, B>) -> QueryPlan {
+        let model = B.entityModel()
+        var parts: SqlPart[] = [.Text(word)]
+        parts.append(contentsOf: SqlTranslator.table(model.table, model.schema, "u"))
+        parts.append(.Text(" ON "))
+        parts.append(contentsOf: condition.parts)
+        var plan = self.plan
+        plan.join(condition.joins)
+        plan.join([JoinedTable(label: "u", parts: parts)])
+        return plan
+    }
+}
+
+/// A query of all rows of the entity's table.
+public const fn from<T: Entity & Serializable>(_ _type: T.Type) -> Query<T> {
+    let model = T.entityModel()
+    var all = SqlTranslator([])
+    all.chooseAll(QueryScope(0, "t", T.self), below: "", as: "")
+    var plan = QueryPlan(columns: all.parts, source: SqlTranslator.table(model.table, model.schema, "t"))
+    plan.isNested = all.isNested
+    return Query(plan)
+}

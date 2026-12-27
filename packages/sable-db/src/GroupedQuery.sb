@@ -1,0 +1,67 @@
+module Db
+
+import Sable.Serialize
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// The rows of a query in groups, from `Query.group`. Its closures are of a
+/// group: its key, and what is made of all its rows. A column that is neither
+/// cannot be written.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "visits")
+/// @derive(Serializable)
+/// struct Visit {
+///     @key
+///     var id: Int
+///     var page: String
+/// }
+///
+/// let popular = from(Visit.self).group(by: { $0.page }).filter { $0.count() > 100 }.select { $0.key }
+/// let sql = try! popular.statement(PostgresDialect()).sql
+/// assert(sql == "SELECT \"t\".\"page\" FROM \"visits\" \"t\" GROUP BY \"t\".\"page\" HAVING (count(*) > $1)")
+/// ```
+public struct GroupedQuery<K, T: Entity & Serializable> {
+    let plan: QueryPlan
+
+    const init(_ plan: QueryPlan) {
+        self.plan = plan
+    }
+
+    /// The groups as the closure says, too: `HAVING`.
+    public const fn filter(_ condition: GroupTerm<K, T, Bool>) -> GroupedQuery<K, T> {
+        var plan = self.plan
+        plan.join(condition.joins)
+        plan.having(condition.parts)
+        return GroupedQuery(plan)
+    }
+
+    /// Ordered by the value, after what they are ordered by already. A none is
+    /// less than any value.
+    public const fn orderBy<V>(_ term: GroupTerm<K, T, V>, descending: Bool = false) -> GroupedQuery<K, T> {
+        var plan = self.plan
+        plan.join(term.joins)
+        plan.order(term.parts, descending: descending, isOptional: SqlTypes.isOptional(term.type))
+        return GroupedQuery(plan)
+    }
+
+    /// At most as many groups, after leaving out some.
+    public const fn page(_ limit: Int, from offset: Int = 0) -> GroupedQuery<K, T> {
+        var plan = self.plan
+        plan.limit = limit
+        plan.offset = offset
+        return GroupedQuery(plan)
+    }
+
+    /// What the closure makes of each group.
+    public const fn select<R: Serializable>(_ choice: GroupChoice<K, T, R>) -> Selection<R> {
+        var plan = self.plan
+        plan.join(choice.joins)
+        plan.columns = choice.parts
+        plan.isNested = choice.isNested
+        return Selection(plan)
+    }
+}

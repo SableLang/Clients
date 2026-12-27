@@ -1,0 +1,54 @@
+module Db
+
+import Sable.Math
+import Sable.Time
+
+// What the types of a closure's parts are to SQL.
+enum SqlTypes {
+    static const fn isOptional(_ type: Type) -> Bool {
+        return type as? any MaybeNone.Type != none
+    }
+
+    static const fn isText(_ type: Type) -> Bool {
+        return type == String.self || type == String?.self
+    }
+
+    static const fn isInteger(_ type: Type) -> Bool {
+        return type == Int.self || type == I8.self || type == I16.self || type == I32.self || type == I64.self || type == U8.self || type == U16.self
+            || type == U32.self || type == Int?.self || type == I8?.self || type == I16?.self || type == I32?.self || type == I64?.self
+            || type == U8?.self || type == U16?.self || type == U32?.self
+    }
+
+    static const fn isFloat(_ type: Type) -> Bool {
+        return type == F64.self || type == F32.self || type == F64?.self || type == F32?.self
+    }
+
+    static const fn isDecimal(_ type: Type) -> Bool {
+        return type == Decimal.self || type == Decimal?.self
+    }
+
+    static const fn isNumber(_ type: Type) -> Bool {
+        return isInteger(type) || isFloat(type) || isDecimal(type)
+    }
+
+    // What a property of a date or a time is in SQL.
+    static const fn datePart(_ name: String, of owner: Type) -> SqlFunction? {
+        let hasDate = owner == Date.self || owner == LocalDateTime.self || owner == UtcDateTime.self
+        let hasTime = owner == TimeOfDay.self || owner == LocalDateTime.self || owner == UtcDateTime.self
+        return match name {
+            case "year"   => hasDate ? .Year : none
+            case "month"  => hasDate ? .Month : none
+            case "day"    => hasDate ? .Day : none
+            case "hour"   => hasTime ? .Hour : none
+            case "minute" => hasTime ? .Minute : none
+            case "second" => hasTime ? .Second : none
+            case "date"   => hasDate && hasTime ? .DateOf : none
+            case _        => none
+        }
+    }
+}
+
+// An optional of whatever type.
+private protocol MaybeNone { }
+
+extension Optional: MaybeNone { }

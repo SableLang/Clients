@@ -1,0 +1,151 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// A query with its result chosen: rows read as `R`, to be run.
+///
+/// One of a fixed shape can be a constant of the program:
+/// `const paid: Selection<Int> = from(Order.self).filter { $0.isPaid }.count()`.
+///
+/// It is run on a `Connection`, also one in a transaction, or on a
+/// `DataSource`: `try await query.all(on: connection)`.
+///
+/// What it is ordered and paged by comes last in SQL, wherever it is written.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "tickets")
+/// @derive(Serializable)
+/// struct Ticket {
+///     @key
+///     var id: Int
+///     var seat: String
+/// }
+///
+/// const seats: Selection<String> = from(Ticket.self).select { $0.seat }.distinct().orderBy { $0 }
+/// assert(try! seats.statement(SqliteDialect()).sql == "SELECT DISTINCT \"t\".\"seat\" FROM \"tickets\" \"t\" ORDER BY 1")
+/// ```
+public struct Selection<R: Serializable>: PlannedQuery {
+    var plan: QueryPlan
+
+    const init(_ plan: QueryPlan) {
+        self.plan = plan
+    }
+
+    // ---- More of the query ---------------------------------------------------
+
+    /// Each row that is there several times once.
+    public const fn distinct() -> Selection<R> {
+        var plan = self.plan
+        plan.isDistinct = true
+        return Selection(plan)
+    }
+
+    /// The result ordered by one of its fields, after what it is ordered by
+    /// already. A none is less than any value.
+    public const fn orderBy<V>(_ field: ResultField<R, V>, descending: Bool = false) -> Selection<R> {
+        var plan = self.plan
+        plan.order(field.parts, descending: descending, isOptional: SqlTypes.isOptional(field.type))
+        return Selection(plan)
+    }
+
+    /// At most as many rows, after leaving out some.
+    public const fn page(_ limit: Int, from offset: Int = 0) -> Selection<R> {
+        var plan = self.plan
+        plan.limit = limit
+        plan.offset = offset
+        return Selection(plan)
+    }
+
+    /// The rows of both, each once.
+    public const fn union(_ other: Selection<R>) -> Selection<R> => combined(" UNION ", other)
+
+    /// The rows of both, as often as they are there.
+    public const fn unionAll(_ other: Selection<R>) -> Selection<R> => combined(" UNION ALL ", other)
+
+    /// The rows both have, each once.
+    public const fn intersect(_ other: Selection<R>) -> Selection<R> => combined(" INTERSECT ", other)
+
+    /// The rows the other has not, each once.
+    public const fn except(_ other: Selection<R>) -> Selection<R> => combined(" EXCEPT ", other)
+
+    const fn combined(_ word: String, _ other: Selection<R>) -> Selection<R> {
+        var plan = QueryPlan(columns: [])
+        plan.compound = [
+            .Text("SELECT * FROM ("), .Query(self.plan), .Text(") "), .Name("t"), .Text(word), .Text("SELECT * FROM ("), .Query(other.plan),
+            .Text(") "), .Name("t"),
+        ]
+        plan.isNested = self.plan.isNested || other.plan.isNested
+        return Selection(plan)
+    }
+
+    /// How many rows there are.
+    public const fn count() -> Selection<Int> {
+        return Selection(QueryPlan(columns: [.Text("count(*)")], of: plan))
+    }
+
+    /// Whether the value is one of these, for another query's closure alone:
+    /// `orders.filter { large.contains($0.id) }`. A none is in no query.
+    public fn contains(_ _value: R) -> Bool => inQuery()
+
+    // ---- Running it ----------------------------------------------------------
+
+    /// The query as the dialect writes it.
+    public fn statement(_ dialect: any SqlDialect) throws -> Statement {
+        var writer = SqlWriter(dialect)
+        try writer.write(plan)
+        return Statement(writer.sql, writer.values)
+    }
+
+    fn statement(for driverName: String) throws -> Statement {
+        guard let dialect = SqlDialects.named(driverName) else {
+            throw DataError(.Usage, "there is no SQL dialect for the driver '\(driverName)': register one with SqlDialects.register")
+        }
+
+        return try statement(dialect)
+    }
+
+    /// All of its rows.
+    public async fn all<C: QueryRunner>(on runner: C) throws -> R[] {
+        let statement = try statement(for: runner.driverName)
+        if plan.isNested {
+            return try await runner.query(NestedRow<R>.self, statement).map { $0.value }
+        }
+
+        return try await runner.query(R.self, statement)
+    }
+
+    /// Its first row, or none.
+    public async fn first<C: QueryRunner>(on runner: C) throws -> R? {
+        return try await atMost(1, on: runner).first
+    }
+
+    /// Its only row, or none. Throws a `DataError` of kind `.Data` where
+    /// there are more.
+    public async fn only<C: QueryRunner>(on runner: C) throws -> R? {
+        let rows = try await atMost(2, on: runner)
+        if rows.count > 1 {
+            throw DataError(.Data, "the query has more than one row")
+        }
+
+        return rows.first
+    }
+
+    async fn atMost<C: QueryRunner>(_ count: Int, on runner: C) throws -> R[] {
+        var one = self
+        one.plan.limit = plan.limit == none || plan.limit! > count ? count : plan.limit
+        return try await one.all(on: runner)
+    }
+
+    /// Its rows as they come, for more than fit in memory. The connection is
+    /// the stream's until it is read to its end or closed.
+    public async fn stream(on connection: Connection) throws -> SelectedRows<R> {
+        let rows = try await connection.query(try statement(for: connection.driverName))
+        return SelectedRows(rows: rows, isNested: plan.isNested)
+    }
+}

@@ -1,0 +1,21 @@
+module Db
+
+/// Which rows of two tables belong together: `{ $0.customerId == $1.id }`.
+public struct JoinCondition<A: Entity, B: Entity>: FromExpression {
+    public alias Function = (A, B) -> Bool
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+
+    public const init(_ expression: Expression<(A, B) -> Bool>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", A.self), QueryScope(1, "u", B.self)])
+        try translator.write(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        for join in joins {
+            // Its table would come after the join this is the condition of.
+            if join.label.hasPrefix("u_") {
+                throw ExpressionError("a relationship of the joined row cannot say which row is joined: ask for it in a filter", at: expression.body)
+            }
+        }
+    }
+}

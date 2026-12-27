@@ -1,0 +1,26 @@
+module Db
+
+/// A field of a query's result, to order it by: `{ $0.total }`, or `{ $0 }`
+/// where the result is one value.
+public struct ResultField<R, V>: FromExpression {
+    public alias Function = (R) -> V
+    let parts: SqlPart[]
+    let type: Type
+
+    public const init(_ expression: Expression<(R) -> V>) throws(ExpressionError) {
+        var name = ""
+        var node = expression.body
+        while case .Member(let on, let field, _) = node.kind {
+            name = name.isEmpty ? field : "\(field).\(name)"
+            node = on
+        }
+
+        guard case .Parameter(_) = node.kind else {
+            throw ExpressionError("a result is ordered by its fields: order the rows themselves by anything else", at: expression.body)
+        }
+
+        // By its place, where it has no name.
+        parts = name.isEmpty ? [.Text("1")] : [.Name(name)]
+        type = expression.body.type
+    }
+}

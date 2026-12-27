@@ -1,0 +1,27 @@
+module Db
+
+// What a closure's parameter is: a row of a table under a name, or a group of
+// such rows.
+struct QueryScope {
+    // The parameter's number.
+    let parameter: Int
+    let label: String
+    let entity: any Entity.Type
+    let isGroup: Bool
+
+    // Whether there may be no row: the tables joined to it are optional too.
+    let isOptional: Bool
+
+    // Which query the row is of: 0 for the outermost, and one more for each
+    // around the rows of a relationship.
+    let level: Int
+
+    const init(_ parameter: Int, _ label: String, _ entity: any Entity.Type, isGroup: Bool = false, isOptional: Bool = false, level: Int = 0) {
+        self.parameter = parameter
+        self.label = label
+        self.entity = entity
+        self.isGroup = isGroup
+        self.isOptional = isOptional
+        self.level = level
+    }
+}

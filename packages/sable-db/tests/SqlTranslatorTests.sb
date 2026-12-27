@@ -1,0 +1,188 @@
+module SqlTranslatorTests
+
+import Db
+import Sable.Core
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// Closures into SQL as the test runs, where a program has it done while it is
+// compiled: what has no SQL form is an error there, at its place.
+
+@embeddable
+@derive(Serializable)
+struct Size {
+    var width: Int
+    var height: Int?
+}
+
+@entity(table: "parts", schema: "shop")
+@derive(Serializable)
+struct Part {
+    @key
+    var id: Int
+
+    var name: String
+    var boxId: Int
+    var note: String?
+    var price: Decimal
+    var madeAt: UtcDateTime
+    var soldOn: Date?
+    var size: Size
+
+    @belongsTo("boxId")
+    var box: Box => inQuery()
+
+    var isFirst: Bool => id == 1
+}
+
+@entity(table: "boxes")
+@derive(Serializable)
+struct Box {
+    @key
+    var id: Int
+
+    @hasMany("boxId")
+    var parts: Many<Part> => inQuery()
+}
+
+@derive(Serializable)
+struct Labeled {
+    var name: String
+    var part: Part
+    var size: Size
+}
+
+@derive(Serializable)
+struct Two {
+    var id: Int
+    var name: String
+
+    init(_ id: Int, _ name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+fn mine(_ id: Int) -> Bool => id > 1
+
+fn refused(_ expected: String, _ closure: Expression<(Part) -> Bool>) {
+    do {
+        _ = try RowTerm(closure)
+        expect(false, "translated, and not refused: \(expected)")
+    } catch {
+        expect(error.message == expected)
+    }
+}
+
+@test
+fn conditions() {
+    refused("'mine(_:)' has no SQL form") { mine($0.id) }
+    refused("'isFirst' is no column of a table") { $0.isFirst }
+    refused("'trimmed()' has no SQL form") { $0.name.trimmed() == "a" }
+    refused("only text has an SQL form in a text") { "\($0.id)" == "1" }
+    refused("this conversion has no SQL form") { Int(F64($0.id)) == 1 }
+}
+
+@test
+fn results() {
+    let unnamed: Expression<(Part) -> Two> = { Two($0.id, $0.name) }
+    expectThrows(ExpressionError.self) { _ = try RowChoice(unnamed) }
+    let relationship: Expression<(Part) -> Box> = { $0.box }
+    expectThrows(ExpressionError.self) { _ = try RowTerm(relationship) }
+    let computed: Expression<(Int) -> Int> = { $0 + 1 }
+    expectThrows(ExpressionError.self) { _ = try ResultField(computed) }
+    let far: Expression<(Box, Part) -> Bool> = { $0.id == $1.box.id }
+    expectThrows(ExpressionError.self) { _ = try JoinCondition(far) }
+}
+
+/// The SQL a closure becomes on PostgreSQL, with backticks for its quotes.
+fn sql<V>(_ closure: Expression<(Part) -> V>) throws -> String {
+    let text = try from(Part.self).orderBy(try RowTerm(closure)).select { $0.id }.statement(PostgresDialect()).sql.replacing("\"", with: "`")
+    let start = "SELECT `t`.`id` FROM `shop`.`parts` `t` ORDER BY "
+    return text.hasPrefix(start) ? text.replacing(start, with: "") : text.replacing("SELECT `t`.`id` FROM `shop`.`parts` `t` ", with: "")
+}
+
+@test
+fn everyOperator() throws {
+    let n = 5
+    let id = "`t`.`id`"
+    expect(try sql { $0.id + n - 1 } == "((\(id) + $1) - $2)")
+    expect(try sql { -$0.id * 2 / 3 % 4 } == "((((- \(id)) * $1) / $2) % $3)")
+    expect(try sql { $0.id < n || $0.id <= n && !($0.id > n) || $0.id >= n } == "(((\(id) < $1) OR ((\(id) <= $2) AND NOT ((\(id) > $3)))) OR (\(id) >= $4))")
+    expect(try sql { n == $0.id } == "(\(id) = $1)")
+    expect(try sql { $0.id != n } == "NOT (\(id) = $1)")
+    expect(try sql { none == $0.note } == "(`t`.`note` IS NULL)")
+    expect(try sql { $0.note == "a" } == "(`t`.`note` = $1 AND `t`.`note` IS NOT NULL)")
+    expect(try sql { $0.note == $0.name } == "(`t`.`note` IS NOT DISTINCT FROM `t`.`name`)")
+    expect(try sql { $0.note ?? "a" } == "coalesce(`t`.`note`, $1::text)")
+    expect(try sql { $0.note! + "a" } == "(`t`.`note` || $1::text)")
+    expect(try sql { $0.price / $0.price } == "(`t`.`price` / `t`.`price`)")
+    expect(try sql { $0.id > 1 ? $0.name : "a" } == "CASE WHEN (\(id) > $1) THEN `t`.`name` ELSE $2::text END")
+    expect(try sql { "\($0.name)-\($0.name)" } == "((`t`.`name` || $1::text) || `t`.`name`)")
+    expect(try sql { F64($0.id) } == "CAST(\(id) AS float8)")
+    expect(try sql { Int($0.id) } == id)
+}
+
+@test
+fn everyFunction() throws {
+    let name = "`t`.`name`"
+    expect(try sql { $0.name.hasPrefix("a") } == "starts_with(\(name), $1::text)")
+    expect(try sql { $0.name.hasSuffix("a") } == "(right(\(name), length($1::text)) = $2::text)")
+    expect(try sql { $0.name.contains("a") } == "(strpos(\(name), $1::text) > 0)")
+    expect(try sql { $0.name.lowercased().uppercased() } == "upper(lower(\(name)))")
+    expect(try sql { $0.name.isEmpty || $0.name.count == 1 } == "((\(name) = '') OR (length(\(name)) = $1))")
+    expect(try sql { $0.madeAt.date } == "CAST((`t`.`made_at` AT TIME ZONE 'UTC') AS date)")
+    expect(try sql { $0.soldOn?.year } == "CAST(extract(year FROM `t`.`sold_on`) AS int) NULLS FIRST")
+    let ids = [1, 2]
+    let id = "`t`.`id`"
+    expect(try sql { ids.contains($0.id) } == "(\(id) IN ($1, $2) AND \(id) IS NOT NULL)")
+    expect(try sql { (1...2).contains($0.id) } == "(\(id) >= $1 AND \(id) <= $2)")
+    let query = from(Box.self).select { $0.id }
+    expect(try sql { query.contains($0.boxId) } == "coalesce(`t`.`box_id` IN (SELECT `t`.`id` FROM `boxes` `t`), FALSE)")
+    expect(try sql { $0.size.height } == "`t`.`size_height` NULLS FIRST")
+}
+
+@test
+fn relationships() throws {
+    let box = "JOIN `boxes` `t_box` ON `t_box`.`id` = `t`.`box_id` ORDER BY"
+    let parts = "FROM `shop`.`parts` `t_box_parts` WHERE `t_box_parts`.`box_id` = `t_box`.`id`"
+    expect(try sql { $0.box.id + $0.box.id } == "\(box) (`t_box`.`id` + `t_box`.`id`)")
+    expect(try sql { $0.box.parts.isEmpty } == "\(box) NOT EXISTS (SELECT 1 \(parts))")
+    expect(try sql { $0.box.parts.count() } == "\(box) (SELECT count(*) \(parts))")
+    expect(try sql { $0.box.parts.contains { $0.id == 1 } } == "\(box) EXISTS (SELECT 1 \(parts) AND (`t_box_parts`.`id` = $1))")
+    expect(try sql { $0.box.parts.sum { $0.price } } == "\(box) (SELECT coalesce(sum(`t_box_parts`.`price`), 0) \(parts))")
+    expect(try sql { $0.box.parts.average { $0.id } } == "\(box) (SELECT CAST(avg(`t_box_parts`.`id`) AS float8) \(parts)) NULLS FIRST")
+    expect(try sql { $0.box.parts.min { $0.id } } == "\(box) (SELECT min(`t_box_parts`.`id`) \(parts)) NULLS FIRST")
+}
+
+@test
+fn columnsOfResults() throws {
+    let labeled: Expression<(Part) -> Labeled> = { Labeled(name: $0.name, part: $0, size: $0.size) }
+    let text = try from(Part.self).select(try RowChoice(labeled)).statement(PostgresDialect()).sql.replacing("\"", with: "`")
+    expect(text.hasPrefix("SELECT `t`.`name` AS `name`, `t`.`id` AS `part.id`,"))
+    expect(text.contains("`t`.`size_width` AS `part.size.width`") && text.contains(", `t`.`size_width` AS `size.width`, `t`.`size_height` AS `size.height` FROM"))
+}
+
+@test
+fn groupsAndPairs() throws {
+    let key: Expression<(Part) -> (Int, String)> = { ($0.boxId, $0.name) }
+    let count: Expression<(QueryGroup<(Int, String), Part>) -> Bool> = { $0.count() > 1 && $0.count { $0.id > 2 } > 3 && $0.max { $0.id } > 4 }
+    let first: Expression<(QueryGroup<(Int, String), Part>) -> Int> = { $0.key.0 }
+    let average: Expression<(QueryGroup<(Int, String), Part>) -> F64?> = { $0.average { $0.id } }
+    let query = from(Part.self).group(by: try GroupKey(key)).filter(try GroupTerm(count)).orderBy(try GroupTerm(first)).page(1, from: 2).select(try GroupChoice(average))
+    expect(
+        try query.statement(SqliteDialect()).sql.replacing("\"", with: "`")
+        == "SELECT CAST(avg(`t`.`id`) AS REAL) FROM `shop`.`parts` `t` GROUP BY `t`.`box_id`, `t`.`name` HAVING (((count(*) > ?1) AND (count(CASE WHEN (`t`.`id` > ?2) THEN 1 END) > ?3)) AND (max(`t`.`id`) > ?4)) ORDER BY `t`.`box_id` LIMIT ?5 OFFSET ?6"
+    )
+
+    let on: Expression<(Part, Box) -> Bool> = { $0.boxId == $1.id }
+    let where_: Expression<(Part, Box) -> Bool> = { $1.id > $0.id }
+    let name: Expression<(Part, Box) -> String> = { $0.name }
+    let pairs = from(Part.self).join(Box.self, on: try JoinCondition(on)).filter(try PairTerm<Part, Box, Box, Bool>(where_)).filter(sql: "u.id > ?", [.Int(1)]).orderBy(try PairTerm<Part, Box, Box, String>(name)).page(3)
+    let end = "FROM `shop`.`parts` `t` JOIN `boxes` `u` ON (`t`.`box_id` = `u`.`id`) WHERE (`u`.`id` > `t`.`id`) AND (u.id > ?1)"
+    expect(try pairs.select(try PairChoice<Part, Box, Box, String>(name)).statement(SqliteDialect()).sql.replacing("\"", with: "`") == "SELECT `t`.`name` \(end) ORDER BY `t`.`name` LIMIT ?2")
+    expect(try pairs.exists().statement(SqliteDialect()).sql.replacing("\"", with: "`") == "SELECT EXISTS (SELECT 1 \(end) ORDER BY `t`.`name` LIMIT ?2)")
+}

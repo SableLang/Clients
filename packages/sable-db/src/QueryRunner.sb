@@ -1,0 +1,15 @@
+module Db
+
+import Sable.Data
+
+/// What runs a query: a `Connection`, also one in a transaction, or a
+/// `DataSource`. Its driver's name says which dialect the query is written in.
+public protocol QueryRunner: StatementRunner where Command == Statement {
+    var driverName: String { get }
+}
+
+extension Connection: QueryRunner { }
+
+extension DataSource: QueryRunner {
+    public var driverName: String => driver.name
+}

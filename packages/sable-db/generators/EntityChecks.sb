@@ -40,13 +40,20 @@ fn check(_ attribute: AttributeUse, _ property: Member, _ declaration: Declarati
     }
 
     let name = through.replacing(".self", with: "")
-    guard let between = pkg.declarations.first(where: { $0.name == name || $0.qualifiedName == name || "\($0.moduleName).\($0.qualifiedName)" == name }) else {
+    guard let between = named(name, for: declaration, pkg) else {
         output.error("'through:' is an @entity with both keys, and '\(name)' is none", at: property.location)
         return
     }
 
     compare(fields.prefix(fields.count / 2).toArray(), of: between, declaration, property, &output)
     compare(fields.dropFirst(fields.count / 2).toArray(), of: between, target, property, &output)
+}
+
+// The declaration an attribute's text names, which is not resolved: one of the
+// same module before one that is imported, and that before any other.
+fn named(_ name: String, for declaration: Declaration, _ pkg: Package) -> Declaration? {
+    let all = pkg.declarations.filter { $0.name == name || $0.qualifiedName == name || "\($0.moduleName).\($0.qualifiedName)" == name }
+    return all.first(where: { $0.moduleName == declaration.moduleName }) ?? all.first(where: { declaration.imports.contains($0.moduleName) }) ?? all.first
 }
 
 // Whether the fields of one entity can have the key of another.

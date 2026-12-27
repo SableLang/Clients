@@ -1,0 +1,17 @@
+module Db
+
+/// The columns of a result, from a group of rows.
+public struct GroupChoice<K, T: Entity, R>: FromExpression {
+    public alias Function = (QueryGroup<K, T>) -> R
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+    let isNested: Bool
+
+    public const init(_ expression: Expression<(QueryGroup<K, T>) -> R>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", T.self, isGroup: true)])
+        try translator.choose(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        isNested = translator.isNested
+    }
+}

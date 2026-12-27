@@ -1,0 +1,340 @@
+module QueryTests
+
+import Db
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// What queries become on each database. No server is needed: the rows they
+// give are QueryRowsTests'.
+
+@embeddable
+@derive(Serializable)
+struct Address {
+    var street: String
+    var city: String?
+}
+
+@entity(table: "customers", schema: "sales")
+@derive(Serializable)
+struct Customer {
+    @key
+    var id: Int
+
+    var fullName: String
+    var email: String?
+    var home: Address
+    var areaId: Int
+
+    @belongsTo("areaId")
+    var area: Area => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct Area {
+    @key
+    var id: Int
+
+    var name: String
+}
+
+@entity(table: "orders")
+@derive(Serializable)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int?
+    var total: Int
+    var price: Decimal
+    var isPaid: Bool
+    var placedAt: UtcDateTime
+
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
+
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
+
+    @hasMany(through: OrderTag.self, "orderId", "tagId")
+    var tags: Many<Tag> => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct Line {
+    @key
+    var id: Int
+
+    var orderId: Int
+    var areaId: Int
+    var part: String
+    var count: Int?
+
+    @belongsTo("areaId")
+    var area: Area => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct OrderTag {
+    @key
+    var orderId: Int
+
+    @key
+    var tagId: Int
+}
+
+@entity
+@derive(Serializable)
+struct Tag {
+    @key
+    var id: Int
+
+    var name: String
+}
+
+@derive(Serializable)
+struct Sale {
+    var id: Int
+    var customer: Customer?
+    var place: Address
+}
+
+@derive(Serializable)
+struct Pair {
+    var a: Int
+    var b: Int
+}
+
+@derive(Serializable)
+struct Yearly {
+    var year: Int
+    var paid: Bool
+    var orders: Int
+    var total: Int
+}
+
+const orders: Query<Order> = from(Order.self)
+
+/// The SQL, with backticks for its quotes, so that it can be read here.
+fn sql<R: Serializable>(_ query: Selection<R>, _ dialect: any SqlDialect = PostgresDialect()) throws -> String {
+    return try query.statement(dialect).sql.replacing("\"", with: "`")
+}
+
+/// The condition alone, on SQLite and on PostgreSQL.
+fn expectWhere(_ query: Query<Order>, _ sqlite: String, _ postgres: String, _ values: DataValue[] = []) throws {
+    let start = "SELECT count(*) FROM `orders` `t` WHERE "
+    expect(try sql(query.count(), SqliteDialect()) == start + sqlite)
+    expect(try sql(query.count()) == start + postgres)
+    expect(try query.count().statement(PostgresDialect()) == Statement(try query.count().statement(PostgresDialect()).sql, values))
+}
+
+@test
+fn comparisons() throws {
+    let limit = 5
+    try expectWhere(orders.filter { $0.total > limit && !$0.isPaid }, "((`t`.`total` > ?1) AND NOT (`t`.`is_paid`))", "((`t`.`total` > $1) AND NOT (`t`.`is_paid`))", [.Int(5)])
+    try expectWhere(orders.filter { limit != $0.total }, "NOT (`t`.`total` = ?1)", "NOT (`t`.`total` = $1)", [.Int(5)])
+    try expectWhere(orders.filter { -$0.total % 2 + 1 <= $0.id * 3 }, "((((- `t`.`total`) % ?1) + ?2) <= (`t`.`id` * ?3))", "((((- `t`.`total`) % $1) + $2) <= (`t`.`id` * $3))", [.Int(2), .Int(1), .Int(3)])
+}
+
+@test
+fn nullsAreNone() throws {
+    let nobody: Int? = none
+    let first: Int? = 1
+    try expectWhere(orders.filter { $0.customerId == none }, "(`t`.`customer_id` IS NULL)", "(`t`.`customer_id` IS NULL)")
+    try expectWhere(orders.filter { $0.customerId == nobody }, "(`t`.`customer_id` IS NULL)", "(`t`.`customer_id` IS NULL)")
+    try expectWhere(
+        orders.filter { $0.customerId != first }, "NOT (`t`.`customer_id` = ?1 AND `t`.`customer_id` IS NOT NULL)",
+        "NOT (`t`.`customer_id` = $1 AND `t`.`customer_id` IS NOT NULL)", [.Int(1)]
+    )
+    try expectWhere(orders.filter { $0.customerId == $0.id }, "(`t`.`customer_id` IS `t`.`id`)", "(`t`.`customer_id` IS NOT DISTINCT FROM `t`.`id`)")
+    try expectWhere(orders.filter { ($0.customerId ?? 7) == 7 }, "(coalesce(`t`.`customer_id`, ?1) = ?2)", "(coalesce(`t`.`customer_id`, $1::int8) = $2)", [.Int(7), .Int(7)])
+}
+
+@test
+fn listsRangesAndQueries() throws {
+    let ids = [1, 2]
+    let no: Int[] = []
+    let id = "`t`.`id`"
+    try expectWhere(orders.filter { ids.contains($0.id) }, "(\(id) IN (?1, ?2) AND \(id) IS NOT NULL)", "(\(id) IN ($1, $2) AND \(id) IS NOT NULL)", [.Int(1), .Int(2)])
+    try expectWhere(orders.filter { no.contains($0.id) }, "(\(id) IS NULL AND 1 = 0)", "(\(id) IS NULL AND 1 = 0)")
+    try expectWhere(orders.filter { (1...9).contains($0.id) }, "(\(id) >= ?1 AND \(id) <= ?2)", "(\(id) >= $1 AND \(id) <= $2)", [.Int(1), .Int(9)])
+    try expectWhere(orders.filter { (1..<9).contains($0.id) }, "(\(id) >= ?1 AND \(id) < ?2)", "(\(id) >= $1 AND \(id) < $2)", [.Int(1), .Int(9)])
+    let limit = 3
+    let large = from(Line.self).filter { $0.id > limit }.select { $0.orderId }
+    let inner = "SELECT `t`.`order_id` FROM `line` `t` WHERE (`t`.`id` >"
+    try expectWhere(orders.filter { large.contains($0.id) }, "coalesce(\(id) IN (\(inner) ?1)), FALSE)", "coalesce(\(id) IN (\(inner) $1)), FALSE)", [.Int(3)])
+}
+
+@test
+fn text() throws {
+    let name = "`u`.`full_name`"
+    let start = "A"
+    fn found(_ query: JoinedQuery<Order, Customer, Customer>, _ sqlite: String, _ postgres: String) throws {
+        for (dialect, expected) in [(SqliteDialect() as any SqlDialect, sqlite), (PostgresDialect() as any SqlDialect, postgres)] {
+            let whole = try sql(query.count(), dialect)
+            expect(whole.hasSuffix(" WHERE " + expected), "\(whole)")
+        }
+    }
+
+    let joined = orders.join(Customer.self, on: { $0.customerId == $1.id })
+    try found(joined.filter { $1.fullName.hasPrefix(start) }, "(instr(\(name), ?1) = 1)", "starts_with(\(name), $1::text)")
+    try found(joined.filter { $1.fullName.contains(start) }, "(instr(\(name), ?1) > 0)", "(strpos(\(name), $1::text) > 0)")
+    try found(
+        joined.filter { $1.fullName.hasSuffix(start) }, "(?1 = '' OR substr(\(name), -length(?2)) = ?3)", "(right(\(name), length($1::text)) = $2::text)"
+    )
+    try found(joined.filter { $1.fullName.lowercased() == start }, "(lower(\(name)) = ?1)", "(lower(\(name)) = $1)")
+    try found(joined.filter { $1.fullName.uppercased() + "x" == start }, "((upper(\(name)) || ?1) = ?2)", "((upper(\(name)) || $1::text) = $2)")
+    try found(joined.filter { $1.fullName.count > 3 && !$1.fullName.isEmpty }, "((length(\(name)) > ?1) AND NOT ((\(name) = '')))", "((length(\(name)) > $1) AND NOT ((\(name) = '')))")
+    try found(joined.filter { "\($1.fullName)!" == start }, "((\(name) || ?1) = ?2)", "((\(name) || $1::text) = $2)")
+    try found(joined.filter { $1.home.street == start }, "(`u`.`home_street` = ?1)", "(`u`.`home_street` = $1)")
+}
+
+@test
+fn datesAndNumbers() throws {
+    let at = "`t`.`placed_at`"
+    try expectWhere(orders.filter { $0.placedAt.year == 2026 }, "(CAST(strftime('%Y', \(at)) AS INTEGER) = ?1)", "(CAST(extract(year FROM (\(at) AT TIME ZONE 'UTC')) AS int) = $1)", [.Int(2026)])
+    try expectWhere(orders.filter { $0.placedAt.date.day == 1 }, "(CAST(strftime('%d', date(\(at))) AS INTEGER) = ?1)", "(CAST(extract(day FROM CAST((\(at) AT TIME ZONE 'UTC') AS date)) AS int) = $1)", [.Int(1)])
+    for (part, field) in [("%m", "month"), ("%H", "hour"), ("%M", "minute")] {
+        let query = match field {
+            case "month" => orders.filter { $0.placedAt.month == 1 }
+            case "hour"  => orders.filter { $0.placedAt.hour == 1 }
+            case _       => orders.filter { $0.placedAt.minute == 1 }
+        }
+
+        try expectWhere(query, "(CAST(strftime('\(part)', \(at)) AS INTEGER) = ?1)", "(CAST(extract(\(field) FROM (\(at) AT TIME ZONE 'UTC')) AS int) = $1)", [.Int(1)])
+    }
+
+    try expectWhere(
+        orders.filter { $0.placedAt.second == 1 }, "(CAST(strftime('%S', \(at)) AS INTEGER) = ?1)",
+        "(CAST(floor(extract(second FROM (\(at) AT TIME ZONE 'UTC'))) AS int) = $1)", [.Int(1)]
+    )
+    let two = Decimal(2)
+    try expectWhere(orders.filter { $0.price / two > two }, "((`t`.`price` * 1.0 / CAST(?1 AS NUMERIC)) > CAST(?2 AS NUMERIC))", "((`t`.`price` / $1::numeric) > $2)", [.Decimal(two), .Decimal(two)])
+    try expectWhere(orders.filter { F64($0.total) / 2.0 > 1.5 }, "((CAST(`t`.`total` AS REAL) / ?1) > ?2)", "((CAST(`t`.`total` AS float8) / $1) > $2)", [.Float(2.0), .Float(1.5)])
+    try expectWhere(orders.filter { ($0.isPaid ? 1 : $0.total) == 1 }, "(CASE WHEN `t`.`is_paid` THEN ?1 ELSE `t`.`total` END = ?2)", "(CASE WHEN `t`.`is_paid` THEN $1::int8 ELSE `t`.`total` END = $2)", [.Int(1), .Int(1)])
+}
+
+@test
+fn relationshipsToOne() throws {
+    // Joined once, and what is joined to one that may not be there is a left
+    // join too, or the order without a customer would be gone.
+    let query = orders.filter { $0.customer?.area.name != "north" }.orderBy { $0.customer?.fullName }.select { $0.id }
+    expect(
+        try sql(query)
+        == "SELECT `t`.`id` FROM `orders` `t` LEFT JOIN `sales`.`customers` `t_customer` ON `t_customer`.`id` = `t`.`customer_id` LEFT JOIN `area` `t_customer_area` ON `t_customer_area`.`id` = `t_customer`.`area_id` WHERE NOT (`t_customer_area`.`name` = $1 AND `t_customer_area`.`name` IS NOT NULL) ORDER BY `t_customer`.`full_name` NULLS FIRST"
+    )
+    expect(try sql(from(Line.self).select { $0.area.name }) == "SELECT `t_area`.`name` FROM `line` `t` JOIN `area` `t_area` ON `t_area`.`id` = `t`.`area_id`")
+}
+
+@test
+fn relationshipsToMany() throws {
+    // What a closure within joins is joined within.
+    let lines = "FROM `line` `t_lines` JOIN `area` `t_lines_area` ON `t_lines_area`.`id` = `t_lines`.`area_id` WHERE `t_lines`.`order_id` = `t`.`id`"
+    try expectWhere(orders.filter { $0.lines.contains { $0.area.name == "x" } }, "EXISTS (SELECT 1 \(lines) AND (`t_lines_area`.`name` = ?1))", "EXISTS (SELECT 1 \(lines) AND (`t_lines_area`.`name` = $1))", [.Text("x")])
+    let own = "FROM `line` `t_lines` WHERE `t_lines`.`order_id` = `t`.`id`"
+    try expectWhere(orders.filter { $0.lines.isEmpty }, "NOT EXISTS (SELECT 1 \(own))", "NOT EXISTS (SELECT 1 \(own))")
+    try expectWhere(orders.filter { $0.lines.count() > 1 }, "((SELECT count(*) \(own)) > ?1)", "((SELECT count(*) \(own)) > $1)", [.Int(1)])
+    try expectWhere(orders.filter { $0.lines.count { $0.id > 2 } > 1 }, "((SELECT count(*) \(own) AND (`t_lines`.`id` > ?1)) > ?2)", "((SELECT count(*) \(own) AND (`t_lines`.`id` > $1)) > $2)", [.Int(2), .Int(1)])
+    try expectWhere(orders.filter { $0.lines.sum { $0.id } > 1 }, "((SELECT coalesce(sum(`t_lines`.`id`), 0) \(own)) > ?1)", "((SELECT coalesce(CAST(sum(`t_lines`.`id`) AS int8), 0) \(own)) > $1)", [.Int(1)])
+    try expectWhere(orders.filter { $0.lines.max { $0.id } == none }, "((SELECT max(`t_lines`.`id`) \(own)) IS NULL)", "((SELECT max(`t_lines`.`id`) \(own)) IS NULL)")
+    let tags = "FROM `order_tag` `t_tags_between` JOIN `tag` `t_tags` ON `t_tags`.`id` = `t_tags_between`.`tag_id` WHERE `t_tags_between`.`order_id` = `t`.`id`"
+    try expectWhere(orders.filter { $0.tags.contains { $0.name == "x" } }, "EXISTS (SELECT 1 \(tags) AND (`t_tags`.`name` = ?1))", "EXISTS (SELECT 1 \(tags) AND (`t_tags`.`name` = $1))", [.Text("x")])
+}
+
+@test
+fn results() throws {
+    let customer = "`t_customer`.`id` AS `customer.id`, `t_customer`.`full_name` AS `customer.fullName`, `t_customer`.`email` AS `customer.email`, `t_customer`.`home_street` AS `customer.home.street`, `t_customer`.`home_city` AS `customer.home.city`, `t_customer`.`area_id` AS `customer.areaId`"
+    let sale = orders.select { Sale(id: $0.id, customer: $0.customer, place: Address(street: $0.customer?.home.street ?? "x", city: none)) }
+    expect(try sql(sale).hasPrefix("SELECT `t`.`id` AS `id`, \(customer), coalesce(`t_customer`.`home_street`, $1::text) AS `place.street`, NULL AS `place.city` FROM"))
+    expect(try sql(from(Customer.self).select { $0.home }) == "SELECT `t`.`home_street` AS `street`, `t`.`home_city` AS `city` FROM `sales`.`customers` `t`")
+    expect(try sql(from(Tag.self).rows()) == "SELECT `t`.`id`, `t`.`name` FROM `tag` `t`")
+    expect(try sql(from(Tag.self).select { $0.name }.distinct().orderBy({ $0 }, descending: true)) == "SELECT DISTINCT `t`.`name` FROM `tag` `t` ORDER BY 1 DESC")
+    expect(try sql(from(Tag.self).exists()) == "SELECT EXISTS (SELECT 1 FROM `tag` `t`)")
+}
+
+@test
+fn pages() throws {
+    let page = from(Tag.self).orderBy { $0.id }.page(2, from: 1)
+    let table = "FROM `tag` `t` ORDER BY `t`.`id` LIMIT"
+    expect(try sql(page.rows()) == "SELECT `t`.`id`, `t`.`name` \(table) $1 OFFSET $2")
+    // Of the page's rows, and not of all.
+    expect(try sql(page.count()) == "SELECT count(*) FROM (SELECT 1 AS `value` \(table) $1 OFFSET $2) `t`")
+    expect(try sql(page.sum { $0.id }) == "SELECT coalesce(CAST(sum(`t`.`value`) AS int8), 0) FROM (SELECT `t`.`id` AS `value` \(table) $1 OFFSET $2) `t`")
+    expect(try sql(from(Tag.self).page(0, from: 3).select { $0.id }, SqliteDialect()) == "SELECT `t`.`id` FROM `tag` `t` LIMIT ?1 OFFSET ?2")
+}
+
+@test
+fn aggregates() throws {
+    expect(try sql(orders.min { $0.total }) == "SELECT min(`t`.`total`) FROM `orders` `t`")
+    expect(try sql(orders.max { $0.total }) == "SELECT max(`t`.`total`) FROM `orders` `t`")
+    expect(try sql(orders.average { $0.total }) == "SELECT CAST(avg(`t`.`total`) AS float8) FROM `orders` `t`")
+    expect(try sql(orders.orderBy { $0.id }.sum { $0.price }) == "SELECT coalesce(sum(`t`.`price`), 0) FROM `orders` `t`")
+}
+
+@test
+fn groups() throws {
+    let limit = 10
+    let query = orders
+        .group(by: { ($0.placedAt.year, $0.total > limit) })
+        .filter { $0.count { $0.isPaid } > 1 }
+        .orderBy { $0.key.0 }
+        .select { Yearly(year: $0.key.0, paid: $0.key.1, orders: $0.count(), total: $0.sum { $0.total }) }
+    let year = "CAST(extract(year FROM (`t`.`placed_at` AT TIME ZONE 'UTC')) AS int)"
+    // The key has one placeholder wherever it is.
+    let large = "(`t`.`total` > $1)"
+    expect(
+        try sql(query)
+        == "SELECT \(year) AS `year`, \(large) AS `paid`, count(*) AS `orders`, CAST(sum(`t`.`total`) AS int8) AS `total` FROM `orders` `t` GROUP BY \(year), \(large) HAVING (count(CASE WHEN `t`.`is_paid` THEN 1 END) > $2) ORDER BY \(year)"
+    )
+    let whole = orders.group(by: { Pair(a: $0.id, b: $0.total) }).select { $0.key }
+    expectThrows(DataError.self) { _ = try whole.statement(PostgresDialect()) }
+}
+
+@test
+fn joins() throws {
+    let query = orders.filter { $0.total > 1 }.leftJoin(Customer.self, on: { $0.customerId == $1.id }).filter { $1?.area.name == none }.select { $1?.fullName }
+    expect(
+        try sql(query)
+        == "SELECT `u`.`full_name` FROM `orders` `t` LEFT JOIN `sales`.`customers` `u` ON (`t`.`customer_id` IS NOT DISTINCT FROM `u`.`id`) LEFT JOIN `area` `u_area` ON `u_area`.`id` = `u`.`area_id` WHERE (`t`.`total` > $1) AND (`u_area`.`name` IS NULL)"
+    )
+}
+
+@test
+fn queriesAsOne() throws {
+    let a = from(Tag.self).select { $0.id }
+    let b = from(Line.self).filter { $0.id > 1 }.select { $0.id }
+    let left = "SELECT * FROM (SELECT `t`.`id` FROM `tag` `t`) `t`"
+    let right = "SELECT * FROM (SELECT `t`.`id` FROM `line` `t` WHERE (`t`.`id` > $1)) `t`"
+    expect(try sql(a.union(b).orderBy { $0 }.page(3)) == "\(left) UNION \(right) ORDER BY 1 LIMIT $2")
+    expect(try sql(a.unionAll(b)) == "\(left) UNION ALL \(right)")
+    expect(try sql(a.intersect(b)) == "\(left) INTERSECT \(right)")
+    expect(try sql(a.except(b).count()) == "SELECT count(*) FROM (\(left) EXCEPT \(right)) `t`")
+    let rows = from(Tag.self).rows()
+    expect(try sql(rows.union(rows).orderBy({ $0.name }, descending: true)).hasSuffix(" ORDER BY `name` DESC"))
+}
+
+@test
+fn sqlOfTheProgram() throws {
+    // Numbered anew, among the values before and after it.
+    let query = orders.filter { $0.id > 1 }.filter(sql: "t.total = $2 OR t.note = '$1' OR t.id = $1", [.Int(7), .Int(8)]).filter { $0.id < 9 }
+    let statement = try query.count().statement(PostgresDialect())
+    expect(statement.sql.hasSuffix("> $1) AND (t.total = $2 OR t.note = '$1' OR t.id = $3) AND (\"t\".\"id\" < $4)"))
+    expect(statement.parameters == Statement("", [.Int(1), .Int(8), .Int(7), .Int(9)]).parameters)
+    expect(try sql(orders.filter(sql: "t.id = ?", [.Int(1)]).count(), SqliteDialect()).hasSuffix("WHERE (t.id = ?1)"))
+    for (text, values) in [("t.id = ?", [] as DataValue[]), ("t.id = 1", [.Int(1)] as DataValue[]), ("t.id = $2", [.Int(1)] as DataValue[])] {
+        expectThrows(DataError.self) { _ = try orders.filter(sql: text, values).count().statement(SqliteDialect()) }
+    }
+}
+
+/// Nothing of a query of a fixed shape is made as the program runs but the
+/// text of its parts.
+@test
+fn aWholeQueryIsAConstant() throws {
+    const query: Selection<Int> = from(Order.self).filter { $0.total > 100 }.filter { $0.customer?.email == none }.count()
+    expect(try sql(query).hasSuffix("WHERE (`t`.`total` > $1) AND (`t_customer`.`email` IS NULL)"))
+}

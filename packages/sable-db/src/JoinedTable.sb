@@ -1,0 +1,8 @@
+module Db
+
+// A table a query joins: the name it has there, and all of the join's SQL. One
+// name is one table, however often a query's closures lead to it.
+struct JoinedTable {
+    let label: String
+    let parts: SqlPart[]
+}

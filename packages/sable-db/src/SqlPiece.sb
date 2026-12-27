@@ -1,0 +1,9 @@
+module Db
+
+/// What a dialect gives a `SqlWriter`: SQL as text, or an argument of the
+/// function it writes.
+public protocol SqlPiece { }
+
+extension String: SqlPiece { }
+
+extension SqlArgument: SqlPiece { }

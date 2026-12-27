@@ -1,0 +1,18 @@
+module Db
+
+/// A value of two joined rows, or a condition on them. `W` is `B`, or `B?`
+/// where there may be no second row.
+public struct PairTerm<A: Entity, B: Entity, W, V>: FromExpression {
+    public alias Function = (A, W) -> V
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+    let type: Type
+
+    public const init(_ expression: Expression<(A, W) -> V>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", A.self), QueryScope(1, "u", B.self, isOptional: SqlTypes.isOptional(W.self))])
+        try translator.write(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        type = expression.body.type
+    }
+}

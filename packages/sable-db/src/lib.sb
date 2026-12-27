@@ -6,11 +6,13 @@ module Db
 // read as several values, the rows of a one-to-many join as parents with
 // their children, and lists as parameters. They extend Sable.Data's own
 // types, so that there is one way to run a statement. And the entities (#31):
-// a struct as a table's row, described by the generators in generators/.
+// a struct as a table's row, described by the generators in generators/. And
+// the queries (#32, #33): closures into SQL while compiling (SqlTranslator),
+// parts put into text as they run (SqlWriter), and a dialect for what
+// databases write differently.
 //
-// Planned in #32 to #37: the typed query builder, writing,
-// a database's schema and migrations. docs/query-layer.md has the design (#30),
-// and tests/QueryPrototypeTests.sb its prototype.
+// Planned in #34 to #37: loading relationships, writing, a database's schema
+// and migrations. docs/query-layer.md has the design (#30).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it, and what extends a type of Sable.Data is in one

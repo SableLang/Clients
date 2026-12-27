@@ -20,6 +20,8 @@ let manifest = Package {
     ],
     dependencies: [],
     devDependencies: [
+        .path("sable-client-testing", "../sable-client-testing"),
+        .path("sable-postgres", "../sable-postgres"),
         .path("sable-sqlite", "../sable-sqlite"),
     ],
 }

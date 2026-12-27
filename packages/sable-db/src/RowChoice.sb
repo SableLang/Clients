@@ -1,0 +1,19 @@
+module Db
+
+/// The columns of a result, from a row: one value, or a struct by its
+/// initializer, whose labels name them. A struct in it may be made so too, or
+/// be a whole row: `Sale(order: $0, customer: $0.customer)`.
+public struct RowChoice<T: Entity, R>: FromExpression {
+    public alias Function = (T) -> R
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+    let isNested: Bool
+
+    public const init(_ expression: Expression<(T) -> R>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        try translator.choose(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        isNested = translator.isNested
+    }
+}

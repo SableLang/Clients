@@ -1,0 +1,20 @@
+module Db
+
+/// A value of an entity's row, or a condition on it, as SQL: made while
+/// compiling from a closure such as `{ $0.total > limit }`.
+///
+/// What a closure may say, and what it becomes, is in docs/query-layer.md.
+public struct RowTerm<T: Entity, V>: FromExpression {
+    public alias Function = (T) -> V
+    let parts: SqlPart[]
+    let joins: JoinedTable[]
+    let type: Type
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        var translator = SqlTranslator([QueryScope(0, "t", T.self)])
+        try translator.write(expression.body)
+        parts = translator.parts
+        joins = translator.joins[0]
+        type = expression.body.type
+    }
+}

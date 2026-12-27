@@ -1,0 +1,218 @@
+module Db
+
+import Sable.Data
+
+/// Where a dialect writes a query's SQL, with the values it is to be bound
+/// with.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+///
+/// var writer = SqlWriter(PostgresDialect())
+/// try! writer.append(" FETCH FIRST ")
+/// writer.append(value: .Int(5))
+/// try! writer.append(" ROWS ONLY")
+/// assert(writer.sql == " FETCH FIRST $1 ROWS ONLY" && writer.values == [.Int(5)])
+/// ```
+public struct SqlWriter {
+    let dialect: any SqlDialect
+
+    /// The SQL so far.
+    public private(set) var sql: String = ""
+
+    /// The values of its placeholders, in their order.
+    public private(set) var values: DataValue[] = []
+
+    // The keys of the group the parts being written are of, and what those
+    // written already became. A key is the same text wherever it is, with the
+    // same placeholders, or PostgreSQL takes it for another one.
+    var keys: (name: String, parts: SqlPart[])[] = []
+    var writtenKeys: Dictionary<String, String> = [:]
+
+    public init(_ dialect: any SqlDialect) {
+        self.dialect = dialect
+    }
+
+    /// Writes texts, and arguments, one after the other.
+    public mutating fn append(_ pieces: any SqlPiece...) throws {
+        for piece in pieces {
+            if let text = piece as? String {
+                sql += text
+            } else if let argument = piece as? SqlArgument {
+                try write(argument.parts)
+            }
+        }
+    }
+
+    /// Writes a placeholder for the value, which is bound.
+    public mutating fn append(value: DataValue) {
+        append(value: value, isTyped: false)
+    }
+
+    mutating fn append(value: DataValue, isTyped: Bool) {
+        values.append(value)
+        sql += dialect.placeholder(values.count, value, isTyped: isTyped)
+    }
+
+    // ---- Parts ---------------------------------------------------------------
+
+    mutating fn write(_ parts: SqlPart[]) throws {
+        for part in parts {
+            match part {
+                case .Text(let text)                => sql += text
+                case .Name(let name)                => sql += dialect.quoted(name)
+                case .Value(let value, let isTyped) => append(value: try ValueEncoder.value(value), isTyped: isTyped)
+                case .Equals(let of, let value)     => try writeEquals(of, try ValueEncoder.value(value))
+                case .In(let of, let list)          => try writeIn(of, try ValueEncoder.list(list))
+                case .Between(let of, let range)    => try writeBetween(of, range)
+                case .InQuery(let of, let query)    => try writeInQuery(of, query)
+                case .Call(let function, let of)    => try dialect.write(function, of.map { SqlArgument(parts: $0) }, to: &self)
+                case .Key(let name)                 => try writeKey(name)
+                case .Nulls(let isFirst)            => sql += dialect.nulls(first: isFirst)
+                case .Query(let plan)               => try write(plan)
+                case .Raw(let text, let values)     => try writeRaw(text, values)
+            }
+        }
+    }
+
+    // False, and not NULL, of a NULL that is not wanted: NOT keeps a NULL.
+    mutating fn writeEquals(_ of: SqlPart[], _ value: DataValue) throws {
+        sql += "("
+        try write(of)
+        if value.isNull {
+            sql += " IS NULL)"
+            return
+        }
+
+        sql += " = "
+        append(value: value)
+        sql += " AND "
+        try write(of)
+        sql += " IS NOT NULL)"
+    }
+
+    mutating fn writeIn(_ of: SqlPart[], _ list: DataValue[]) throws {
+        let values = list.filter { !$0.isNull }
+        sql += "("
+        try write(of)
+        if values.isEmpty {
+            // One of nothing is none, also where it is NULL.
+            sql += values.count == list.count ? " IS NULL AND 1 = 0)" : " IS NULL)"
+            return
+        }
+
+        sql += " IN ("
+        for i in 0..<values.count {
+            sql += i == 0 ? "" : ", "
+            append(value: values[i])
+        }
+
+        sql += values.count == list.count ? ") AND " : ") OR "
+        try write(of)
+        sql += values.count == list.count ? " IS NOT NULL)" : " IS NULL)"
+    }
+
+    mutating fn writeBetween(_ of: SqlPart[], _ range: any Any) throws {
+        guard let range = range as? any SqlRange else {
+            throw DataError(.Usage, "a query cannot ask whether a value of this type contains another")
+        }
+
+        sql += "("
+        try write(of)
+        sql += " >= "
+        append(value: try ValueEncoder.value(range.lowest))
+        sql += " AND "
+        try write(of)
+        sql += range.isClosed ? " <= " : " < "
+        append(value: try ValueEncoder.value(range.highest))
+        sql += ")"
+    }
+
+    mutating fn writeInQuery(_ of: SqlPart[], _ query: any Any) throws {
+        guard let query = query as? any PlannedQuery else {
+            throw DataError(.Usage, "a query cannot ask whether a value of this type contains another")
+        }
+
+        sql += "coalesce("
+        try write(of)
+        sql += " IN ("
+        try write(query.plan)
+        sql += "), FALSE)"
+    }
+
+    mutating fn writeKey(_ name: String) throws {
+        if let text = writtenKeys[name] {
+            sql += text
+            return
+        }
+
+        guard let key = keys.first(where: { $0.name == name }) else {
+            throw DataError(.Usage, name.isEmpty ? "the group's key is of several values: use each by its name" : "the group's key has no '\(name)'")
+        }
+
+        let before = sql
+        sql = ""
+        try write(key.parts)
+        writtenKeys[name] = sql
+        sql = before + sql
+    }
+
+    mutating fn writeRaw(_ text: String, _ given: DataValue[]) throws {
+        let read = try PlaceholderText(text)
+        let isNumbered = read.numbers.contains { $0 > 0 }
+        for i in 0..<read.numbers.count {
+            sql += read.pieces[i]
+            let place = isNumbered ? read.numbers[i] - 1 : i
+            guard place < given.count else {
+                throw DataError(.Usage, "the SQL has a placeholder for value \(place + 1), and there are \(given.count)")
+            }
+
+            append(value: given[place])
+        }
+
+        if !isNumbered && read.numbers.count != given.count {
+            throw DataError(.Usage, "the SQL has \(read.numbers.count) placeholders, and there are \(given.count) values")
+        }
+
+        sql += read.pieces[read.pieces.count - 1]
+    }
+
+    // ---- Queries -------------------------------------------------------------
+
+    mutating fn write(_ plan: QueryPlan) throws {
+        // A query within has groups of its own.
+        let outer = (keys, writtenKeys)
+        keys = plan.keys
+        writtenKeys = [:]
+        if plan.compound.isEmpty {
+            sql += plan.isDistinct ? "SELECT DISTINCT " : "SELECT "
+            try write(plan.columns)
+            try write(plan.source, after: " FROM ")
+            for join in plan.joins {
+                try write(join.parts)
+            }
+
+            try write(plan.filter, after: " WHERE ")
+            for i in 0..<plan.keys.count {
+                sql += i == 0 ? " GROUP BY " : ", "
+                try writeKey(plan.keys[i].name)
+            }
+
+            try write(plan.having, after: " HAVING ")
+        } else {
+            try write(plan.compound)
+        }
+
+        try write(plan.order, after: " ORDER BY ")
+        try dialect.writePage(limit: plan.limit, offset: plan.offset, to: &self)
+        (keys, writtenKeys) = outer
+    }
+
+    mutating fn write(_ parts: SqlPart[], after text: String) throws {
+        if !parts.isEmpty {
+            sql += text
+            try write(parts)
+        }
+    }
+}

@@ -1,0 +1,59 @@
+module Db
+
+import Sable.Data
+
+/// How a database writes what others write differently. `SqlDialects` has
+/// those there are by their drivers' names, and takes more.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+///
+/// /// As SQLite, but with names in backticks.
+/// struct QuotedDialect: SqlDialect {
+///     fn quoted(_ name: String) -> String => "`\(name)`"
+///     fn placeholder(_ number: Int, _ _value: DataValue, isTyped _isTyped: Bool) -> String => "?\(number)"
+///     fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws {
+///         try SqliteDialect().write(function, arguments, to: &writer)
+///     }
+/// }
+///
+/// assert(QuotedDialect().quoted("order") == "`order`")
+/// ```
+public protocol SqlDialect: Sendable {
+    /// A name of a table or a column. In double quotes, and one of its own
+    /// doubled, by default.
+    fn quoted(_ name: String) -> String
+
+    /// What stands for the value of that number, from 1. A typed one is where
+    /// the database cannot tell its type from what is around it.
+    fn placeholder(_ number: Int, _ value: DataValue, isTyped: Bool) -> String
+
+    /// Writes the function of the arguments, in parentheses where what is
+    /// around it could take it apart.
+    fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws
+
+    /// Writes which rows to give: `LIMIT` and `OFFSET`, by default.
+    fn writePage(limit: Int?, offset: Int, to writer: inout SqlWriter) throws
+
+    /// What after an order puts its NULLs first, or last.
+    fn nulls(first: Bool) -> String
+}
+
+extension SqlDialect {
+    public fn quoted(_ name: String) -> String => "\"\(name.replacing("\"", with: "\"\""))\""
+
+    public fn writePage(limit: Int?, offset: Int, to writer: inout SqlWriter) throws {
+        if let limit = limit {
+            try writer.append(" LIMIT ")
+            writer.append(value: .Int(limit))
+        }
+
+        if offset > 0 {
+            try writer.append(" OFFSET ")
+            writer.append(value: .Int(offset))
+        }
+    }
+
+    public fn nulls(first: Bool) -> String => first ? " NULLS FIRST" : " NULLS LAST"
+}

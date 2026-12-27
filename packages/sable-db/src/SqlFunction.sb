@@ -1,0 +1,52 @@
+module Db
+
+/// What databases spell differently, or not all alike: a dialect writes each.
+///
+/// ```sable
+/// import Db
+///
+/// assert(SqlFunction.HasPrefix != .HasSuffix)
+/// ```
+@derive(Equatable, Debug)
+public enum SqlFunction {
+    /// Whether two values are equal, true of two NULLs and never NULL.
+    Same
+
+    /// Whether the first text begins with, ends with or has the second, by
+    /// its characters alone: neither the case nor a `%` is anything else.
+    HasPrefix
+    HasSuffix
+    Contains
+
+    Lowercased
+    Uppercased
+
+    /// How many characters a text has.
+    Length
+
+    /// The first text, and then the second.
+    Concatenate
+
+    /// A moment as the date and time it is in UTC.
+    Utc
+
+    /// The date of a date and time.
+    DateOf
+
+    /// A whole number, of a date or a time.
+    Year
+    Month
+    Day
+    Hour
+    Minute
+    Second
+
+    /// A number as one of floating point.
+    ToFloat
+
+    /// A whole number as one of 64 bits, which a sum may be more than.
+    ToInteger
+
+    /// A decimal by another, with its fraction.
+    DivideDecimals
+}

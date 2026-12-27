@@ -1,0 +1,16 @@
+module Db
+
+import Sable.Serialize
+
+// A row read with structs in several of its columns, by whatever reads rows.
+struct NestedRow<R: Serializable>: Serializable {
+    let value: R
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try value.encode(to: encoder)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> NestedRow<R> {
+        return NestedRow(value: try R.decode(from: NestedDecoder.row(decoder)))
+    }
+}

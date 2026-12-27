@@ -1,0 +1,22 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+/// A query's rows as they come, each read as `R`.
+///
+/// `for try await order in try await orders.rows().stream(on: connection)` reads
+/// them one after the other.
+public struct SelectedRows<R: Serializable>: AsyncSequence {
+    let rows: RowStream
+    let isNested: Bool
+
+    /// Ends the reading before the last row, so that the connection is free.
+    public async fn close() throws {
+        try await rows.close()
+    }
+
+    public fn makeAsyncIterator() -> SelectedRowIterator<R> {
+        return SelectedRowIterator(rows: rows, isNested: isNested)
+    }
+}

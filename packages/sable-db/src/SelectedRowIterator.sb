@@ -1,0 +1,19 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+/// What `for await` reads a query's rows by.
+public struct SelectedRowIterator<R: Serializable>: AsyncIterator {
+    let rows: RowStream
+    let isNested: Bool
+
+    /// The next row, or none after the last.
+    public mutating async fn next() throws -> R? {
+        guard let row = try await rows.next() else {
+            return none
+        }
+
+        return isNested ? try row.decode(NestedRow<R>.self).value : try row.decode(R.self)
+    }
+}

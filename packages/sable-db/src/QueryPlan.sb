@@ -1,0 +1,104 @@
+module Db
+
+// What a query is, but for how a database spells it.
+struct QueryPlan {
+    var columns: SqlPart[]
+
+    // The table, or the query, its rows are of; nothing where it needs none.
+    var source: SqlPart[] = []
+    var joins: JoinedTable[] = []
+    var filter: SqlPart[] = []
+    var keys: (name: String, parts: SqlPart[])[] = []
+    var having: SqlPart[] = []
+
+    // Several queries as one, in place of all of the above.
+    var compound: SqlPart[] = []
+    var order: SqlPart[] = []
+    var limit: Int? = none
+    var offset: Int = 0
+    var isDistinct: Bool = false
+
+    // Whether a column's name may be a path, `customer.id`.
+    var isNested: Bool = false
+
+    const init(columns: SqlPart[], source: SqlPart[] = []) {
+        self.columns = columns
+        self.source = source
+    }
+
+    // The rows of another, under the name of the first table.
+    const init(columns: SqlPart[], of inner: QueryPlan) {
+        self.init(columns: columns, source: [.Text("("), .Query(inner), .Text(") "), .Name("t")])
+    }
+
+    const var isPaged: Bool => limit != none || offset > 0
+
+    mutating const fn join(_ more: JoinedTable[]) {
+        for join in more {
+            var isThere = false
+            for old in joins {
+                isThere = isThere || old.label == join.label
+            }
+
+            if !isThere {
+                joins.append(join)
+            }
+        }
+    }
+
+    const fn and(_ condition: SqlPart[]) -> SqlPart[] {
+        var parts: SqlPart[] = [.Text(" AND ")]
+        parts.append(contentsOf: condition)
+        return parts
+    }
+
+    mutating const fn filter(_ condition: SqlPart[]) {
+        filter.append(contentsOf: filter.isEmpty ? condition : and(condition))
+    }
+
+    mutating const fn having(_ condition: SqlPart[]) {
+        having.append(contentsOf: having.isEmpty ? condition : and(condition))
+    }
+
+    // Databases do not agree on where NULLs go by themselves: they are the
+    // least here.
+    mutating const fn order(_ term: SqlPart[], descending: Bool, isOptional: Bool) {
+        if !order.isEmpty {
+            order.append(.Text(", "))
+        }
+
+        order.append(contentsOf: term)
+        if descending {
+            order.append(.Text(" DESC"))
+        }
+
+        if isOptional {
+            order.append(.Nulls(isFirst: !descending))
+        }
+    }
+
+    // One value of all rows: `count(*)`, or what is made of a term.
+    const fn reduced(_ term: SqlPart[], _ joins: JoinedTable[], _ make: (SqlPart[]) -> SqlPart[]) -> QueryPlan {
+        var plan = self
+        plan.join(joins)
+        if !isPaged {
+            plan.columns = make(term)
+            // One row has no order.
+            plan.order = []
+            return plan
+        }
+
+        // Of the page's rows alone.
+        plan.columns = term
+        plan.columns.append(.Text(" AS "))
+        plan.columns.append(.Name("value"))
+        return QueryPlan(columns: make([.Name("t"), .Text("."), .Name("value")]), of: plan)
+    }
+
+    const fn exists() -> QueryPlan {
+        var plan = self
+        plan.columns = [.Text("1")]
+        plan.order = isPaged ? order : []
+        return QueryPlan(columns: [.Text("EXISTS ("), .Query(plan), .Text(")")])
+    }
+}

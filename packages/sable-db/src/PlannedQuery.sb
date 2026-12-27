@@ -1,0 +1,6 @@
+module Db
+
+// A query of whatever rows, as another finds it among its values.
+protocol PlannedQuery {
+    var plan: QueryPlan { get }
+}

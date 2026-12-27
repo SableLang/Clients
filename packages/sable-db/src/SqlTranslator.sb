@@ -1,0 +1,660 @@
+module Db
+
+import Sable.Time
+
+// A closure's body into SQL, while compiling. What has no SQL form is an error
+// at its place.
+struct SqlTranslator {
+    var parts: SqlPart[] = []
+    var scopes: QueryScope[]
+
+    // The tables joined for the relationships that are named, for each query
+    // from the outermost in.
+    var joins: JoinedTable[][] = [[]]
+
+    // Whether a chosen column has a path for a name.
+    var isNested: Bool = false
+
+    const init(_ scopes: QueryScope[]) {
+        self.scopes = scopes
+    }
+
+    mutating const fn text(_ text: String) {
+        parts.append(.Text(text))
+    }
+
+    static const fn column(_ label: String, _ name: String) -> SqlPart[] {
+        return [.Name(label), .Text("."), .Name(name)]
+    }
+
+    static const fn table(_ name: String, _ schema: String?, _ label: String) -> SqlPart[] {
+        var parts: SqlPart[] = []
+        if let schema = schema {
+            parts.append(.Name(schema))
+            parts.append(.Text("."))
+        }
+
+        parts.append(.Name(name))
+        parts.append(.Text(" "))
+        parts.append(.Name(label))
+        return parts
+    }
+
+    // The columns that are equal in a join.
+    static const fn link(_ step: RelationStep, _ from: String, _ to: String) -> SqlPart[] {
+        var parts: SqlPart[] = []
+        for pair in step.columns {
+            if !parts.isEmpty {
+                parts.append(.Text(" AND "))
+            }
+
+            parts.append(contentsOf: column(to, pair.to))
+            parts.append(.Text(" = "))
+            parts.append(contentsOf: column(from, pair.from))
+        }
+
+        return parts
+    }
+
+    // What the node becomes, apart from what is written already.
+    mutating const fn apart(_ node: ExpressionNode, isTyped: Bool = true) throws(ExpressionError) -> SqlPart[] {
+        let before = parts
+        parts = []
+        try write(node, isTyped: isTyped)
+        let made = parts
+        parts = before
+        return made
+    }
+
+    // ---- Rows and their fields -----------------------------------------------
+
+    const fn unwrapped(_ node: ExpressionNode) -> ExpressionNode {
+        if case .Unary(.Unwrap, let of) = node.kind {
+            return unwrapped(of)
+        }
+
+        return node
+    }
+
+    const fn scope(_ node: ExpressionNode) -> QueryScope? {
+        guard case .Parameter(let number) = unwrapped(node).kind else {
+            return none
+        }
+
+        for scope in scopes {
+            if scope.parameter == number {
+                return scope
+            }
+        }
+
+        return none
+    }
+
+    // The relationship a node names, and what it is one of.
+    const fn relation(_ node: ExpressionNode) -> (ExpressionNode, any Entity.Type, EntityRelation)? {
+        guard case .Member(let on, let name, let owner) = unwrapped(node).kind, let entity = owner as? any Entity.Type, let relation = entity.entityModel().relation(name) else {
+            return none
+        }
+
+        return (on, entity, relation)
+    }
+
+    const fn isRow(_ node: ExpressionNode) -> Bool {
+        if let scope = scope(node) {
+            return !scope.isGroup
+        }
+
+        guard let (_, _, relation) = relation(node) else {
+            return false
+        }
+
+        return relation.kind == .BelongsTo || relation.kind == .HasOne
+    }
+
+    // The table a node is a row of. A relationship on the way is joined.
+    mutating const fn row(_ node: ExpressionNode) throws(ExpressionError) -> QueryScope {
+        if let scope = scope(node), !scope.isGroup {
+            return scope
+        }
+
+        guard isRow(node), let (on, entity, relation) = relation(node) else {
+            throw ExpressionError("this is no row of a table", at: node)
+        }
+
+        let from = try row(on)
+        let label = "\(from.label)_\(relation.name)"
+        let isOptional = from.isOptional || relation.isOptional
+        let joined = QueryScope(-1, label, relation.target, isOptional: isOptional, level: from.level)
+        for join in joins[from.level] {
+            if join.label == label {
+                return joined
+            }
+        }
+
+        let step = relation.steps(from: entity.entityModel())[0]
+        var parts: SqlPart[] = [.Text(isOptional ? " LEFT JOIN " : " JOIN ")]
+        parts.append(contentsOf: Self.table(step.table, step.schema, label))
+        parts.append(.Text(" ON "))
+        parts.append(contentsOf: Self.link(step, from.label, label))
+        joins[from.level].append(JoinedTable(label: label, parts: parts))
+        return joined
+    }
+
+    // The field a node is, `address.street` for one of a struct in several
+    // columns, and the row it is of.
+    const fn field(_ node: ExpressionNode) -> (ExpressionNode, any Entity.Type, String)? {
+        guard case .Member(let on, let name, let owner) = unwrapped(node).kind else {
+            return none
+        }
+
+        if let entity = owner as? any Entity.Type {
+            return (on, entity, name)
+        }
+
+        guard let (row, entity, path) = field(on) else {
+            return none
+        }
+
+        return (row, entity, "\(path).\(name)")
+    }
+
+    // The path below a group's key: "" for the key itself.
+    const fn key(_ node: ExpressionNode) -> String? {
+        guard case .Member(let on, let name, _) = unwrapped(node).kind else {
+            return none
+        }
+
+        if let scope = scope(on), scope.isGroup {
+            return name == "key" ? "" : none
+        }
+
+        guard let path = key(on) else {
+            return none
+        }
+
+        return path.isEmpty ? name : "\(path).\(name)"
+    }
+
+    // ---- Values --------------------------------------------------------------
+
+    mutating const fn write(_ node: ExpressionNode, isTyped: Bool = true) throws(ExpressionError) {
+        match node.kind {
+            case .Literal(let value)                  => parts.append(.Value(value, isTyped: isTyped))
+            case .Captured(let value)                 => parts.append(.Value(value, isTyped: isTyped))
+            case .None                                => text("NULL")
+            case .Member(let on, let name, let owner) => try member(on, name, owner, node)
+            case .Unary(.Unwrap, let of)              => try write(of, isTyped: isTyped)
+            case .Unary(.Not, let of) => {
+                text("NOT (")
+                try write(of)
+                text(")")
+            }
+            case .Unary(.Minus, let of) => {
+                try number(node)
+                text("(- ")
+                try write(of)
+                text(")")
+            }
+            case .Binary(let operation, let a, let b) => try binary(operation, a, b, node)
+            case .Conditional(let condition, let a, let b) => {
+                text("CASE WHEN ")
+                try write(condition)
+                text(" THEN ")
+                try write(a)
+                text(" ELSE ")
+                try write(b)
+                text(" END")
+            }
+            case .Text(let pieces)                                 => try concatenated(pieces)
+            case .Converted(let of)                                => try converted(of, node)
+            case .Call(let on, let name, let owner, let arguments) => try call(on, name, owner, arguments, node)
+            case _                                                 => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+
+    const fn number(_ node: ExpressionNode) throws(ExpressionError) {
+        if !SqlTypes.isNumber(node.type) {
+            throw ExpressionError("this operator has an SQL form for numbers alone", at: node)
+        }
+    }
+
+    mutating const fn member(_ on: ExpressionNode, _ name: String, _ owner: Type, _ node: ExpressionNode) throws(ExpressionError) {
+        if let part = SqlTypes.datePart(name, of: owner) {
+            var of = try apart(on)
+            if owner == UtcDateTime.self {
+                of = [.Call(.Utc, [of])]
+            }
+
+            parts.append(.Call(part, [of]))
+            return
+        }
+
+        if SqlTypes.isText(on.type) && name == "count" {
+            parts.append(.Call(.Length, [try apart(on)]))
+            return
+        }
+
+        if SqlTypes.isText(on.type) && name == "isEmpty" {
+            text("(")
+            try write(on)
+            text(" = '')")
+            return
+        }
+
+        if let (of, entity, relation) = relation(on), relation.kind == .HasMany || relation.kind == .ManyToMany, name == "isEmpty" {
+            text("NOT ")
+            try many(of, entity, relation, "contains(_:)", none, node)
+            return
+        }
+
+        if let key = key(node) {
+            parts.append(.Key(key))
+            return
+        }
+
+        if let (of, entity, path) = field(node), let column = entity.entityModel().column(path) {
+            let row = try row(of)
+            parts.append(contentsOf: Self.column(row.label, column.name))
+            return
+        }
+
+        if relation(node) != none {
+            throw ExpressionError("'\(name)' is a relationship, and no value: name a field of it", at: node)
+        }
+
+        throw ExpressionError("'\(name)' is no column of a table", at: node)
+    }
+
+    const fn isValue(_ node: ExpressionNode) -> Bool {
+        return match node.kind {
+            case .Literal(_)  => true
+            case .Captured(_) => true
+            case _            => false
+        }
+    }
+
+    const fn isNone(_ node: ExpressionNode) -> Bool {
+        if case .None = node.kind {
+            return true
+        }
+
+        return false
+    }
+
+    mutating const fn equal(_ a: ExpressionNode, _ b: ExpressionNode, _ node: ExpressionNode) throws(ExpressionError) {
+        if isNone(a) || (isValue(a) && !isNone(b)) {
+            if !isNone(b) && !isValue(b) {
+                try equal(b, a, node)
+                return
+            }
+        }
+
+        if isNone(b) {
+            text("(")
+            if isRow(a) {
+                // There is no row where its key is NULL.
+                let row = try row(a)
+                parts.append(contentsOf: Self.column(row.label, row.entity.entityModel().keyNames()[0]))
+            } else {
+                try write(a)
+            }
+
+            text(" IS NULL)")
+            return
+        }
+
+        if isRow(a) || isRow(b) {
+            throw ExpressionError("rows have no SQL form to compare: compare their keys", at: node)
+        }
+
+        if !SqlTypes.isOptional(a.type) && !SqlTypes.isOptional(b.type) {
+            text("(")
+            try write(a, isTyped: false)
+            text(" = ")
+            try write(b, isTyped: false)
+            text(")")
+            return
+        }
+
+        match b.kind {
+            case .Literal(let value)  => parts.append(.Equals(try apart(a), value))
+            case .Captured(let value) => parts.append(.Equals(try apart(a), value))
+            case _                    => parts.append(.Call(.Same, [try apart(a), try apart(b)]))
+        }
+    }
+
+    mutating const fn binary(_ operation: BinaryOperation, _ a: ExpressionNode, _ b: ExpressionNode, _ node: ExpressionNode) throws(ExpressionError) {
+        if operation == .Equal {
+            try equal(a, b, node)
+            return
+        }
+
+        if operation == .NotEqual {
+            text("NOT ")
+            try equal(a, b, node)
+            return
+        }
+
+        if operation == .Coalesce {
+            text("coalesce(")
+            try write(a)
+            text(", ")
+            try write(b)
+            text(")")
+            return
+        }
+
+        if operation == .Add && SqlTypes.isText(node.type) {
+            try concatenated([a, b])
+            return
+        }
+
+        if operation == .Divide && SqlTypes.isDecimal(node.type) {
+            parts.append(.Call(.DivideDecimals, [try apart(a), try apart(b)]))
+            return
+        }
+
+        let symbol = match operation {
+            case .Less           => " < "
+            case .LessOrEqual    => " <= "
+            case .Greater        => " > "
+            case .GreaterOrEqual => " >= "
+            case .And            => " AND "
+            case .Or             => " OR "
+            case .Add            => " + "
+            case .Subtract       => " - "
+            case .Multiply       => " * "
+            case .Divide         => " / "
+            case .Remainder      => " % "
+            case _               => ""
+        }
+
+        if symbol.isEmpty {
+            throw ExpressionError("this operator has no SQL form", at: node)
+        }
+
+        let isLogic = operation == .And || operation == .Or
+        if !isLogic && node.type != Bool.self {
+            try number(node)
+        }
+
+        text("(")
+        try write(a, isTyped: isLogic)
+        text(symbol)
+        try write(b, isTyped: isLogic)
+        text(")")
+    }
+
+    mutating const fn concatenated(_ pieces: ExpressionNode[]) throws(ExpressionError) {
+        var all: SqlPart[] = []
+        for piece in pieces {
+            if piece.type != String.self {
+                throw ExpressionError("only text has an SQL form in a text", at: piece)
+            }
+
+            let next = try apart(piece)
+            all = all.isEmpty ? next : [.Call(.Concatenate, [all, next])]
+        }
+
+        parts.append(contentsOf: all)
+    }
+
+    mutating const fn converted(_ of: ExpressionNode, _ node: ExpressionNode) throws(ExpressionError) {
+        if SqlTypes.isFloat(node.type) && SqlTypes.isNumber(of.type) {
+            parts.append(.Call(.ToFloat, [try apart(of)]))
+            return
+        }
+
+        if SqlTypes.isInteger(node.type) && SqlTypes.isInteger(of.type) {
+            try write(of)
+            return
+        }
+
+        throw ExpressionError("this conversion has no SQL form", at: node)
+    }
+
+    // ---- Calls ---------------------------------------------------------------
+
+    mutating const fn call(_ on: ExpressionNode?, _ name: String, _ owner: String, _ arguments: ExpressionNode[], _ node: ExpressionNode) throws(ExpressionError) {
+        guard let on = on else {
+            throw ExpressionError("'\(name)' has no SQL form", at: node)
+        }
+
+        if let group = scope(on), group.isGroup {
+            try grouped(group, name, arguments, node)
+            return
+        }
+
+        if let (of, entity, relation) = relation(on), relation.kind == .HasMany || relation.kind == .ManyToMany {
+            try many(of, entity, relation, name, arguments.count == 1 ? arguments[0] : none, node)
+            return
+        }
+
+        if SqlTypes.isText(on.type) && owner == "Sable.Core" {
+            if name == "lowercased()" || name == "uppercased()" {
+                parts.append(.Call(name == "lowercased()" ? .Lowercased : .Uppercased, [try apart(on)]))
+                return
+            }
+
+            let function: SqlFunction? = match name {
+                case "hasPrefix(_:)" => .HasPrefix
+                case "hasSuffix(_:)" => .HasSuffix
+                case "contains(_:)"  => .Contains
+                case _               => none
+            }
+
+            if let function = function, SqlTypes.isText(arguments[0].type) {
+                parts.append(.Call(function, [try apart(on), try apart(arguments[0])]))
+                return
+            }
+        }
+
+        if arguments.count == 1 && (name == "contains(_:)" || name == "contains(element:)") {
+            let value = try apart(arguments[0])
+            match on.kind {
+                case .Captured(let all) => {
+                    parts.append(Self.membership(value, all, on.type, owner))
+                    return
+                }
+                case .Literal(let all) => {
+                    parts.append(Self.membership(value, all, on.type, owner))
+                    return
+                }
+                case _ => { }
+            }
+        }
+
+        throw ExpressionError("'\(name)' has no SQL form", at: node)
+    }
+
+    static const fn membership(_ value: SqlPart[], _ all: any Any, _ type: Type, _ owner: String) -> SqlPart {
+        if owner == "Db" {
+            return .InQuery(value, all)
+        }
+
+        return type as? any SqlRange.Type != none ? .Between(value, all) : .In(value, all)
+    }
+
+    // ---- Several rows as one value -------------------------------------------
+
+    // What is made of a term of the rows: `sum(…)`.
+    static const fn reduced(_ name: String, _ term: SqlPart[], _ type: Type) -> SqlPart[]? {
+        let function = match name {
+            case "sum(_:)"     => "sum("
+            case "min(_:)"     => "min("
+            case "max(_:)"     => "max("
+            case "average(_:)" => "avg("
+            case _             => ""
+        }
+
+        if function.isEmpty {
+            return none
+        }
+
+        var parts: SqlPart[] = [.Text(function)]
+        parts.append(contentsOf: term)
+        parts.append(.Text(")"))
+        if name == "average(_:)" {
+            return [.Call(.ToFloat, [parts])]
+        }
+
+        return name == "sum(_:)" && SqlTypes.isInteger(type) ? [.Call(.ToInteger, [parts])] : parts
+    }
+
+    static const fn orZero(_ sum: SqlPart[]) -> SqlPart[] {
+        var parts: SqlPart[] = [.Text("coalesce(")]
+        parts.append(contentsOf: sum)
+        parts.append(.Text(", 0)"))
+        return parts
+    }
+
+    mutating const fn grouped(_ group: QueryScope, _ name: String, _ arguments: ExpressionNode[], _ node: ExpressionNode) throws(ExpressionError) {
+        if name == "count()" {
+            text("count(*)")
+            return
+        }
+
+        guard arguments.count == 1, case .Closure(let numbers, let body) = arguments[0].kind else {
+            throw ExpressionError("'\(name)' has no SQL form", at: node)
+        }
+
+        scopes.append(QueryScope(numbers[0], group.label, group.entity))
+        let term = try apart(body)
+        if name == "count(_:)" {
+            text("count(CASE WHEN ")
+            parts.append(contentsOf: term)
+            text(" THEN 1 END)")
+            return
+        }
+
+        guard let made = Self.reduced(name, term, body.type) else {
+            throw ExpressionError("'\(name)' has no SQL form", at: node)
+        }
+
+        parts.append(contentsOf: made)
+    }
+
+    // The rows of a relationship to many: a query of its own.
+    mutating const fn many(
+        _ of: ExpressionNode, _ entity: any Entity.Type, _ relation: EntityRelation, _ name: String, _ argument: ExpressionNode?, _ node: ExpressionNode
+    ) throws(ExpressionError) {
+        let outer = try row(of)
+        let label = "\(outer.label)_\(relation.name)"
+        let steps = relation.steps(from: entity.entityModel())
+        let last = steps[steps.count - 1]
+        var source = Self.table(last.table, last.schema, label)
+        var link = Self.link(last, outer.label, label)
+        if steps.count == 2 {
+            let between = "\(label)_between"
+            source = Self.table(steps[0].table, steps[0].schema, between)
+            source.append(.Text(" JOIN "))
+            source.append(contentsOf: Self.table(last.table, last.schema, label))
+            source.append(.Text(" ON "))
+            source.append(contentsOf: Self.link(last, between, label))
+            link = Self.link(steps[0], outer.label, between)
+        }
+
+        var term: SqlPart[] = []
+        var type: Type = Int.self
+        joins.append([])
+        if let argument = argument {
+            guard case .Closure(let numbers, let body) = argument.kind else {
+                throw ExpressionError("write the closure here: one made elsewhere has no SQL form", at: argument)
+            }
+
+            scopes.append(QueryScope(numbers[0], label, relation.target, level: joins.count - 1))
+            term = try apart(body)
+            type = body.type
+        }
+
+        var plan = QueryPlan(columns: [.Text("1")], source: source)
+        plan.join(joins[joins.count - 1])
+        joins.removeLast()
+        plan.filter(link)
+        if name == "contains(_:)" || name == "count(_:)" || name == "count()" {
+            if !term.isEmpty {
+                plan.filter(term)
+            }
+
+            plan.columns = [.Text(name == "contains(_:)" ? "1" : "count(*)")]
+            text(name == "contains(_:)" ? "EXISTS (" : "(")
+            parts.append(.Query(plan))
+            text(")")
+            return
+        }
+
+        guard let made = Self.reduced(name, term, type) else {
+            throw ExpressionError("'\(name)' has no SQL form", at: node)
+        }
+
+        // The sum of nothing is 0, and the least of nothing none.
+        plan.columns = name == "sum(_:)" ? Self.orZero(made) : made
+        text("(")
+        parts.append(.Query(plan))
+        text(")")
+    }
+
+    // ---- The columns of a result ---------------------------------------------
+
+    mutating const fn choose(_ node: ExpressionNode, as path: String = "") throws(ExpressionError) {
+        if case .Made(_, let labels, let values) = node.kind {
+            isNested = isNested || !path.isEmpty
+            for i in 0..<values.count {
+                if labels[i] == "_" || labels[i].isEmpty {
+                    throw ExpressionError("a result's values need the names of its fields", at: values[i])
+                }
+
+                try choose(values[i], as: path.isEmpty ? labels[i] : "\(path).\(labels[i])")
+            }
+
+            return
+        }
+
+        if isRow(node) {
+            let row = try row(node)
+            isNested = true
+            chooseAll(row, below: "", as: path)
+            return
+        }
+
+        if let (of, entity, field) = field(node), entity.entityModel().column(field) == none, entity.entityModel().hasColumns(below: field) {
+            let row = try row(of)
+            isNested = true
+            chooseAll(row, below: "\(field).", as: path)
+            return
+        }
+
+        separate()
+        try write(node)
+        if !path.isEmpty {
+            text(" AS ")
+            parts.append(.Name(path))
+        }
+    }
+
+    mutating const fn separate() {
+        if !parts.isEmpty {
+            text(", ")
+        }
+    }
+
+    // The row's columns, or those of a struct in several.
+    mutating const fn chooseAll(_ row: QueryScope, below prefix: String, as path: String) {
+        for column in row.entity.entityModel().columns {
+            if !column.field.hasPrefix(prefix) {
+                continue
+            }
+
+            let field = prefix.isEmpty ? column.field : column.field.replacing(prefix, with: "")
+            let name = path.isEmpty ? field : "\(path).\(field)"
+            separate()
+            parts.append(contentsOf: Self.column(row.label, column.name))
+            if name != column.name {
+                text(" AS ")
+                parts.append(.Name(name))
+            }
+
+            isNested = isNested || field.contains(".")
+        }
+    }
+}

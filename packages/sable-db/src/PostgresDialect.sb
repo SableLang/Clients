@@ -1,0 +1,65 @@
+module Db
+
+import Sable.Data
+
+/// PostgreSQL's SQL, from 11 on.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+///
+/// assert(PostgresDialect().placeholder(2, .Int(1), isTyped: false) == "$2")
+/// assert(PostgresDialect().placeholder(2, .Int(1), isTyped: true) == "$2::int8")
+/// ```
+@derive(Equatable, Debug)
+public struct PostgresDialect: SqlDialect {
+    public init() { }
+
+    public fn placeholder(_ number: Int, _ value: DataValue, isTyped: Bool) -> String {
+        if !isTyped {
+            return "$\(number)"
+        }
+
+        return match value {
+            case .Null         => "$\(number)"
+            case .Bool(_)      => "$\(number)::bool"
+            case .Int(_)       => "$\(number)::int8"
+            case .Float(_)     => "$\(number)::float8"
+            case .Decimal(_)   => "$\(number)::numeric"
+            case .Text(_)      => "$\(number)::text"
+            case .Bytes(_)     => "$\(number)::bytea"
+            case .Uuid(_)      => "$\(number)::uuid"
+            case .Date(_)      => "$\(number)::date"
+            case .Time(_)      => "$\(number)::time"
+            case .DateTime(_)  => "$\(number)::timestamp"
+            case .Timestamp(_) => "$\(number)::timestamptz"
+            case .Interval(_)  => "$\(number)::interval"
+            default            => "$\(number)"
+        }
+    }
+
+    public fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws {
+        match function {
+            case .Same        => try writer.append("(", arguments[0], " IS NOT DISTINCT FROM ", arguments[1], ")")
+            case .HasPrefix   => try writer.append("starts_with(", arguments[0], ", ", arguments[1], ")")
+            case .Contains    => try writer.append("(strpos(", arguments[0], ", ", arguments[1], ") > 0)")
+            case .HasSuffix   => try writer.append("(right(", arguments[0], ", length(", arguments[1], ")) = ", arguments[1], ")")
+            case .Lowercased  => try writer.append("lower(", arguments[0], ")")
+            case .Uppercased  => try writer.append("upper(", arguments[0], ")")
+            case .Length      => try writer.append("length(", arguments[0], ")")
+            case .Concatenate => try writer.append("(", arguments[0], " || ", arguments[1], ")")
+            case .Utc         => try writer.append("(", arguments[0], " AT TIME ZONE 'UTC')")
+            case .DateOf      => try writer.append("CAST(", arguments[0], " AS date)")
+            case .Year        => try writer.append("CAST(extract(year FROM ", arguments[0], ") AS int)")
+            case .Month       => try writer.append("CAST(extract(month FROM ", arguments[0], ") AS int)")
+            case .Day         => try writer.append("CAST(extract(day FROM ", arguments[0], ") AS int)")
+            case .Hour        => try writer.append("CAST(extract(hour FROM ", arguments[0], ") AS int)")
+            case .Minute      => try writer.append("CAST(extract(minute FROM ", arguments[0], ") AS int)")
+            // A second has its fraction, which would be rounded.
+            case .Second         => try writer.append("CAST(floor(extract(second FROM ", arguments[0], ")) AS int)")
+            case .ToFloat        => try writer.append("CAST(", arguments[0], " AS float8)")
+            case .ToInteger      => try writer.append("CAST(", arguments[0], " AS int8)")
+            case .DivideDecimals => try writer.append("(", arguments[0], " / ", arguments[1], ")")
+        }
+    }
+}

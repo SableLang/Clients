@@ -1,0 +1,68 @@
+module QueryBench
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+import Sqlite
+
+// What the query layer adds to the same SQL through Sable.Data (#33), on a
+// table in memory: `text` makes the SQL alone, `one` reads a row by its key,
+// and `many` 1,000 rows.
+
+@entity(table: "orders")
+@derive(Serializable)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int?
+    var total: Int
+    var note: String
+}
+
+const orders: Query<Order> = from(Order.self)
+
+let byKey = "SELECT \"t\".\"id\", \"t\".\"customer_id\" AS \"customerId\", \"t\".\"total\", \"t\".\"note\" FROM \"orders\" \"t\" WHERE (\"t\".\"id\" = ?1)"
+let large = "SELECT \"t\".\"id\", \"t\".\"customer_id\" AS \"customerId\", \"t\".\"total\", \"t\".\"note\" FROM \"orders\" \"t\" WHERE (\"t\".\"total\" >= ?1) ORDER BY \"t\".\"id\""
+
+async fn shop() throws -> Connection {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    _ = try await connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, total INT NOT NULL, note TEXT NOT NULL)")
+    _ = try await connection.execute(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO orders SELECT i, i % 7, i * 10, 'note ' || i FROM n"
+    )
+    return connection
+}
+
+@bench
+fn text(_ b: Bencher) {
+    let id = 500
+    b.iterate { try! orders.filter { $0.id == id }.rows().statement(SqliteDialect()) }
+}
+
+@bench
+async fn oneOfSableData(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await shop.query(Order.self, Statement(byKey, [.Int(500)])) }
+}
+
+@bench
+async fn oneOfTheQueryLayer(_ b: Bencher) {
+    let shop = try! await shop()
+    let id = 500
+    await b.iterateAsync { try! await orders.filter { $0.id == id }.rows().all(on: shop) }
+}
+
+@bench
+async fn manyOfSableData(_ b: Bencher) {
+    let shop = try! await shop()
+    await b.iterateAsync { try! await shop.query(Order.self, Statement(large, [.Int(0)])) }
+}
+
+@bench
+async fn manyOfTheQueryLayer(_ b: Bencher) {
+    let shop = try! await shop()
+    let least = 0
+    await b.iterateAsync { try! await orders.filter { $0.total >= least }.orderBy { $0.id }.rows().all(on: shop) }
+}

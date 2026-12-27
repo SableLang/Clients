@@ -1,0 +1,69 @@
+module Db
+
+import Sable.Data
+
+/// SQLite's SQL, from 3.37 on.
+///
+/// `lowercased()` and `uppercased()` change the letters of ASCII alone there,
+/// where SQLite was built without ICU.
+///
+/// ```sable
+/// import Db
+/// import Sable.Data
+///
+/// assert(SqliteDialect().placeholder(2, .Int(1), isTyped: true) == "?2")
+/// ```
+@derive(Equatable, Debug)
+public struct SqliteDialect: SqlDialect {
+    public init() { }
+
+    /// A decimal is bound as text, and is a number here again: a text is more
+    /// than any number.
+    public fn placeholder(_ number: Int, _ value: DataValue, isTyped _isTyped: Bool) -> String {
+        if case .Decimal(_) = value {
+            return "CAST(?\(number) AS NUMERIC)"
+        }
+
+        return "?\(number)"
+    }
+
+    public fn write(_ function: SqlFunction, _ arguments: SqlArgument[], to writer: inout SqlWriter) throws {
+        match function {
+            case .Same      => try writer.append("(", arguments[0], " IS ", arguments[1], ")")
+            case .HasPrefix => try writer.append("(instr(", arguments[0], ", ", arguments[1], ") = 1)")
+            case .Contains  => try writer.append("(instr(", arguments[0], ", ", arguments[1], ") > 0)")
+            // Of no characters from the end, substr gives the whole.
+            case .HasSuffix   => try writer.append("(", arguments[1], " = '' OR substr(", arguments[0], ", -length(", arguments[1], ")) = ", arguments[1], ")")
+            case .Lowercased  => try writer.append("lower(", arguments[0], ")")
+            case .Uppercased  => try writer.append("upper(", arguments[0], ")")
+            case .Length      => try writer.append("length(", arguments[0], ")")
+            case .Concatenate => try writer.append("(", arguments[0], " || ", arguments[1], ")")
+            // Moments are stored as they are in UTC.
+            case .Utc       => try writer.append(arguments[0])
+            case .DateOf    => try writer.append("date(", arguments[0], ")")
+            case .Year      => try writer.append("CAST(strftime('%Y', ", arguments[0], ") AS INTEGER)")
+            case .Month     => try writer.append("CAST(strftime('%m', ", arguments[0], ") AS INTEGER)")
+            case .Day       => try writer.append("CAST(strftime('%d', ", arguments[0], ") AS INTEGER)")
+            case .Hour      => try writer.append("CAST(strftime('%H', ", arguments[0], ") AS INTEGER)")
+            case .Minute    => try writer.append("CAST(strftime('%M', ", arguments[0], ") AS INTEGER)")
+            case .Second    => try writer.append("CAST(strftime('%S', ", arguments[0], ") AS INTEGER)")
+            case .ToFloat   => try writer.append("CAST(", arguments[0], " AS REAL)")
+            case .ToInteger => try writer.append(arguments[0])
+            // Two whole numbers would leave the fraction out.
+            case .DivideDecimals => try writer.append("(", arguments[0], " * 1.0 / ", arguments[1], ")")
+        }
+    }
+
+    /// An offset comes after a limit alone, and a limit below 0 is none.
+    public fn writePage(limit: Int?, offset: Int, to writer: inout SqlWriter) throws {
+        if limit != none || offset > 0 {
+            try writer.append(" LIMIT ")
+            writer.append(value: .Int(limit ?? -1))
+        }
+
+        if offset > 0 {
+            try writer.append(" OFFSET ")
+            writer.append(value: .Int(offset))
+        }
+    }
+}

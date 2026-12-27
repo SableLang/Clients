@@ -1,0 +1,89 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// The rows of two tables that belong together, from `Query.join` or
+/// `Query.leftJoin`: its closures have a parameter for each. `W` is `B`, or
+/// `B?` where there may be no second row.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "cities")
+/// @derive(Serializable)
+/// struct City {
+///     @key
+///     var id: Int
+///     var name: String
+/// }
+///
+/// let same = from(City.self).join(City.self, on: { $0.name == $1.name }).filter { $0.id < $1.id }.count()
+/// let sql = try! same.statement(PostgresDialect()).sql
+/// assert(sql.hasSuffix("JOIN \"cities\" \"u\" ON (\"t\".\"name\" = \"u\".\"name\") WHERE (\"t\".\"id\" < \"u\".\"id\")"))
+/// ```
+public struct JoinedQuery<A: Entity & Serializable, B: Entity & Serializable, W> {
+    let plan: QueryPlan
+
+    const init(_ plan: QueryPlan) {
+        self.plan = plan
+    }
+
+    /// The rows as the closure says, too.
+    public const fn filter(_ condition: PairTerm<A, B, W, Bool>) -> JoinedQuery<A, B, W> {
+        var plan = self.plan
+        plan.join(condition.joins)
+        plan.filter(condition.parts)
+        return JoinedQuery(plan)
+    }
+
+    /// The rows the SQL is true of, too: the way out, for what a closure
+    /// cannot say. The table is `t` in it and the joined one `u`, and each `?`, or `$1`, `$2`, a
+    /// value, on any database.
+    ///
+    /// Never put a value into the text itself: that is how SQL is injected.
+    public const fn filter(sql: String, _ values: DataValue[] = []) -> JoinedQuery<A, B, W> {
+        var plan = self.plan
+        plan.filter([.Text("("), .Raw(sql, values), .Text(")")])
+        return JoinedQuery(plan)
+    }
+
+    /// Ordered by the value, after what it is ordered by already. A none is
+    /// less than any value. How text is ordered is the database's to say.
+    public const fn orderBy<V>(_ term: PairTerm<A, B, W, V>, descending: Bool = false) -> JoinedQuery<A, B, W> {
+        var plan = self.plan
+        plan.join(term.joins)
+        plan.order(term.parts, descending: descending, isOptional: SqlTypes.isOptional(term.type))
+        return JoinedQuery(plan)
+    }
+
+    /// At most as many rows, after leaving out some. Of the rows as they are
+    /// filtered and ordered, wherever those are written.
+    public const fn page(_ limit: Int, from offset: Int = 0) -> JoinedQuery<A, B, W> {
+        var plan = self.plan
+        plan.limit = limit
+        plan.offset = offset
+        return JoinedQuery(plan)
+    }
+
+    /// What the closure makes of each row: one value, or a struct by its
+    /// initializer. A whole row may be a field of it.
+    public const fn select<R: Serializable>(_ choice: PairChoice<A, B, W, R>) -> Selection<R> {
+        var plan = self.plan
+        plan.join(choice.joins)
+        plan.columns = choice.parts
+        plan.isNested = choice.isNested
+        return Selection(plan)
+    }
+
+    /// How many rows there are.
+    public const fn count() -> Selection<Int> {
+        return Selection(plan.reduced([.Text("1")], []) { _ in [.Text("count(*)")] })
+    }
+
+    /// Whether there are any.
+    public const fn exists() -> Selection<Bool> => Selection(plan.exists())
+}

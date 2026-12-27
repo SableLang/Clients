@@ -1,0 +1,23 @@
+module Db
+
+import Sable.Serialize
+
+// A range of values, whatever they are, as a query's `(1...5).contains($0.id)`
+// has one.
+protocol SqlRange {
+    var lowest: any Any { get }
+    var highest: any Any { get }
+    var isClosed: Bool { get }
+}
+
+extension Range: SqlRange where Bound: Serializable {
+    var lowest: any Any => lowerBound
+    var highest: any Any => upperBound
+    var isClosed: Bool => false
+}
+
+extension ClosedRange: SqlRange where Bound: Serializable {
+    var lowest: any Any => lowerBound
+    var highest: any Any => upperBound
+    var isClosed: Bool => true
+}
