@@ -7,8 +7,9 @@ module Db
 // their children, and lists as parameters. They extend Sable.Data's own
 // types, so that there is one way to run a statement.
 //
-// Planned in #30 to #37: the typed query builder and its entities, writing,
-// a database's schema and migrations.
+// Planned in #31 to #37: the typed query builder and its entities, writing,
+// a database's schema and migrations. docs/query-layer.md has the design (#30),
+// and tests/QueryPrototypeTests.sb its prototype.
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it, and what extends a type of Sable.Data is in one

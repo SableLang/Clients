@@ -1,0 +1,904 @@
+module QueryPrototypeTests
+
+import Db
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+import Sqlite
+
+// The prototype of docs/query-layer.md (#30): the ten queries of the design,
+// what they become on SQLite and PostgreSQL, and what they give on SQLite.
+// It shows that the design can be built, and is not the query builder: #31
+// to #33 are, and this goes when they do its ten queries.
+
+// ---- What an entity says of itself -------------------------------------------
+
+/// How one entity leads to another: `column` of it is `other` of the target.
+struct Relation {
+    var target: any Entity.Type
+    var column: String
+    var other: String
+
+    // Whether there may be none of it, which joins it with LEFT JOIN.
+    var isOptional: Bool = false
+    var isMany: Bool = false
+}
+
+/// What the generator writes for a struct (#31), here by hand.
+///
+/// It does not refine `Serializable`, which each `Query` asks for beside it:
+/// `sable check` then fails on a query that is a constant (#93, Rikarin/Sable#6503).
+protocol Entity {
+    static const fn table() -> String
+    static const fn columns() -> (field: String, column: String)[]
+    static const fn relation(_ name: String) -> Relation?
+}
+
+/// The many of a relationship, in a query alone: a value of it is never made.
+struct Many<T> {
+    fn contains(_ _matches: (T) -> Bool) -> Bool => fatalError("only in a query")
+    fn count() -> Int => fatalError("only in a query")
+}
+
+/// The rows of one key, in a query alone.
+struct Group<K, T> {
+    var key: K { get { fatalError("only in a query") } }
+    fn count() -> Int => fatalError("only in a query")
+    fn sum(_ _of: (T) -> Int) -> Int => fatalError("only in a query")
+}
+
+// ---- SQL, all but its spelling -----------------------------------------------
+
+enum SqlFunction {
+    Contains
+    HasPrefix
+}
+
+/// A part of a statement's text. What differs between databases is a part of
+/// its own; all of it is made while compiling, and put into text by a dialect.
+union SqlPart {
+    Text(String)
+    Name(String)
+    Value(any Any)
+
+    // Equal, and true of two NULLs, as `==` of two optionals is.
+    Same
+
+    // `IN` a list, of whatever length it has then.
+    In(any Any)
+    Open(SqlFunction)
+    Close(SqlFunction)
+}
+
+protocol Dialect {
+    fn name(_ name: String) -> String
+    fn placeholder(_ number: Int) -> String
+    var same: String { get }
+    fn open(_ function: SqlFunction) -> String
+    fn close(_ function: SqlFunction) -> String
+}
+
+struct SqliteDialect: Dialect {
+    fn name(_ name: String) -> String => "\"\(name)\""
+    fn placeholder(_ number: Int) -> String => "?\(number)"
+    var same: String => " IS "
+    fn open(_ function: SqlFunction) -> String => "instr("
+    fn close(_ function: SqlFunction) -> String => function == .Contains ? ") > 0" : ") = 1"
+}
+
+struct PostgresDialect: Dialect {
+    fn name(_ name: String) -> String => "\"\(name)\""
+    fn placeholder(_ number: Int) -> String => "$\(number)"
+    var same: String => " IS NOT DISTINCT FROM "
+    fn open(_ function: SqlFunction) -> String => function == .Contains ? "strpos(" : "starts_with("
+    fn close(_ function: SqlFunction) -> String => function == .Contains ? ") > 0" : ")"
+}
+
+// ---- A closure into SQL ------------------------------------------------------
+
+struct Join {
+    var label: String
+    var table: String
+    var from: String
+    var relation: Relation
+}
+
+protocol MaybeNone { }
+
+extension Optional: MaybeNone { }
+
+const fn isOptional(_ node: ExpressionNode) -> Bool {
+    return node.type as? any MaybeNone.Type != none
+}
+
+/// What a place in a closure is of: a table under a name, or a group.
+struct Scope {
+    var parameter: Int
+    var label: String
+    var entity: (any Entity.Type)?
+    var key: SqlPart[] = []
+}
+
+struct Translator {
+    var parts: SqlPart[] = []
+    var joins: Join[] = []
+    var scopes: Scope[]
+
+    const init(_ scopes: Scope[]) {
+        self.scopes = scopes
+    }
+
+    mutating const fn text(_ text: String) {
+        parts.append(.Text(text))
+    }
+
+    mutating const fn column(_ label: String, _ name: String) {
+        parts.append(.Name(label))
+        parts.append(.Text("."))
+        parts.append(.Name(name))
+    }
+
+    const fn scope(_ node: ExpressionNode) -> Scope? {
+        guard case .Parameter(let number) = node.kind else {
+            return none
+        }
+
+        for scope in scopes {
+            if scope.parameter == number {
+                return scope
+            }
+        }
+
+        return none
+    }
+
+    /// The table a value is a row of; a relationship on the way is joined.
+    mutating const fn row(_ node: ExpressionNode) throws(ExpressionError) -> Scope {
+        if let scope = scope(node) {
+            return scope
+        }
+
+        guard case .Member(let on, let name, let owner) = node.kind, let entity = owner as? any Entity.Type, let relation = entity.relation(name), !relation.isMany else {
+            throw ExpressionError("this is no row of a table", at: node)
+        }
+
+        let from = try row(on)
+        let label = "\(from.label)_\(name)"
+        var isJoined = false
+        for join in joins {
+            isJoined = isJoined || join.label == label
+        }
+
+        if !isJoined {
+            joins.append(Join(label: label, table: relation.target.table(), from: from.label, relation: relation))
+        }
+
+        return Scope(parameter: -1, label: label, entity: relation.target)
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Literal(let value)  => parts.append(.Value(value))
+            case .Captured(let value) => parts.append(.Value(value))
+            case .None                => text("NULL")
+            case .Member(let on, let name, let owner) => {
+                if let group = scope(on), group.entity == none, name == "key" {
+                    parts.append(contentsOf: group.key)
+                    return
+                }
+
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is no column of a table", at: node)
+                }
+
+                for (field, column) in entity.columns() {
+                    if field == name {
+                        let row = try row(on)
+                        self.column(row.label, column)
+                        return
+                    }
+                }
+
+                throw ExpressionError("'\(name)' is no column of a table", at: node)
+            }
+            case .Unary(.Not, let of) => {
+                text("NOT (")
+                try write(of)
+                text(")")
+            }
+            case .Binary(let operation, let a, let b)      => try binary(operation, a, b, node)
+            case .Call(let on, let name, _, let arguments) => try call(on, name, arguments, node)
+            case _                                         => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+
+    mutating const fn binary(_ operation: BinaryOperation, _ a: ExpressionNode, _ b: ExpressionNode, _ node: ExpressionNode) throws(ExpressionError) {
+        if operation == .Equal || operation == .NotEqual {
+            text(operation == .Equal ? "(" : "NOT (")
+            try write(a)
+            if case .None = b.kind {
+                text(" IS ")
+            } else if isOptional(a) || isOptional(b) {
+                parts.append(.Same)
+            } else {
+                text(" = ")
+            }
+
+            try write(b)
+            text(")")
+            return
+        }
+
+        if operation == .Coalesce {
+            text("coalesce(")
+            try write(a)
+            text(", ")
+            try write(b)
+            text(")")
+            return
+        }
+
+        let symbol = match operation {
+            case .Less           => " < "
+            case .LessOrEqual    => " <= "
+            case .Greater        => " > "
+            case .GreaterOrEqual => " >= "
+            case .And            => " AND "
+            case .Or             => " OR "
+            case .Add            => " + "
+            case .Subtract       => " - "
+            case .Multiply       => " * "
+            case _               => ""
+        }
+
+        if symbol.isEmpty {
+            throw ExpressionError("this operator has no SQL form", at: node)
+        }
+
+        text("(")
+        try write(a)
+        text(symbol)
+        try write(b)
+        text(")")
+    }
+
+    mutating const fn call(_ on: ExpressionNode?, _ name: String, _ arguments: ExpressionNode[], _ node: ExpressionNode) throws(ExpressionError) {
+        guard let on = on else {
+            throw ExpressionError("'\(name)' has no SQL form", at: node)
+        }
+
+        if let group = scope(on), group.entity == none {
+            if name == "count()" {
+                text("count(*)")
+                return
+            }
+
+            guard name == "sum(_:)", arguments.count == 1, case .Closure(let numbers, let body) = arguments[0].kind else {
+                throw ExpressionError("'\(name)' has no SQL form", at: node)
+            }
+
+            text("sum(")
+            scopes.append(Scope(parameter: numbers[0], label: group.label, entity: scopes[0].entity))
+            try write(body)
+            text(")")
+            return
+        }
+
+        // The many of a relationship: a query of its own.
+        if case .Member(let of, let relationName, let owner) = on.kind, let entity = owner as? any Entity.Type, let relation = entity.relation(relationName), relation.isMany {
+            let outer = try row(of)
+            let label = "\(outer.label)_\(relationName)"
+            text(name == "count()" ? "(SELECT count(*) FROM " : "EXISTS (SELECT 1 FROM ")
+            parts.append(.Name(relation.target.table()))
+            text(" ")
+            parts.append(.Name(label))
+            text(" WHERE ")
+            column(label, relation.other)
+            text(" = ")
+            column(outer.label, relation.column)
+            if arguments.count == 1, case .Closure(let numbers, let body) = arguments[0].kind {
+                text(" AND ")
+                scopes.append(Scope(parameter: numbers[0], label: label, entity: relation.target))
+                try write(body)
+            }
+
+            text(")")
+            return
+        }
+
+        if name == "contains(element:)" {
+            if case .Captured(let list) = on.kind {
+                text("(")
+                try write(arguments[0])
+                parts.append(.In(list))
+                text(")")
+                return
+            }
+        }
+
+        if name == "hasPrefix(_:)" || name == "contains(_:)" {
+            let function: SqlFunction = name == "hasPrefix(_:)" ? .HasPrefix : .Contains
+            text("(")
+            parts.append(.Open(function))
+            try write(on)
+            text(", ")
+            try write(arguments[0])
+            parts.append(.Close(function))
+            text(")")
+            return
+        }
+
+        throw ExpressionError("'\(name)' has no SQL form", at: node)
+    }
+}
+
+/// A condition on a row of a table, translated where it is written, so that
+/// what has no SQL form is an error there.
+struct Condition<T: Entity>: FromExpression {
+    alias Function = (T) -> Bool
+    let parts: SqlPart[]
+    let joins: Join[]
+
+    const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        var translator = Translator([Scope(parameter: 0, label: "t", entity: T.self)])
+        try translator.write(expression.body)
+        parts = translator.parts
+        joins = translator.joins
+    }
+}
+
+/// A value of a row.
+struct Term<T: Entity, V>: FromExpression {
+    alias Function = (T) -> V
+    let parts: SqlPart[]
+    let joins: Join[]
+
+    const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        var translator = Translator([Scope(parameter: 0, label: "t", entity: T.self)])
+        try translator.write(expression.body)
+        parts = translator.parts
+        joins = translator.joins
+    }
+}
+
+/// The columns of a result: a struct's, by its initializer's labels, or one.
+struct Choice<T: Entity, R>: FromExpression {
+    alias Function = (T) -> R
+    let parts: SqlPart[]
+    let joins: Join[]
+
+    const init(_ expression: Expression<(T) -> R>) throws(ExpressionError) {
+        var translator = Translator([Scope(parameter: 0, label: "t", entity: T.self)])
+        try choose(expression.body, &translator)
+        parts = translator.parts
+        joins = translator.joins
+    }
+}
+
+const fn choose(_ body: ExpressionNode, _ translator: inout Translator) throws(ExpressionError) {
+    guard case .Made(_, let labels, let values) = body.kind else {
+        try translator.write(body)
+        return
+    }
+
+    for i in 0..<values.count {
+        if labels[i] == "_" {
+            throw ExpressionError("a result's values need the names of its fields", at: values[i])
+        }
+
+        translator.text(i == 0 ? "" : ", ")
+        try translator.write(values[i])
+        translator.text(" AS ")
+        translator.parts.append(.Name(labels[i]))
+    }
+}
+
+/// What a closure over a group became. The key is a mark in it, as the
+/// closure that says the key is another one.
+struct GroupTerm<K, T: Entity, R>: FromExpression {
+    alias Function = (Group<K, T>) -> R
+    let parts: SqlPart[]
+
+    const init(_ expression: Expression<(Group<K, T>) -> R>) throws(ExpressionError) {
+        var translator = Translator([Scope(parameter: -2, label: "t", entity: T.self), Scope(parameter: 0, label: "t", entity: none, key: [.Name("\0key")])])
+        try choose(expression.body, &translator)
+        parts = translator.parts
+    }
+}
+
+// ---- Queries -----------------------------------------------------------------
+
+struct Plan {
+    var table: String
+    var columns: SqlPart[]
+    var joins: Join[] = []
+    var filter: SqlPart[] = []
+    var group: SqlPart[] = []
+    var having: SqlPart[] = []
+    var order: SqlPart[] = []
+    var limit: Int? = none
+    var offset: Int = 0
+
+    mutating const fn join(_ more: Join[]) {
+        for join in more {
+            var isThere = false
+            for old in joins {
+                isThere = isThere || old.label == join.label
+            }
+
+            if !isThere {
+                joins.append(join)
+            }
+        }
+    }
+
+    static const fn and(_ parts: inout SqlPart[], _ more: SqlPart[]) {
+        if !parts.isEmpty {
+            parts.append(.Text(" AND "))
+        }
+
+        parts.append(contentsOf: more)
+    }
+
+    fn statement(_ dialect: any Dialect) throws -> Statement {
+        var sql = "SELECT "
+        var values: DataValue[] = []
+        fn put(_ parts: SqlPart[], _ before: String) throws {
+            if parts.isEmpty {
+                return
+            }
+
+            sql += before
+            for part in parts {
+                match part {
+                    case .Text(let text) => sql += text
+                    case .Name(let name) => sql += dialect.name(name)
+                    case .Same           => sql += dialect.same
+                    case .Open(let of)   => sql += dialect.open(of)
+                    case .Close(let of)  => sql += dialect.close(of)
+                    case .Value(let value) => {
+                        values.append(try bound(value))
+                        sql += dialect.placeholder(values.count)
+                    }
+                    case .In(let list) => {
+                        let all = (list as? Int[])!
+                        // Of no list: false, and not NULL, which NOT would keep.
+                        if all.isEmpty {
+                            sql += " IS NULL AND 1 = 0"
+                            continue
+                        }
+
+                        sql += " IN ("
+                        for i in 0..<all.count {
+                            values.append(.Int(all[i]))
+                            sql += (i == 0 ? "" : ", ") + dialect.placeholder(values.count)
+                        }
+
+                        sql += ")"
+                    }
+                }
+            }
+        }
+
+        try put(columns, "")
+        sql += " FROM \(dialect.name(table)) \(dialect.name("t"))"
+        for join in joins {
+            let of = join.relation
+            sql += "\(of.isOptional ? " LEFT" : "") JOIN \(dialect.name(join.table)) \(dialect.name(join.label))"
+            sql += " ON \(dialect.name(join.label)).\(dialect.name(of.other)) = \(dialect.name(join.from)).\(dialect.name(of.column))"
+        }
+
+        try put(filter, " WHERE ")
+        try put(group, " GROUP BY ")
+        try put(having, " HAVING ")
+        try put(order, " ORDER BY ")
+        if let limit = limit {
+            sql += " LIMIT \(limit)"
+        }
+
+        if offset > 0 {
+            sql += " OFFSET \(offset)"
+        }
+
+        return Statement(sql, values)
+    }
+}
+
+fn bound(_ value: any Any) throws -> DataValue {
+    if let it = value as? Int {
+        return .Int(it)
+    }
+
+    if let it = value as? String {
+        return .Text(it)
+    }
+
+    if let it = value as? Bool {
+        return .Bool(it)
+    }
+
+    if let it = value as? String? {
+        return it == none ? .Null : .Text(it!)
+    }
+
+    throw DataError(.Usage, "a value of this type cannot be sent")
+}
+
+/// A statement whose rows are read as `R`.
+struct Selection<R: Serializable> {
+    var plan: Plan
+
+    async fn all(_ connection: Connection) throws -> R[] => try await connection.query(R.self, try plan.statement(SqliteDialect()))
+}
+
+struct Query<T: Entity & Serializable> {
+    var plan: Plan
+
+    const fn filter(_ condition: Condition<T>) -> Query<T> {
+        var plan = self.plan
+        plan.join(condition.joins)
+        Plan.and(&plan.filter, condition.parts)
+        return Query(plan: plan)
+    }
+
+    /// The way out: SQL, with what is between its pieces bound.
+    const fn filter(sql pieces: String[], _ values: (any Any)[]) -> Query<T> {
+        var parts: SqlPart[] = [.Text("(")]
+        for i in 0..<pieces.count {
+            parts.append(.Text(pieces[i]))
+            if i < values.count {
+                parts.append(.Value(values[i]))
+            }
+        }
+
+        parts.append(.Text(")"))
+        var plan = self.plan
+        Plan.and(&plan.filter, parts)
+        return Query(plan: plan)
+    }
+
+    const fn orderBy<V>(_ term: Term<T, V>, descending: Bool = false) -> Query<T> {
+        var plan = self.plan
+        plan.join(term.joins)
+        if !plan.order.isEmpty {
+            plan.order.append(.Text(", "))
+        }
+
+        plan.order.append(contentsOf: term.parts)
+        if descending {
+            plan.order.append(.Text(" DESC"))
+        }
+
+        return Query(plan: plan)
+    }
+
+    const fn page(_ limit: Int, from offset: Int = 0) -> Query<T> {
+        var plan = self.plan
+        plan.limit = limit
+        plan.offset = offset
+        return Query(plan: plan)
+    }
+
+    const fn select<R: Serializable>(_ choice: Choice<T, R>) -> Selection<R> {
+        var plan = self.plan
+        plan.join(choice.joins)
+        plan.columns = choice.parts
+        return Selection(plan: plan)
+    }
+
+    const fn count() -> Selection<Int> {
+        var plan = self.plan
+        plan.columns = [.Text("count(*)")]
+        return Selection(plan: plan)
+    }
+
+    const fn group<K>(by key: Term<T, K>) -> Groups<K, T> {
+        var plan = self.plan
+        plan.join(key.joins)
+        plan.group = key.parts
+        return Groups(plan: plan)
+    }
+
+    const fn rows() -> Selection<T> => Selection(plan: plan)
+}
+
+struct Groups<K, T: Entity & Serializable> {
+    var plan: Plan
+
+    // The parts with the group's key in place of its mark.
+    const fn keyed(_ parts: SqlPart[]) -> SqlPart[] {
+        var all: SqlPart[] = []
+        for part in parts {
+            if case .Name(let name) = part, name == "\0key" {
+                all.append(contentsOf: plan.group)
+            } else {
+                all.append(part)
+            }
+        }
+
+        return all
+    }
+
+    const fn filter(_ condition: GroupTerm<K, T, Bool>) -> Groups<K, T> {
+        var plan = self.plan
+        Plan.and(&plan.having, keyed(condition.parts))
+        return Groups(plan: plan)
+    }
+
+    const fn orderBy<V>(_ term: GroupTerm<K, T, V>, descending: Bool = false) -> Groups<K, T> {
+        var plan = self.plan
+        plan.order = keyed(term.parts)
+        if descending {
+            plan.order.append(.Text(" DESC"))
+        }
+
+        return Groups(plan: plan)
+    }
+
+    const fn select<R: Serializable>(_ choice: GroupTerm<K, T, R>) -> Selection<R> {
+        var plan = self.plan
+        plan.columns = keyed(choice.parts)
+        return Selection(plan: plan)
+    }
+}
+
+const fn from<T: Entity & Serializable>(_ type: T.Type) -> Query<T> {
+    var columns: SqlPart[] = []
+    for (field, column) in T.columns() {
+        columns.append(.Text(columns.isEmpty ? "" : ", "))
+        columns.append(.Name("t"))
+        columns.append(.Text("."))
+        columns.append(.Name(column))
+        if field != column {
+            columns.append(.Text(" AS "))
+            columns.append(.Name(field))
+        }
+    }
+
+    return Query(plan: Plan(table: T.table(), columns: columns))
+}
+
+// ---- The entities ------------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Customer {
+    var id: Int
+    var fullName: String
+    var email: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Line {
+    var id: Int
+    var orderId: Int
+    var part: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Order {
+    var id: Int
+    var customerId: Int?
+    var total: Int
+    var isPaid: Bool
+}
+
+extension Customer: Entity {
+    static const fn table() -> String => "customers"
+    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("fullName", "full_name"), ("email", "email")]
+    static const fn relation(_ name: String) -> Relation? => none
+}
+
+extension Line: Entity {
+    static const fn table() -> String => "lines"
+    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("orderId", "order_id"), ("part", "part")]
+    static const fn relation(_ name: String) -> Relation? => none
+}
+
+extension Order: Entity {
+    static const fn table() -> String => "orders"
+    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("customerId", "customer_id"), ("total", "total"), ("isPaid", "is_paid")]
+
+    static const fn relation(_ name: String) -> Relation? {
+        return match name {
+            case "customer" => Relation(target: Customer.self, column: "customer_id", other: "id", isOptional: true)
+            case "lines"    => Relation(target: Line.self, column: "id", other: "order_id", isMany: true)
+            case _          => none
+        }
+    }
+
+    /// In a query alone.
+    var customer: Customer? { get { fatalError("only in a query") } }
+    var lines: Many<Line> { get { fatalError("only in a query") } }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Summary {
+    var id: Int
+    var customer: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct CustomerTotal {
+    var customer: String?
+    var orders: Int
+    var total: Int
+}
+
+// ---- The ten queries ---------------------------------------------------------
+
+async fn shop() throws -> Connection {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    _ = try await connection.execute(
+        """
+        CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, email TEXT);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT REFERENCES customers (id), total INT NOT NULL, is_paid INT NOT NULL);
+        CREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INT NOT NULL REFERENCES orders (id), part TEXT NOT NULL);
+        INSERT INTO customers VALUES (1, 'Ada', 'ada@example.com'), (2, 'Bob', NULL), (3, 'adam_%', NULL);
+        INSERT INTO orders VALUES (10, 1, 50, 1), (11, 1, 150, 0), (12, 2, 250, 1), (13, NULL, 350, 0);
+        INSERT INTO lines VALUES (1, 10, 'bolt'), (2, 11, 'nail'), (3, 12, 'bolt');
+        """
+    )
+    return connection
+}
+
+/// The SQL on each database; the values are the same.
+fn expectSql<R: Serializable>(_ query: Selection<R>, sqlite: String, postgres: String, _ values: DataValue[] = []) throws {
+    expect(try query.plan.statement(SqliteDialect()) == Statement(sqlite, values))
+    expect(try query.plan.statement(PostgresDialect()) == Statement(postgres, values))
+}
+
+let orderColumns: String = "\"t\".\"id\", \"t\".\"customer_id\" AS \"customerId\", \"t\".\"total\", \"t\".\"is_paid\" AS \"isPaid\""
+let customerColumns: String = "\"t\".\"id\", \"t\".\"full_name\" AS \"fullName\", \"t\".\"email\""
+
+@test
+async fn query1FilterOrderAndPage() throws {
+    let limit = 100
+    let query = from(Order.self).filter { $0.total > limit && !$0.isPaid }.orderBy({ $0.total }, descending: true).page(1, from: 1).rows()
+    let end = "ORDER BY \"t\".\"total\" DESC LIMIT 1 OFFSET 1"
+    try expectSql(
+        query, sqlite: "SELECT \(orderColumns) FROM \"orders\" \"t\" WHERE ((\"t\".\"total\" > ?1) AND NOT (\"t\".\"is_paid\")) \(end)",
+        postgres: "SELECT \(orderColumns) FROM \"orders\" \"t\" WHERE ((\"t\".\"total\" > $1) AND NOT (\"t\".\"is_paid\")) \(end)", [.Int(100)]
+    )
+    expect(try await query.all(try await shop()) == [Order(id: 11, customerId: 1, total: 150, isPaid: false)])
+}
+
+@test
+async fn query2None() throws {
+    let shop = try await shop()
+    let without = from(Customer.self).filter { $0.email == none }.count()
+    try expectSql(
+        without, sqlite: "SELECT count(*) FROM \"customers\" \"t\" WHERE (\"t\".\"email\" IS NULL)",
+        postgres: "SELECT count(*) FROM \"customers\" \"t\" WHERE (\"t\".\"email\" IS NULL)"
+    )
+    expect(try await without.all(shop) == [2])
+    // As in Sable, none is none, and another address is not this one.
+    for (email, same, other) in [(none as String?, 2, 1), ("ada@example.com" as String?, 1, 2)] {
+        expect(try await from(Customer.self).filter { $0.email == email }.count().all(shop) == [same])
+        expect(try await from(Customer.self).filter { $0.email != email }.count().all(shop) == [other])
+    }
+
+    try expectSql(
+        from(Customer.self).filter { $0.email == "x" }.count(), sqlite: "SELECT count(*) FROM \"customers\" \"t\" WHERE (\"t\".\"email\" IS ?1)",
+        postgres: "SELECT count(*) FROM \"customers\" \"t\" WHERE (\"t\".\"email\" IS NOT DISTINCT FROM $1)", [.Text("x")]
+    )
+}
+
+@test
+async fn query3ChosenColumns() throws {
+    let query = from(Order.self).orderBy { $0.id }.select { Summary(id: $0.id, customer: $0.customer?.fullName ?? "nobody") }
+    let tables = "FROM \"orders\" \"t\" LEFT JOIN \"customers\" \"t_customer\" ON \"t_customer\".\"id\" = \"t\".\"customer_id\" ORDER BY \"t\".\"id\""
+    try expectSql(
+        query, sqlite: "SELECT \"t\".\"id\" AS \"id\", coalesce(\"t_customer\".\"full_name\", ?1) AS \"customer\" \(tables)",
+        postgres: "SELECT \"t\".\"id\" AS \"id\", coalesce(\"t_customer\".\"full_name\", $1) AS \"customer\" \(tables)", [.Text("nobody")]
+    )
+    expect(try await query.all(try await shop()).map { $0.customer } == ["Ada", "Ada", "Bob", "nobody"])
+}
+
+@test
+async fn query4Text() throws {
+    let start = "Ad"
+    let query = from(Customer.self).filter { $0.fullName.hasPrefix(start) || $0.fullName.contains("_%") }.orderBy { $0.id }.rows()
+    let tables = "SELECT \(customerColumns) FROM \"customers\" \"t\" WHERE"
+    let name = "\"t\".\"full_name\""
+    try expectSql(
+        query, sqlite: "\(tables) ((instr(\(name), ?1) = 1) OR (instr(\(name), ?2) > 0)) ORDER BY \"t\".\"id\"",
+        postgres: "\(tables) ((starts_with(\(name), $1)) OR (strpos(\(name), $2) > 0)) ORDER BY \"t\".\"id\"", [.Text("Ad"), .Text("_%")]
+    )
+    expect(try await query.all(try await shop()).map { $0.id } == [1, 3])
+}
+
+@test
+async fn query5Lists() throws {
+    let shop = try await shop()
+    let ids = [10, 12, 99]
+    let query = from(Order.self).filter { ids.contains($0.id) }.count()
+    try expectSql(
+        query, sqlite: "SELECT count(*) FROM \"orders\" \"t\" WHERE (\"t\".\"id\" IN (?1, ?2, ?3))",
+        postgres: "SELECT count(*) FROM \"orders\" \"t\" WHERE (\"t\".\"id\" IN ($1, $2, $3))", [.Int(10), .Int(12), .Int(99)]
+    )
+    expect(try await query.all(shop) == [2])
+    let nothing: Int[] = []
+    expect(try await from(Order.self).filter { nothing.contains($0.id) }.count().all(shop) == [0])
+    expect(try await from(Order.self).filter { !nothing.contains($0.id) }.count().all(shop) == [4])
+}
+
+@test
+async fn query6OneOfARelationship() throws {
+    let name = "Ada"
+    // Joined once, however often it is named.
+    let query = from(Order.self).filter { $0.customer?.fullName == name }.filter { $0.customer?.email != none }.orderBy { $0.customer?.id }.count()
+    expect(query.plan.joins.count == 1)
+    let counted = from(Order.self).filter { $0.customer?.fullName == name }.count()
+    let tables = "FROM \"orders\" \"t\" LEFT JOIN \"customers\" \"t_customer\" ON \"t_customer\".\"id\" = \"t\".\"customer_id\""
+    try expectSql(
+        counted, sqlite: "SELECT count(*) \(tables) WHERE (\"t_customer\".\"full_name\" IS ?1)",
+        postgres: "SELECT count(*) \(tables) WHERE (\"t_customer\".\"full_name\" IS NOT DISTINCT FROM $1)", [.Text("Ada")]
+    )
+    expect(try await counted.all(try await shop()) == [2])
+}
+
+@test
+async fn query7ManyOfARelationship() throws {
+    let part = "bolt"
+    let query = from(Order.self).filter { $0.lines.contains { $0.part == part } && $0.lines.count() < 2 }.count()
+    let lines = "FROM \"lines\" \"t_lines\" WHERE \"t_lines\".\"order_id\" = \"t\".\"id\""
+    try expectSql(
+        query,
+        sqlite: "SELECT count(*) FROM \"orders\" \"t\" WHERE (EXISTS (SELECT 1 \(lines) AND (\"t_lines\".\"part\" = ?1)) AND ((SELECT count(*) \(lines)) < ?2))",
+        postgres: "SELECT count(*) FROM \"orders\" \"t\" WHERE (EXISTS (SELECT 1 \(lines) AND (\"t_lines\".\"part\" = $1)) AND ((SELECT count(*) \(lines)) < $2))",
+        [.Text("bolt"), .Int(2)]
+    )
+    expect(try await query.all(try await shop()) == [2])
+}
+
+@test(arguments: [(none, false, 4), (100, false, 3), (none, true, 2), (100, true, 1)])
+async fn query8PutTogetherAtRunTime(_ least: Int?, _ even: Bool, _ expected: Int) throws {
+    var query = from(Order.self)
+    if let least = least {
+        query = query.filter { $0.total > least }
+    }
+
+    // And with SQL of the program's.
+    if even {
+        query = query.filter(sql: ["\"t\".\"is_paid\" = ", ""], [1])
+    }
+
+    expect(try await query.count().all(try await shop()) == [expected])
+}
+
+@test
+async fn query9OneValue() throws {
+    let query = from(Order.self).orderBy({ $0.total }, descending: true).page(1).select { $0.total + 1 }
+    try expectSql(
+        query, sqlite: "SELECT (\"t\".\"total\" + ?1) FROM \"orders\" \"t\" ORDER BY \"t\".\"total\" DESC LIMIT 1",
+        postgres: "SELECT (\"t\".\"total\" + $1) FROM \"orders\" \"t\" ORDER BY \"t\".\"total\" DESC LIMIT 1", [.Int(1)]
+    )
+    expect(try await query.all(try await shop()) == [351])
+}
+
+@test
+async fn query10GroupedJoin() throws {
+    let least = 200
+    let query = from(Order.self)
+        .group(by: { $0.customer?.fullName })
+        .filter { $0.sum { $0.total } >= least }
+        .orderBy({ $0.sum { $0.total } }, descending: true)
+        .select { CustomerTotal(customer: $0.key, orders: $0.count(), total: $0.sum { $0.total }) }
+    let sum = "sum(\"t\".\"total\")"
+    let name = "\"t_customer\".\"full_name\""
+    let start = "SELECT \(name) AS \"customer\", count(*) AS \"orders\", \(sum) AS \"total\" FROM \"orders\" \"t\" LEFT JOIN \"customers\" \"t_customer\" ON \"t_customer\".\"id\" = \"t\".\"customer_id\" GROUP BY \(name) HAVING"
+    try expectSql(
+        query, sqlite: "\(start) (\(sum) >= ?1) ORDER BY \(sum) DESC", postgres: "\(start) (\(sum) >= $1) ORDER BY \(sum) DESC", [.Int(200)]
+    )
+    expect(try await query.all(try await shop()) == [
+        CustomerTotal(customer: none, orders: 1, total: 350), CustomerTotal(customer: "Bob", orders: 1, total: 250), CustomerTotal(customer: "Ada", orders: 2, total: 200),
+    ])
+}
+
+/// A query of a fixed shape is a constant: nothing of it is made as the
+/// program runs but the text of its parts.
+@test
+async fn aWholeQueryIsAConstant() throws {
+    const query: Selection<Int> = from(Order.self).filter { $0.total > 100 }.filter { $0.customer?.email == none }.count()
+    expect(try await query.all(try await shop()) == [2])
+}
