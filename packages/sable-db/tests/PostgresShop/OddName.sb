@@ -1,0 +1,42 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "Odd \"Names")
+@derive(Serializable, Equatable, Debug)
+public struct OddName {
+    @key
+    @column(name: "in")
+    public var inValue: I32
+
+    @column(name: "a_b_c")
+    public var aBC: I32?
+
+    @column(name: "Full Name")
+    public var fullName: String?
+
+    @column(name: "2fa")
+    public var value2fa: Bool?
+
+    @column(name: "line_2")
+    public var line2: I32?
+
+    public var columns: I32?
+
+    public init(
+        inValue: I32,
+        aBC: I32?,
+        fullName: String?,
+        value2fa: Bool?,
+        line2: I32?,
+        columns: I32?
+    ) {
+        self.inValue = inValue
+        self.aBC = aBC
+        self.fullName = fullName
+        self.value2fa = value2fa
+        self.line2 = line2
+        self.columns = columns
+    }
+}

@@ -64,4 +64,18 @@ public struct PostgresDialect: SqlDialect {
             case .DivideDecimals => try writer.append("(", arguments[0], " / ", arguments[1], ")")
         }
     }
+
+    /// Of PostgreSQL 12 or later.
+    public async fn tables(of connection: Connection, in schemas: String[]) throws -> TableSchema[] {
+        guard let own = try await CatalogRow.all("SELECT current_schema()::text", [], on: connection)[0].optional(0) else {
+            throw DataError(.Usage, "the connection has no schema of its own: its search_path names none that is there")
+        }
+
+        var all: TableSchema[] = []
+        for schema in schemas.isEmpty ? [own] : schemas {
+            all.append(contentsOf: try await PostgresTables(connection: connection, schema: schema, name: schema == own ? none : schema, own: own).read())
+        }
+
+        return all
+    }
 }

@@ -1,0 +1,97 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+import Sable.Serialize.Json
+
+/// What tables a database has, with their columns, keys, constraints and
+/// indexes: read from it, kept in a file, and compared.
+///
+/// Not there: views, triggers, sequences, comments, rights, and constraints
+/// only one database has, such as PostgreSQL's `EXCLUDE`.
+///
+/// ```sable
+/// import Db
+///
+/// var parts = TableSchema(name: "parts")
+/// parts.columns = [ColumnSchema(name: "id", databaseType: "bigint", type: .Integer(bits: 64))]
+/// parts.key = KeySchema(columns: ["id"])
+/// let schema = DatabaseSchema(driverName: "postgresql", tables: [parts])
+/// assert(try! DatabaseSchema.parse(schema.text()) == schema)
+/// ```
+@derive(Serializable, Equatable, Debug)
+public struct DatabaseSchema: Sendable {
+    /// The driver it was read by. Types and expressions are that database's.
+    public var driverName: String
+
+    /// By their schemas and names.
+    public var tables: TableSchema[]
+
+    public init(driverName: String, tables: TableSchema[]) {
+        self.driverName = driverName
+        self.tables = tables
+    }
+
+    /// Reads what the connection's database has: the tables of its own schema,
+    /// or of those that are named. SQLite's are `main`, `temp` and the names of
+    /// attached databases.
+    ///
+    /// It takes several statements. Where others change the schema meanwhile,
+    /// run it in a transaction with `.RepeatableRead`.
+    ///
+    /// The program's own user has to see the tables. Dialects of other packages
+    /// may not know how: that is a `DataError` of kind `.Usage`.
+    public static async fn read(from connection: Connection, schemas: String[] = []) throws -> DatabaseSchema {
+        var tables = try await SqlDialects.dialect(connection.driverName).tables(of: connection, in: schemas)
+        for i in 0..<tables.count {
+            tables[i].sort()
+        }
+
+        tables.sort { $0.schema == $1.schema ? $0.name < $1.name : ($0.schema ?? "") < ($1.schema ?? "") }
+        return DatabaseSchema(driverName: connection.driverName, tables: tables)
+    }
+
+    /// The table of the name.
+    public fn table(_ name: String, in schema: String? = none) -> TableSchema? => tables.first { $0.name == name && $0.schema == schema }
+
+    /// It as text, for a file: JSON, with a line for each thing, so that a
+    /// change of the database is a change of few lines.
+    public fn text() throws(DataError) -> String {
+        do {
+            return try Json.encode(self, options: pretty(2)) + "\n"
+        } catch {
+            throw DataError(.Data, error.description())
+        }
+    }
+
+    /// The schema a text has.
+    public static fn parse(_ text: String) throws(DataError) -> DatabaseSchema {
+        do {
+            return try Json.decode(DatabaseSchema.self, from: text)
+        } catch {
+            throw DataError(.Data, "this is no schema: \(error.description())")
+        }
+    }
+
+    /// Entities for the tables, a file for each, in a module of the name: the
+    /// start of a program for a database that is there.
+    ///
+    /// `customers` is `Customer`, and its `full_name` is `fullName`. A foreign
+    /// key is a relationship on both sides, and a table of two such keys and
+    /// nothing else also one between the others. What is no name in Sable gets
+    /// another: `in` is `inValue`. A table without a key is no entity, and its
+    /// file says so.
+    ///
+    /// ```sable
+    /// import Db
+    ///
+    /// var bolts = TableSchema(name: "bolts")
+    /// bolts.columns = [ColumnSchema(name: "id", databaseType: "bigint", type: .Integer(bits: 64), counting: .ByDefault)]
+    /// bolts.key = KeySchema(columns: ["id"])
+    /// let files = DatabaseSchema(driverName: "postgresql", tables: [bolts]).entityFiles(module: "Shop")
+    /// assert(files[0].name == "Bolt.sb" && files[0].text.contains("@key(.OnInsert)\n    public var id: Int"))
+    /// ```
+    public fn entityFiles(module name: String) -> EntityFile[] {
+        return EntityOutlines(self).all.map { EntityFile(name: "\($0.type).sb", text: $0.text(module: name)) }
+    }
+}

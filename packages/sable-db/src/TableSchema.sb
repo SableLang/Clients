@@ -1,0 +1,43 @@
+module Db
+
+import Sable.Serialize
+
+/// A table as the database has it.
+@derive(Serializable, Equatable, Debug)
+public struct TableSchema: Sendable {
+    public var name: String
+
+    /// The schema it is in: none for the one read by default.
+    public var schema: String? = none
+
+    /// In the table's order.
+    public var columns: ColumnSchema[] = []
+
+    /// Its primary key, if it has one.
+    public var key: KeySchema? = none
+
+    /// Its other constraints and its indexes, each in an order that does not
+    /// depend on when they were made.
+    public var uniques: KeySchema[] = []
+    public var foreignKeys: ForeignKeySchema[] = []
+    public var checks: CheckSchema[] = []
+    public var indexes: IndexSchema[] = []
+
+    public init(name: String, schema: String? = none) {
+        self.name = name
+        self.schema = schema
+    }
+
+    /// The column of the name.
+    public fn column(_ name: String) -> ColumnSchema? => columns.first { $0.name == name }
+
+    // Constraints come in the order they were made, or in none.
+    mutating fn sort() {
+        uniques.sort { Self.text($0.name, $0.columns) < Self.text($1.name, $1.columns) }
+        foreignKeys.sort { Self.text($0.name ?? $0.table, $0.columns) < Self.text($1.name ?? $1.table, $1.columns) }
+        checks.sort { Self.text($0.name, [$0.condition]) < Self.text($1.name, [$1.condition]) }
+        indexes.sort { $0.name < $1.name }
+    }
+
+    static fn text(_ name: String?, _ parts: String[]) -> String => "\(name ?? "") \(parts.joined(separator: " "))"
+}

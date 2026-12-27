@@ -1,0 +1,28 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "order_tags")
+@derive(Serializable, Equatable, Debug)
+public struct OrderTag {
+    @key
+    public var orderId: Int
+
+    @key
+    public var tagId: Int
+
+    @belongsTo("orderId")
+    public var order: Order => inQuery()
+
+    @belongsTo("tagId")
+    public var tag: Tag => inQuery()
+
+    public init(
+        orderId: Int,
+        tagId: Int
+    ) {
+        self.orderId = orderId
+        self.tagId = tagId
+    }
+}

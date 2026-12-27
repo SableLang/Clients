@@ -1,0 +1,36 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "order_lines")
+@derive(Serializable, Equatable, Debug)
+public struct OrderLine {
+    @key
+    public var place: Int
+
+    @key
+    public var orderId: Int
+
+    public var share: F64?
+
+    public var part: U8[]?
+
+    @belongsTo("orderId")
+    public var order: Order => inQuery()
+
+    @hasMany("linePlace", "lineOrder")
+    public var parcels: Many<Parcel> => inQuery()
+
+    public init(
+        place: Int,
+        orderId: Int,
+        share: F64?,
+        part: U8[]?
+    ) {
+        self.place = place
+        self.orderId = orderId
+        self.share = share
+        self.part = part
+    }
+}

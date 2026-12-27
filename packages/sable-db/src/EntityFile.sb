@@ -1,0 +1,10 @@
+module Db
+
+/// A file of Sable with one entity: what `DatabaseSchema.entityFiles` makes.
+@derive(Equatable, Debug)
+public struct EntityFile: Sendable {
+    /// `Customer.sb`.
+    public let name: String
+
+    public let text: String
+}

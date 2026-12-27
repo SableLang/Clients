@@ -1,0 +1,19 @@
+module Db
+
+import Sable.Serialize
+
+/// What becomes of a row when the one it belongs to is deleted, or its key
+/// changed.
+@derive(Serializable, Equatable, Debug)
+public enum ForeignKeyAction: Sendable {
+    /// The change is an error, unless the row is gone by the end of it.
+    NoAction
+
+    /// The change is an error at once.
+    Restrict
+
+    /// The row is deleted, or changed with it.
+    Cascade
+    SetNull
+    SetDefault
+}

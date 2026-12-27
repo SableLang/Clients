@@ -1,0 +1,21 @@
+module Db
+
+import Sable.Serialize
+
+/// What an index is of: a column, or a value computed from the row.
+@derive(Serializable, Equatable, Debug)
+public struct IndexTerm: Sendable {
+    /// The column; none where it is an expression.
+    public var column: String?
+
+    /// The SQL of what is no column.
+    public var expression: String?
+
+    public var isDescending: Bool = false
+
+    public init(column: String? = none, expression: String? = none, isDescending: Bool = false) {
+        self.column = column
+        self.expression = expression
+        self.isDescending = isDescending
+    }
+}

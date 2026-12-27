@@ -1,0 +1,24 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "invoices")
+@derive(Serializable, Equatable, Debug)
+public struct Invoice {
+    @key
+    public var id: Int
+
+    public var orderId: I32
+
+    @belongsTo("orderId")
+    public var order: Order => inQuery()
+
+    public init(
+        id: Int,
+        orderId: I32
+    ) {
+        self.id = id
+        self.orderId = orderId
+    }
+}

@@ -1,0 +1,41 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+import Sable.Time
+
+@entity(table: "parcels")
+@derive(Serializable, Equatable, Debug)
+public struct Parcel {
+    @key
+    public var id: UUID
+
+    public var linePlace: Int?
+
+    public var lineOrder: Int?
+
+    public var sent: LocalDateTime?
+
+    public var at: TimeOfDay?
+
+    public var took: Duration?
+
+    @belongsTo("linePlace", "lineOrder")
+    public var orderLine: OrderLine? => inQuery()
+
+    public init(
+        id: UUID,
+        linePlace: Int?,
+        lineOrder: Int?,
+        sent: LocalDateTime?,
+        at: TimeOfDay?,
+        took: Duration?
+    ) {
+        self.id = id
+        self.linePlace = linePlace
+        self.lineOrder = lineOrder
+        self.sent = sent
+        self.at = at
+        self.took = took
+    }
+}

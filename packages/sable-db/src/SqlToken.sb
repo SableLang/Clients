@@ -1,0 +1,16 @@
+module Db
+
+// A word, a name, a text, a number or a sign of an SQL text, and where it is.
+struct SqlToken {
+    let start: Int
+    let end: Int
+
+    // A word in capitals, without quotes, or the sign; "" for a text.
+    let word: String
+
+    // What a name says, in quotes or not; none for what is no name.
+    let name: String?
+
+    // How many parentheses are open around it, those of its own not counted.
+    let depth: Int
+}

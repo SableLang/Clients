@@ -3,9 +3,10 @@
 The typed queries of `sable-db`: how they are made and what they mean. Reading
 ([#32](https://github.com/SableLang/Clients/issues/32),
 [#33](https://github.com/SableLang/Clients/issues/33)), loading relationships
-([#34](https://github.com/SableLang/Clients/issues/34)) and writing
-([#35](https://github.com/SableLang/Clients/issues/35)) are built; migrations
-are not.
+([#34](https://github.com/SableLang/Clients/issues/34)), writing
+([#35](https://github.com/SableLang/Clients/issues/35)) and reading a database's
+schema ([#36](https://github.com/SableLang/Clients/issues/36)) are built;
+migrations are not.
 
 ## In short
 
@@ -319,6 +320,49 @@ row at a time, where this layer sends up to 500 in a statement. A single write
 to a file is mostly the wait for the disk, for all three. These are
 `sable bench -p sable-db WritesBench`, and the program in
 [#35](https://github.com/SableLang/Clients/issues/35), in runs that alternated.
+
+## A database's schema
+
+```sable
+let schema = try await DatabaseSchema.read(from: connection)
+try File.write("schema.json", schema.text())
+expect(try DatabaseSchema.parse(File.read("schema.json")) == schema)
+
+for file in schema.entityFiles(module: "Shop") {
+    try File.write("src/Shop/\(file.name)", file.text)
+}
+```
+
+- **What is read:** tables with their columns, types, defaults, computed and
+  counted columns, primary keys, `UNIQUE`, foreign keys, checks and indexes,
+  also partial ones and those of expressions. Not views, triggers, sequences,
+  comments, rights, or PostgreSQL's `EXCLUDE`. A partitioned table is one table.
+- **It is one database's.** Types and expressions are kept as it says them, so
+  the schemas of two kinds of database do not compare equal. `ColumnType` beside
+  the type is what a program reads the column as.
+- **The connection's own schema** is read, or those that are named. The order of
+  things does not depend on when they were made, but that of a table's columns
+  counts. SQLite keeps SQL as it was written, so there an index or a check
+  written with other spaces is another.
+- **SQLite does not tell** the names of keys, `UNIQUE` and foreign keys, so there
+  are none. Its checks and expressions are found in the statement that made the
+  table. A column whose declared type says nothing has none.
+- **Another dialect** reads its own by `tables(of:in:)`; one that does not is a
+  `.Usage` error.
+
+**Entities made from it** are a start, to be changed by hand from then on:
+
+- `order_lines` is `OrderLine`. Names in the singular are made by the endings of
+  English words, and a wrong one is only a wrong name.
+- A foreign key is a relationship on both sides. A table of two foreign keys and
+  nothing else is one between the others too. A foreign key to columns that are
+  not the other's key is none, as no relationship can say it.
+- A type only its database has, such as `jsonb` or an enum, is a `String`, with a
+  comment that says so.
+- A table without a primary key, or a `UNIQUE` of columns that are never NULL, is
+  no entity. Its file says so.
+- Defaults are left to the database for keys alone. An insert gives every other
+  column.
 
 ## The ten queries
 

@@ -1,0 +1,182 @@
+module Db
+
+import Sable.Data
+import Sable.Text
+
+// Reads PostgreSQL's tables from its catalogs, by a statement for each kind of
+// thing they have.
+struct PostgresTables {
+    let connection: Connection
+
+    // The schema they are in, and what it is called in the description; and the
+    // connection's own.
+    let schema: String
+    let name: String?
+    let own: String
+
+    // Tables that are no part of another, and that no extension made.
+    static const tables: String = "pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace AND n.nspname = $1 AND r.relkind IN ('r', 'p') AND NOT r.relispartition "
+        + "AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_class'::regclass AND e.objid = r.oid AND e.deptype = 'e')"
+
+    async fn read() throws -> TableSchema[] {
+        var tables = try await rows("SELECT r.relname::text FROM \(PostgresTables.tables) ORDER BY r.relname").map { TableSchema(name: $0.text(0), schema: name) }
+        var places: Dictionary<String, Int> = [:]
+        for i in 0..<tables.count {
+            places[tables[i].name] = i
+        }
+
+        try await readColumns(&tables, places)
+        try await readConstraints(&tables, places)
+        try await readIndexes(&tables, places)
+        return tables
+    }
+
+    async fn rows(_ sql: String) throws -> CatalogRow[] => try await CatalogRow.all(sql, [.Text(schema)], on: connection)
+
+    async fn readColumns(_ tables: inout TableSchema[], _ places: Dictionary<String, Int>) throws {
+        // What a domain is of, which may be another, and is never NULL if any of
+        // them is not.
+        let sql = "WITH RECURSIVE domain (id, name, kind, next, size, given, strict) AS ("
+            + "SELECT oid, typname, typtype, typbasetype, typtypmod, -1, typnotnull FROM pg_type WHERE typtype = 'd' UNION ALL "
+            + "SELECT d.id, t.typname, t.typtype, t.typbasetype, t.typtypmod, d.size, d.strict OR t.typnotnull FROM domain d JOIN pg_type t ON t.oid = d.next WHERE d.kind = 'd') "
+            + "SELECT r.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod), NOT (a.attnotnull OR coalesce(d.strict, false)), a.attidentity::text, a.attgenerated::text, "
+            + "pg_get_expr(v.adbin, v.adrelid), coalesce(d.name, t.typname)::text, coalesce(d.given, a.atttypmod)::int8 "
+            + "FROM \(PostgresTables.tables) JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped JOIN pg_type t ON t.oid = a.atttypid "
+            + "LEFT JOIN domain d ON d.id = t.oid AND d.kind <> 'd' LEFT JOIN pg_attrdef v ON v.adrelid = r.oid AND v.adnum = a.attnum ORDER BY r.relname, a.attnum"
+        for row in try await rows(sql) {
+            guard let i = places[row.text(0)] else {
+                continue
+            }
+
+            let value = row.optional(6)
+            let isComputed = !row.text(5).isEmpty
+            let counting: ColumnCounting? = match row.text(4) {
+                case "a" => .Always
+                case "d" => .ByDefault
+                case _   => !isComputed && value?.hasPrefix("nextval(") == true ? .ByDefault : none
+            }
+
+            tables[i].columns.append(
+                ColumnSchema(
+                    name: row.text(1), databaseType: row.text(2), type: PostgresTables.type(row.text(7), row.number(8)), isOptional: row.flag(3),
+                    defaultValue: isComputed ? none : value, computed: isComputed ? value : none, counting: counting
+                )
+            )
+        }
+    }
+
+    async fn readConstraints(_ tables: inout TableSchema[], _ places: Dictionary<String, Int>) throws {
+        let sql = "SELECT r.relname::text, k.conname::text, k.contype::text, a.attname::text, fn.nspname::text, f.relname::text, fa.attname::text, "
+            + "k.confdeltype::text, k.confupdtype::text, pg_get_expr(k.conbin, k.conrelid) "
+            + "FROM \(PostgresTables.tables) JOIN pg_constraint k ON k.conrelid = r.oid AND k.contype IN ('p', 'u', 'f', 'c') AND k.conparentid = 0 "
+            + "LEFT JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY c (own, other, place) ON true "
+            + "LEFT JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = c.own LEFT JOIN pg_class f ON f.oid = k.confrelid "
+            + "LEFT JOIN pg_namespace fn ON fn.oid = f.relnamespace LEFT JOIN pg_attribute fa ON fa.attrelid = k.confrelid AND fa.attnum = c.other "
+            + "ORDER BY r.relname, k.conname, c.place"
+        var last = ""
+        for row in try await rows(sql) {
+            guard let i = places[row.text(0)] else {
+                continue
+            }
+
+            let name = row.text(1)
+            let isNew = last != "\(i) \(name)"
+            last = "\(i) \(name)"
+            match row.text(2) {
+                case "p" => {
+                    if isNew {
+                        tables[i].key = KeySchema(name: name, columns: [])
+                    }
+
+                    tables[i].key!.columns.append(row.text(3))
+                }
+                case "u" => {
+                    if isNew {
+                        tables[i].uniques.append(KeySchema(name: name, columns: []))
+                    }
+
+                    tables[i].uniques[tables[i].uniques.count - 1].columns.append(row.text(3))
+                }
+                case "f" => {
+                    if isNew {
+                        let isOwn = row.text(4) == own
+                        tables[i].foreignKeys.append(
+                            ForeignKeySchema(
+                                name: name, columns: [], table: row.text(5), schema: isOwn ? none : row.text(4), references: [],
+                                onDelete: PostgresTables.action(row.text(7)), onUpdate: PostgresTables.action(row.text(8))
+                            )
+                        )
+                    }
+
+                    let k = tables[i].foreignKeys.count - 1
+                    tables[i].foreignKeys[k].columns.append(row.text(3))
+                    tables[i].foreignKeys[k].references.append(row.text(6))
+                }
+                case _ => {
+                    // A row for each column it uses.
+                    if isNew {
+                        tables[i].checks.append(CheckSchema(name: name, condition: row.text(9)))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn readIndexes(_ tables: inout TableSchema[], _ places: Dictionary<String, Int>) throws {
+        let sql = "SELECT r.relname::text, c.relname::text, i.indisunique, pg_get_expr(i.indpred, i.indrelid), pg_get_indexdef(i.indexrelid), a.attname::text, "
+            + "pg_get_indexdef(i.indexrelid, k.n, true), (i.indoption[k.n - 1] & 1) = 1 "
+            + "FROM \(PostgresTables.tables) JOIN pg_index i ON i.indrelid = r.oid JOIN pg_class c ON c.oid = i.indexrelid "
+            + "CROSS JOIN LATERAL generate_series(1, i.indnkeyatts::int) k (n) LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k.n - 1] AND a.attnum > 0 "
+            + "WHERE NOT EXISTS (SELECT 1 FROM pg_constraint o WHERE o.conindid = i.indexrelid AND o.contype IN ('p', 'u', 'x')) ORDER BY r.relname, c.relname, k.n"
+        var last = ""
+        for row in try await rows(sql) {
+            guard let i = places[row.text(0)] else {
+                continue
+            }
+
+            // An index's name is the schema's: no two have the same.
+            if last != row.text(1) {
+                last = row.text(1)
+                tables[i].indexes.append(IndexSchema(name: last, terms: [], isUnique: row.flag(2), condition: row.optional(3), definition: row.text(4)))
+            }
+
+            let column = row.optional(5)
+            tables[i].indexes[tables[i].indexes.count - 1].terms.append(IndexTerm(column: column, expression: column == none ? row.text(6) : none, isDescending: row.flag(7)))
+        }
+    }
+
+    static fn action(_ letter: String) -> ForeignKeyAction {
+        return match letter {
+            case "r" => .Restrict
+            case "c" => .Cascade
+            case "n" => .SetNull
+            case "d" => .SetDefault
+            case _   => .NoAction
+        }
+    }
+
+    // What a column of the type is read as. The number says how long a text
+    // is, and the digits of a decimal; it is -1 where none is said.
+    static fn type(_ name: String, _ size: Int) -> ColumnType {
+        let length = size < 4 ? none : size - 4
+        return match name {
+            case "bool"               => .Boolean
+            case "int2"               => .Integer(bits: 16)
+            case "int4"               => .Integer(bits: 32)
+            case "int8"               => .Integer(bits: 64)
+            case "float4"             => .Float(bits: 32)
+            case "float8"             => .Float(bits: 64)
+            case "numeric"            => size < 4 ? .Decimal(precision: none, scale: none) : .Decimal(precision: (size - 4) >> 16 & 0xFFFF, scale: (((size - 4) & 0x7FF) ^ 1024) - 1024)
+            case "varchar" | "bpchar" => .Text(length: length)
+            case "bytea"              => .Bytes(length: none)
+            case "uuid"               => .Uuid
+            case "date"               => .Date
+            case "time"               => .Time
+            case "timestamp"          => .DateTime
+            case "timestamptz"        => .Timestamp
+            case "interval"           => .Interval
+            // The driver gives any other as PostgreSQL's text.
+            case _ => .Text(length: none)
+        }
+    }
+}

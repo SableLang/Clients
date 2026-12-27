@@ -1,0 +1,24 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "invoices")
+@derive(Serializable, Equatable, Debug)
+public struct Invoice {
+    @key(.OnInsert)
+    public var id: Int
+
+    public var orderId: Int
+
+    @belongsTo("orderId")
+    public var order: Order => inQuery()
+
+    public init(
+        id: Int,
+        orderId: Int
+    ) {
+        self.id = id
+        self.orderId = orderId
+    }
+}

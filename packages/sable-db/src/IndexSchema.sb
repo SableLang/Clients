@@ -1,0 +1,27 @@
+module Db
+
+import Sable.Serialize
+
+/// An index that was made as one. Those a key or a `UNIQUE` constraint has are
+/// a part of it, and not listed.
+@derive(Serializable, Equatable, Debug)
+public struct IndexSchema: Sendable {
+    public var name: String
+    public var terms: IndexTerm[]
+    public var isUnique: Bool = false
+
+    /// The rows it is of, as SQL, where it is not of all.
+    public var condition: String? = none
+
+    /// The whole statement that makes it, with what only its database has: how
+    /// the index is built, or what it stores beside its terms.
+    public var definition: String
+
+    public init(name: String, terms: IndexTerm[], isUnique: Bool = false, condition: String? = none, definition: String) {
+        self.name = name
+        self.terms = terms
+        self.isUnique = isUnique
+        self.condition = condition
+        self.definition = definition
+    }
+}

@@ -1,0 +1,18 @@
+module Db
+
+import Sable.Serialize
+
+/// A condition each row of a table meets: a `CHECK` constraint.
+@derive(Serializable, Equatable, Debug)
+public struct CheckSchema: Sendable {
+    /// The constraint's name, if it was given one.
+    public var name: String?
+
+    /// The condition, as the database gives it back.
+    public var condition: String
+
+    public init(name: String? = none, condition: String) {
+        self.name = name
+        self.condition = condition
+    }
+}

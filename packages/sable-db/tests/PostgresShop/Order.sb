@@ -1,0 +1,66 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+import Sable.Time
+
+@entity(table: "orders")
+@derive(Serializable, Equatable, Debug)
+public struct Order {
+    @key(.OnInsert)
+    public var id: I32
+
+    public var customerId: Int?
+
+    public var payerId: Int
+
+    public var placedAt: UtcDateTime
+
+    public var due: Date?
+
+    @column(length: 8)
+    public var note: String?
+
+    public var total: I32
+
+    @generated(.Always)
+    public var doubled: I32?
+
+    @belongsTo("customerId")
+    public var customer: Customer? => inQuery()
+
+    @belongsTo("payerId")
+    public var payer: Customer => inQuery()
+
+    @hasOne("orderId")
+    public var invoice: Invoice? => inQuery()
+
+    @hasMany("orderId")
+    public var orderLines: Many<OrderLine> => inQuery()
+
+    @hasMany("orderId")
+    public var orderTags: Many<OrderTag> => inQuery()
+
+    @hasMany(through: OrderTag.self, "orderId", "tagId")
+    public var tags: Many<Tag> => inQuery()
+
+    public init(
+        id: I32,
+        customerId: Int?,
+        payerId: Int,
+        placedAt: UtcDateTime,
+        due: Date?,
+        note: String?,
+        total: I32,
+        doubled: I32?
+    ) {
+        self.id = id
+        self.customerId = customerId
+        self.payerId = payerId
+        self.placedAt = placedAt
+        self.due = due
+        self.note = note
+        self.total = total
+        self.doubled = doubled
+    }
+}

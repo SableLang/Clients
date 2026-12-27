@@ -1,0 +1,27 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "tags")
+@derive(Serializable, Equatable, Debug)
+public struct Tag {
+    @key(.OnInsert)
+    public var id: Int
+
+    public var name: String
+
+    @hasMany("tagId")
+    public var orderTags: Many<OrderTag> => inQuery()
+
+    @hasMany(through: OrderTag.self, "tagId", "orderId")
+    public var orders: Many<Order> => inQuery()
+
+    public init(
+        id: Int,
+        name: String
+    ) {
+        self.id = id
+        self.name = name
+    }
+}

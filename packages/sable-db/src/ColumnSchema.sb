@@ -1,0 +1,42 @@
+module Db
+
+import Sable.Serialize
+
+/// A column as the database has it.
+@derive(Serializable, Equatable, Debug)
+public struct ColumnSchema: Sendable {
+    public var name: String
+
+    /// Its type as the database says it: `character varying(40)`.
+    public var databaseType: String
+
+    /// What a program reads it as. A type that is only one database's, such as
+    /// `jsonb` or an enum of PostgreSQL, is text. None where the database does
+    /// not say what the column holds, as SQLite need not.
+    public var type: ColumnType?
+
+    /// Whether it may be NULL.
+    public var isOptional: Bool = false
+
+    /// The SQL of its default.
+    public var defaultValue: String? = none
+
+    /// The SQL it is computed by, which is what the database makes of it.
+    public var computed: String? = none
+
+    /// How the database counts it up, if it does.
+    public var counting: ColumnCounting? = none
+
+    public init(
+        name: String, databaseType: String, type: ColumnType?, isOptional: Bool = false, defaultValue: String? = none, computed: String? = none,
+        counting: ColumnCounting? = none
+    ) {
+        self.name = name
+        self.databaseType = databaseType
+        self.type = type
+        self.isOptional = isOptional
+        self.defaultValue = defaultValue
+        self.computed = computed
+        self.counting = counting
+    }
+}

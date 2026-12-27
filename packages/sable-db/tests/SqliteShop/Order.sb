@@ -1,0 +1,65 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+import Sable.Time
+
+@entity(table: "orders")
+@derive(Serializable, Equatable, Debug)
+public struct Order {
+    @key(.OnInsert)
+    public var id: Int
+
+    public var customerId: Int?
+
+    public var payerId: Int
+
+    public var placedAt: UtcDateTime
+
+    public var due: Date?
+
+    public var total: Int
+
+    @generated(.Always)
+    public var doubled: Int?
+
+    public var isPaid: Bool
+
+    @belongsTo("customerId")
+    public var customer: Customer? => inQuery()
+
+    @belongsTo("payerId")
+    public var payer: Customer => inQuery()
+
+    @hasOne("orderId")
+    public var invoice: Invoice? => inQuery()
+
+    @hasMany("orderId")
+    public var orderLines: Many<OrderLine> => inQuery()
+
+    @hasMany("orderId")
+    public var orderTags: Many<OrderTag> => inQuery()
+
+    @hasMany(through: OrderTag.self, "orderId", "tagId")
+    public var tags: Many<Tag> => inQuery()
+
+    public init(
+        id: Int,
+        customerId: Int?,
+        payerId: Int,
+        placedAt: UtcDateTime,
+        due: Date?,
+        total: Int,
+        doubled: Int?,
+        isPaid: Bool
+    ) {
+        self.id = id
+        self.customerId = customerId
+        self.payerId = payerId
+        self.placedAt = placedAt
+        self.due = due
+        self.total = total
+        self.doubled = doubled
+        self.isPaid = isPaid
+    }
+}

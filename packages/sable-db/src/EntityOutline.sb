@@ -1,0 +1,161 @@
+module Db
+
+import Sable.Text
+
+// An entity being made of a table: its names, and its text so far.
+struct EntityOutline {
+    let table: TableSchema
+    let type: String
+
+    // The columns that tell its rows apart; none where nothing does. An entity
+    // has its key in the order of its fields, whatever the database's is.
+    let keys: String[]
+
+    // The columns' fields, and their types without a '?'.
+    var fields: String[] = []
+    var types: String[] = []
+
+    // The names its members have, in small letters.
+    var taken: String[] = []
+    let columns: TextBuilder = TextBuilder()
+    let relations: TextBuilder = TextBuilder()
+
+    init(_ table: TableSchema, type: String) {
+        self.table = table
+        self.type = type
+        let unique = table.uniques.first { one in
+            one.columns.allSatisfy { table.column($0)?.isOptional == false }
+        }
+
+        let told = table.key?.columns ?? unique?.columns ?? []
+        keys = table.columns.map { $0.name }.filter { told.contains($0) }
+        for column in table.columns {
+            write(column)
+        }
+    }
+
+    mutating fn write(_ column: ColumnSchema) {
+        let field = EntityNames.free(EntityNames.field(column.name), &taken)
+        let isKey = keys.contains(column.name)
+        let type = EntityOutline.type(column.type ?? .Text(length: none))
+        fields.append(field)
+        types.append(type)
+        let known = column.databaseType.lowercased()
+        if column.type == none {
+            columns.appendLine("    /// The database does not say what it holds.")
+        } else if type == "String" && !known.contains("char") && !known.contains("text") && !known.contains("clob") {
+            columns.appendLine("    /// `\(column.databaseType.replacing("\n", with: " "))` in the database.")
+        }
+
+        // A key by a function, such as a UUID, is the database's to make; what
+        // any other column has a default for, a program may give.
+        let isMade = column.counting != none || isKey && column.defaultValue?.contains("(") == true
+        if isKey {
+            columns.appendLine(isMade || column.computed != none ? "    @key(.OnInsert)" : "    @key")
+        } else if column.computed != none {
+            columns.appendLine("    @generated(.Always)")
+        } else if isMade {
+            columns.appendLine("    @generated(.OnInsert)")
+        }
+
+        var said = EntityNames.isMadeOf(field, column.name) ? [] : ["name: \(EntityOutline.literal(column.name))"]
+        match column.type ?? .Boolean {
+            case .Text(let length?)  => said.append("length: \(length)")
+            case .Bytes(let length?) => said.append("length: \(length)")
+            case .Decimal(let precision?, let scale?) => {
+                said.append("precision: \(precision)")
+                said.append("scale: \(scale)")
+            }
+            case .Decimal(let precision?, none) => said.append("precision: \(precision)")
+            case _                              => { }
+        }
+
+        if !said.isEmpty {
+            columns.appendLine("    @column(\(said.joined(separator: ", ")))")
+        }
+
+        columns.appendLine("    public var \(field): \(type)\(column.isOptional && !isKey ? "?" : "")")
+        columns.appendLine("")
+    }
+
+    fn place(_ column: String) -> Int? => table.columns.firstIndex { $0.name == column }
+
+    // The fields of the columns, as the arguments of an attribute.
+    fn arguments(_ names: String[]) -> String => names.map { "\"\(fields[place($0)!])\"" }.joined(separator: ", ")
+
+    mutating fn relate(_ attribute: String, _ name: String, _ type: String) {
+        let free = EntityNames.free(EntityNames.reserved.contains(name) ? "\(name)Value" : name, &taken)
+        relations.appendLine("    @\(attribute)")
+        relations.appendLine("    public var \(free): \(type) => inQuery()")
+        relations.appendLine("")
+    }
+
+    // That a struct has by itself is its module's alone.
+    fn initializer() -> String {
+        let all = TextBuilder()
+        all.appendLine("    public init(")
+        for i in 0..<fields.count {
+            let column = table.columns[i]
+            all.appendLine("        \(fields[i]): \(types[i])\(column.isOptional && !keys.contains(column.name) ? "?" : "")\(i + 1 < fields.count ? "," : "")")
+        }
+
+        all.appendLine("    ) {")
+        for field in fields {
+            all.appendLine("        self.\(field) = \(field)")
+        }
+
+        all.appendLine("    }")
+        return all.build()
+    }
+
+    fn text(module name: String) -> String {
+        let all = TextBuilder()
+        all.appendLine("module \(name)")
+        all.appendLine("")
+        if keys.isEmpty {
+            all.appendLine("// The table '\(table.name.replacing("\n", with: " "))' has no key, which an entity needs, so there is none for it.")
+            return all.build()
+        }
+
+        all.appendLine("import Db")
+        if types.contains("Decimal") {
+            all.appendLine("import Sable.Math")
+        }
+
+        all.appendLine("import Sable.Serialize")
+        if ["Date", "TimeOfDay", "LocalDateTime", "UtcDateTime", "Duration"].contains(where: { types.contains($0) }) {
+            all.appendLine("import Sable.Time")
+        }
+
+        all.appendLine("")
+        let schema = table.schema.map { ", schema: \(EntityOutline.literal($0))" } ?? ""
+        all.appendLine("@entity(table: \(EntityOutline.literal(table.name))\(schema))")
+        all.appendLine("@derive(Serializable, Equatable, Debug)")
+        all.appendLine("public struct \(type) {")
+        all.append((columns.build() + relations.build() + initializer()).trimmedEnd())
+        all.appendLine("")
+        all.appendLine("}")
+        return all.build()
+    }
+
+    static fn literal(_ text: String) -> String {
+        return "\"\(text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"").replacing("\n", with: "\\n"))\""
+    }
+
+    static fn type(_ column: ColumnType) -> String {
+        return match column {
+            case .Boolean           => "Bool"
+            case .Integer(let bits) => bits == 64 ? "Int" : "I\(bits)"
+            case .Float(let bits)   => "F\(bits)"
+            case .Decimal(_, _)     => "Decimal"
+            case .Bytes(_)          => "U8[]"
+            case .Uuid              => "UUID"
+            case .Date              => "Date"
+            case .Time              => "TimeOfDay"
+            case .DateTime          => "LocalDateTime"
+            case .Timestamp         => "UtcDateTime"
+            case .Interval          => "Duration"
+            case _                  => "String"
+        }
+    }
+}

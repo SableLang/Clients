@@ -54,6 +54,15 @@ public struct SqliteDialect: SqlDialect {
         }
     }
 
+    public async fn tables(of connection: Connection, in schemas: String[]) throws -> TableSchema[] {
+        var all: TableSchema[] = []
+        for schema in schemas.isEmpty ? ["main"] : schemas {
+            all.append(contentsOf: try await SqliteTables(connection: connection, schema: schema, name: schema == "main" ? none : schema).read())
+        }
+
+        return all
+    }
+
     /// An offset comes after a limit alone, and a limit below 0 is none.
     public fn writePage(limit: Int?, offset: Int, to writer: inout SqlWriter) throws {
         if limit != none || offset > 0 {

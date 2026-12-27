@@ -1,0 +1,177 @@
+module Db
+
+import Sable.Data
+import Sable.Text
+
+// Reads SQLite's tables, by its pragmas and the statements it keeps.
+struct SqliteTables {
+    let connection: Connection
+
+    // The database they are in, and what it is called in the description.
+    let schema: String
+    let name: String?
+
+    async fn read() throws -> TableSchema[] {
+        var tables: TableSchema[] = []
+        let quoted = SqliteDialect().quoted(schema)
+        let found = try await CatalogRow.all(
+            "SELECT l.name, m.sql FROM pragma_table_list l JOIN \(quoted).sqlite_schema m ON m.type = 'table' AND m.name = l.name "
+            + "WHERE l.schema = ?1 AND l.type = 'table' AND l.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY l.name",
+            [.Text(schema)], on: connection
+        )
+        for row in found {
+            var table = TableSchema(name: row.text(0), schema: name)
+            let definition = SqliteDefinition(row.text(1))
+            table.checks = definition.checks
+            try await readColumns(&table, definition)
+            try await readIndexes(&table, quoted)
+            tables.append(table)
+        }
+
+        for i in 0..<tables.count {
+            tables[i].foreignKeys = try await foreignKeys(tables[i].name, tables)
+        }
+
+        return tables
+    }
+
+    async fn rows(_ sql: String, _ of: String) throws -> CatalogRow[] => try await CatalogRow.all(sql, [.Text(of), .Text(schema)], on: connection)
+
+    async fn readColumns(_ table: inout TableSchema, _ definition: SqliteDefinition) throws {
+        var keys: (place: Int, name: String)[] = []
+        // Those with 1 are hidden, and with 2 and 3 computed.
+        for row in try await rows("SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1, ?2) WHERE hidden <> 1 ORDER BY cid", table.name) {
+            let name = row.text(0)
+            if row.number(4) > 0 {
+                keys.append((place: row.number(4), name: name))
+            }
+
+            table.columns.append(
+                ColumnSchema(
+                    name: name, databaseType: row.text(1), type: SqliteTables.type(row.text(1)), isOptional: !row.flag(2), defaultValue: row.optional(3),
+                    computed: row.number(5) > 1 ? definition.computed(name) ?? "" : none
+                )
+            )
+        }
+
+        if keys.isEmpty {
+            return
+        }
+
+        keys.sort { $0.place < $1.place }
+        table.key = KeySchema(columns: keys.map { $0.name })
+
+        // The key that is the row's own number has no index: SQLite counts it
+        // up, and it is never NULL, whether or not that is said.
+        let ownIndex = try await rows("SELECT 1 FROM pragma_index_list(?1, ?2) WHERE origin = 'pk'", table.name)
+        if ownIndex.isEmpty, let i = table.columns.firstIndex(where: { $0.name == keys[0].name }) {
+            table.columns[i].counting = definition.isCountedOnce ? .Once : .ByDefault
+            table.columns[i].isOptional = false
+        }
+    }
+
+    async fn readIndexes(_ table: inout TableSchema, _ quoted: String) throws {
+        let found = try await rows("SELECT name, \"unique\", origin FROM pragma_index_list(?1, ?2) WHERE origin <> 'pk' ORDER BY name", table.name)
+        for index in found {
+            let terms = try await rows("SELECT name, \"desc\" FROM pragma_index_xinfo(?1, ?2) WHERE key = 1 ORDER BY seqno", index.text(0))
+            if index.text(2) == "u" {
+                table.uniques.append(KeySchema(columns: terms.map { $0.text(0) }))
+                continue
+            }
+
+            let sql = try await CatalogRow.all("SELECT sql FROM \(quoted).sqlite_schema WHERE type = 'index' AND name = ?1", [.Text(index.text(0))], on: connection)
+            let definition = SqliteDefinition(sql[0].text(0))
+            let written = definition.terms
+            var all: IndexTerm[] = []
+            for i in 0..<terms.count {
+                let column = terms[i].optional(0)
+                all.append(IndexTerm(column: column, expression: column == none && i < written.count ? written[i] : none, isDescending: terms[i].flag(1)))
+            }
+
+            table.indexes.append(IndexSchema(name: index.text(0), terms: all, isUnique: index.flag(1), condition: definition.condition, definition: sql[0].text(0)))
+        }
+    }
+
+    async fn foreignKeys(_ table: String, _ tables: TableSchema[]) throws -> ForeignKeySchema[] {
+        var all: ForeignKeySchema[] = []
+        var last = -1
+        for row in try await rows("SELECT id, \"table\", \"from\", \"to\", on_delete, on_update FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq", table) {
+            if row.number(0) != last {
+                last = row.number(0)
+                // Names of tables have no case there.
+                let target = tables.first { $0.name.lowercased() == row.text(1).lowercased() }?.name ?? row.text(1)
+                all.append(
+                    ForeignKeySchema(columns: [], table: target, schema: name, references: [], onDelete: SqliteTables.action(row.text(4)), onUpdate: SqliteTables.action(row.text(5)))
+                )
+            }
+
+            let i = all.count - 1
+            all[i].columns.append(row.text(2))
+            // Where no column is said, it is the key's.
+            let keys = tables.first { $0.name == all[i].table }?.key?.columns ?? []
+            let place = all[i].references.count
+            all[i].references.append(row.optional(3) ?? (place < keys.count ? keys[place] : ""))
+        }
+
+        return all
+    }
+
+    static fn action(_ text: String) -> ForeignKeyAction {
+        return match text {
+            case "CASCADE"     => .Cascade
+            case "RESTRICT"    => .Restrict
+            case "SET NULL"    => .SetNull
+            case "SET DEFAULT" => .SetDefault
+            case _             => .NoAction
+        }
+    }
+
+    // What a column of the declared type is read as. SQLite takes any word for
+    // a type: those other databases have mean what they mean there, and of
+    // others SQLite's own rules say.
+    static fn type(_ declared: String) -> ColumnType? {
+        let name = declared.uppercased()
+        let word = name.split("(")[0].toString().trimmed()
+        let numbers = SqliteTables.numbers(name)
+        let known: ColumnType? = match word {
+            case "BOOLEAN" | "BOOL"                                            => .Boolean
+            case "SMALLINT" | "TINYINT" | "INT2"                               => .Integer(bits: 16)
+            case "DECIMAL" | "NUMERIC"                                         => .Decimal(precision: numbers.first, scale: numbers.count > 1 ? numbers[1] : none)
+            case "UUID" | "GUID" | "UNIQUEIDENTIFIER"                          => .Uuid
+            case "DATE"                                                        => .Date
+            case "TIME"                                                        => .Time
+            case "DATETIME" | "TIMESTAMP"                                      => .DateTime
+            case "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" | "DATETIMEOFFSET" => .Timestamp
+            case "INTERVAL"                                                    => .Interval
+            case _                                                             => none
+        }
+
+        if let known = known {
+            return known
+        }
+
+        if word.contains("INT") {
+            return .Integer(bits: 64)
+        }
+
+        if word.contains("CHAR") || word.contains("CLOB") || word.contains("TEXT") {
+            return .Text(length: numbers.first)
+        }
+
+        if word.contains("BLOB") || word.contains("BYTEA") || word.contains("BINARY") {
+            return .Bytes(length: numbers.first)
+        }
+
+        return word.contains("REAL") || word.contains("FLOA") || word.contains("DOUB") ? .Float(bits: 64) : none
+    }
+
+    // `10` and `2` of `DECIMAL(10, 2)`.
+    static fn numbers(_ type: String) -> Int[] {
+        let parts = type.split("(")
+        if parts.count < 2 {
+            return []
+        }
+
+        return parts[1].split(")")[0].split(",").compactMap { try? Int.parse($0.toString().trimmed()) }
+    }
+}

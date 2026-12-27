@@ -1,0 +1,127 @@
+module Db
+
+import Sable.Text
+
+// The entities of a schema: what each has, and how they are related.
+struct EntityOutlines {
+    var all: EntityOutline[] = []
+
+    init(_ schema: DatabaseSchema) {
+        var types: String[] = []
+        for table in schema.tables {
+            all.append(EntityOutline(table, type: EntityNames.free(EntityNames.type(table.name), &types)))
+        }
+
+        // The one beside a row first, as its name is after a column of its own.
+        for i in 0..<all.count {
+            for key in all[i].table.foreignKeys {
+                relateOne(i, key)
+            }
+        }
+
+        for i in 0..<all.count {
+            for key in all[i].table.foreignKeys {
+                relateOthers(i, key)
+            }
+        }
+
+        for i in 0..<all.count {
+            relateThrough(i)
+        }
+    }
+
+    // The entity the key leads to, if it is that one's key, and both have it of
+    // the same types: no relationship can say another.
+    fn target(_ i: Int, _ key: ForeignKeySchema) -> Int? {
+        guard let j = all.firstIndex(where: { $0.table.name == key.table && $0.table.schema == key.schema }) else {
+            return none
+        }
+
+        if all[i].keys.isEmpty || all[j].keys.isEmpty || all[j].keys.count != key.columns.count {
+            return none
+        }
+
+        for k in 0..<key.columns.count {
+            guard let own = all[i].place(key.columns[k]), let other = all[j].place(key.references[k]) else {
+                return none
+            }
+
+            if !all[j].keys.contains(key.references[k]) || all[i].types[own] != all[j].types[other] {
+                return none
+            }
+        }
+
+        return j
+    }
+
+    // The key's columns, in the order the other's key has them.
+    fn ordered(_ key: ForeignKeySchema, as keys: String[]) -> String[] => keys.map { name in key.columns[key.references.firstIndex(of: name)!] }
+
+    mutating fn relateOne(_ i: Int, _ key: ForeignKeySchema) {
+        guard let j = target(i, key) else {
+            return
+        }
+
+        let columns = ordered(key, as: all[j].keys)
+        let arguments = all[i].arguments(columns)
+        let isOptional = columns.contains { name in all[i].table.column(name)!.isOptional && !all[i].keys.contains(name) }
+        all[i].relate("belongsTo(\(arguments))", EntityOutlines.name(columns, all[j].type), all[j].type + (isOptional ? "?" : ""))
+    }
+
+    mutating fn relateOthers(_ i: Int, _ key: ForeignKeySchema) {
+        guard let j = target(i, key) else {
+            return
+        }
+
+        let columns = ordered(key, as: all[j].keys)
+        let arguments = all[i].arguments(columns)
+        let one = EntityOutlines.name(columns, all[j].type)
+
+        // Of two keys to the same table, whose it is.
+        let isOnly = all[i].table.foreignKeys.filter { $0.table == key.table && $0.schema == key.schema }.count == 1
+        let whose = isOnly ? "" : "Of\(EntityNames.capitalized(one))"
+        let own = EntityNames.uncapitalized(all[i].type)
+        let isOne = EntityOutlines.same(columns, all[i].keys) || all[i].table.uniques.contains { EntityOutlines.same(columns, $0.columns) }
+        if isOne {
+            all[j].relate("hasOne(\(arguments))", own + whose, "\(all[i].type)?")
+        } else {
+            all[j].relate("hasMany(\(arguments))", EntityNames.plural(own) + whose, "Many<\(all[i].type)>")
+        }
+    }
+
+    // A table that is two keys and nothing else is between two others.
+    mutating fn relateThrough(_ i: Int) {
+        let keys = all[i].table.foreignKeys
+        if keys.count != 2 || all[i].table.columns.count != keys[0].columns.count + keys[1].columns.count || all[i].keys.count != all[i].table.columns.count {
+            return
+        }
+
+        guard let first = target(i, keys[0]), let second = target(i, keys[1]) else {
+            return
+        }
+
+        if first == second {
+            return
+        }
+
+        let one = all[i].arguments(ordered(keys[0], as: all[first].keys))
+        let other = all[i].arguments(ordered(keys[1], as: all[second].keys))
+        let between = all[i].type
+        all[first].relate("hasMany(through: \(between).self, \(one), \(other))", EntityNames.plural(EntityNames.uncapitalized(all[second].type)), "Many<\(all[second].type)>")
+        all[second].relate("hasMany(through: \(between).self, \(other), \(one))", EntityNames.plural(EntityNames.uncapitalized(all[first].type)), "Many<\(all[first].type)>")
+    }
+
+    static fn same(_ a: String[], _ b: String[]) -> Bool => a.count == b.count && a.allSatisfy { b.contains($0) }
+
+    // `customer` of `customer_id`, or else after the entity it leads to.
+    static fn name(_ columns: String[], _ type: String) -> String {
+        let column = EntityNames.joined(columns[0])
+        for ending in ["Id", "ID"] {
+            if columns.count == 1 && column.hasSuffix(ending) && column.count > 2 {
+                return EntityNames.without(column, 2)
+            }
+        }
+
+        return EntityNames.uncapitalized(type)
+    }
+}

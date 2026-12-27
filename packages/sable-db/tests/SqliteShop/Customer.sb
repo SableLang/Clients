@@ -1,0 +1,38 @@
+module SqliteShop
+
+import Db
+import Sable.Math
+import Sable.Serialize
+
+@entity(table: "customers")
+@derive(Serializable, Equatable, Debug)
+public struct Customer {
+    @key(.OnInsert)
+    public var id: Int
+
+    @column(length: 40)
+    public var fullName: String
+
+    public var email: String?
+
+    @column(precision: 10, scale: 2)
+    public var credit: Decimal
+
+    @hasMany("customerId")
+    public var ordersOfCustomer: Many<Order> => inQuery()
+
+    @hasMany("payerId")
+    public var ordersOfPayer: Many<Order> => inQuery()
+
+    public init(
+        id: Int,
+        fullName: String,
+        email: String?,
+        credit: Decimal
+    ) {
+        self.id = id
+        self.fullName = fullName
+        self.email = email
+        self.credit = credit
+    }
+}

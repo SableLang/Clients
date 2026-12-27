@@ -1,0 +1,40 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "order_lines")
+@derive(Serializable, Equatable, Debug)
+public struct OrderLine {
+    @key
+    public var place: I16
+
+    @key
+    public var orderId: I32
+
+    public var weight: F32?
+
+    public var share: F64?
+
+    public var part: U8[]?
+
+    @belongsTo("orderId")
+    public var order: Order => inQuery()
+
+    @hasMany("linePlace", "lineOrder")
+    public var parcels: Many<Parcel> => inQuery()
+
+    public init(
+        place: I16,
+        orderId: I32,
+        weight: F32?,
+        share: F64?,
+        part: U8[]?
+    ) {
+        self.place = place
+        self.orderId = orderId
+        self.weight = weight
+        self.share = share
+        self.part = part
+    }
+}

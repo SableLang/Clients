@@ -52,6 +52,10 @@ public protocol SqlDialect: Sendable {
     /// Writes which rows to give: `LIMIT` and `OFFSET`, by default.
     fn writePage(limit: Int?, offset: Int, to writer: inout SqlWriter) throws
 
+    /// The tables the connection's database has, those of its own schema or of
+    /// the ones named: for `DatabaseSchema.read`. An error, by default.
+    fn tables(of connection: Connection, in schemas: String[]) async throws -> TableSchema[]
+
     /// What after an order puts its NULLs first, or last.
     fn nulls(first: Bool) -> String
 }
@@ -87,6 +91,10 @@ extension SqlDialect {
 
     public fn writeReturning(_ columns: String[], to writer: inout SqlWriter) throws {
         try writer.append(" RETURNING ", columns.map { quoted($0) }.joined(separator: ", "))
+    }
+
+    public async fn tables(of connection: Connection, in _schemas: String[]) throws -> TableSchema[] {
+        throw DataError(.Usage, "the dialect of the driver '\(connection.driverName)' does not know how to read a schema")
     }
 
     public fn nulls(first: Bool) -> String => first ? " NULLS FIRST" : " NULLS LAST"

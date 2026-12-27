@@ -1,0 +1,46 @@
+module PostgresShop
+
+import Db
+import Sable.Math
+import Sable.Serialize
+import Sable.Time
+
+@entity(table: "parcels")
+@derive(Serializable, Equatable, Debug)
+public struct Parcel {
+    @key(.OnInsert)
+    public var id: UUID
+
+    public var linePlace: I16?
+
+    public var lineOrder: I32?
+
+    public var sent: LocalDateTime?
+
+    public var at: TimeOfDay?
+
+    public var took: Duration?
+
+    public var amount: Decimal?
+
+    @belongsTo("linePlace", "lineOrder")
+    public var orderLine: OrderLine? => inQuery()
+
+    public init(
+        id: UUID,
+        linePlace: I16?,
+        lineOrder: I32?,
+        sent: LocalDateTime?,
+        at: TimeOfDay?,
+        took: Duration?,
+        amount: Decimal?
+    ) {
+        self.id = id
+        self.linePlace = linePlace
+        self.lineOrder = lineOrder
+        self.sent = sent
+        self.at = at
+        self.took = took
+        self.amount = amount
+    }
+}

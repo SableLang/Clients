@@ -1,5 +1,7 @@
 module Db
 
+import Sable.Serialize
+
 /// What a column holds, whichever database it is in: each has a type of its
 /// own for it.
 ///
@@ -8,8 +10,8 @@ module Db
 ///
 /// assert(ColumnType.Text(length: 40) != .Text(length: none))
 /// ```
-@derive(Equatable, Debug)
-public union ColumnType {
+@derive(Serializable, Equatable, Debug)
+public union ColumnType: Sendable {
     Boolean
 
     /// A whole number of so many bits, with a sign.

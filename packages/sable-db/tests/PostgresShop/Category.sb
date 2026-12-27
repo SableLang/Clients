@@ -1,0 +1,27 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "categories")
+@derive(Serializable, Equatable, Debug)
+public struct Category {
+    @key
+    public var id: I32
+
+    public var parentId: I32?
+
+    @belongsTo("parentId")
+    public var parent: Category? => inQuery()
+
+    @hasMany("parentId")
+    public var categories: Many<Category> => inQuery()
+
+    public init(
+        id: I32,
+        parentId: I32?
+    ) {
+        self.id = id
+        self.parentId = parentId
+    }
+}

@@ -1,0 +1,27 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "categories")
+@derive(Serializable, Equatable, Debug)
+public struct Category {
+    @key(.OnInsert)
+    public var id: Int
+
+    public var parentId: Int?
+
+    @belongsTo("parentId")
+    public var parent: Category? => inQuery()
+
+    @hasMany("parentId")
+    public var categories: Many<Category> => inQuery()
+
+    public init(
+        id: Int,
+        parentId: Int?
+    ) {
+        self.id = id
+        self.parentId = parentId
+    }
+}

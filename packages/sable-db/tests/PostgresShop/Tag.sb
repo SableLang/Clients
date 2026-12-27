@@ -1,0 +1,27 @@
+module PostgresShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "tags")
+@derive(Serializable, Equatable, Debug)
+public struct Tag {
+    @key
+    public var id: I32
+
+    public var name: String
+
+    @hasMany("tagId")
+    public var orderTags: Many<OrderTag> => inQuery()
+
+    @hasMany(through: OrderTag.self, "tagId", "orderId")
+    public var orders: Many<Order> => inQuery()
+
+    public init(
+        id: I32,
+        name: String
+    ) {
+        self.id = id
+        self.name = name
+    }
+}

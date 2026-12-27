@@ -1,0 +1,36 @@
+module Db
+
+import Sable.Serialize
+
+/// Columns that have the key of a row in a table, of the same one or another.
+@derive(Serializable, Equatable, Debug)
+public struct ForeignKeySchema: Sendable {
+    /// The constraint's name. None on SQLite, which does not tell it.
+    public var name: String?
+
+    public var columns: String[]
+
+    /// The table they lead to, and its schema: none for the one read by
+    /// default.
+    public var table: String
+    public var schema: String?
+
+    /// The columns there, one for each of these.
+    public var references: String[]
+
+    public var onDelete: ForeignKeyAction = .NoAction
+    public var onUpdate: ForeignKeyAction = .NoAction
+
+    public init(
+        name: String? = none, columns: String[], table: String, schema: String? = none, references: String[], onDelete: ForeignKeyAction = .NoAction,
+        onUpdate: ForeignKeyAction = .NoAction
+    ) {
+        self.name = name
+        self.columns = columns
+        self.table = table
+        self.schema = schema
+        self.references = references
+        self.onDelete = onDelete
+        self.onUpdate = onUpdate
+    }
+}

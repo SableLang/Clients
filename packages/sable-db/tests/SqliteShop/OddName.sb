@@ -1,0 +1,47 @@
+module SqliteShop
+
+import Db
+import Sable.Serialize
+
+@entity(table: "Odd \"Names")
+@derive(Serializable, Equatable, Debug)
+public struct OddName {
+    @key(.OnInsert)
+    @column(name: "in")
+    public var inValue: Int
+
+    @column(name: "a_b_c")
+    public var aBC: Int?
+
+    @column(name: "Full Name")
+    public var fullName: String?
+
+    @column(name: "2fa")
+    public var value2fa: Bool?
+
+    @column(name: "line_2")
+    public var line2: Int?
+
+    public var columns: Int?
+
+    /// The database does not say what it holds.
+    public var anything: String?
+
+    public init(
+        inValue: Int,
+        aBC: Int?,
+        fullName: String?,
+        value2fa: Bool?,
+        line2: Int?,
+        columns: Int?,
+        anything: String?
+    ) {
+        self.inValue = inValue
+        self.aBC = aBC
+        self.fullName = fullName
+        self.value2fa = value2fa
+        self.line2 = line2
+        self.columns = columns
+        self.anything = anything
+    }
+}

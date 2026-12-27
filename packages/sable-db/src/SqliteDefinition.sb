@@ -1,0 +1,201 @@
+module Db
+
+import Sable.Text
+
+// What SQLite tells only by the statement that made a table or an index, which
+// it keeps as it was written: checks, what a column is computed by, and what an
+// index is of where that is no column.
+struct SqliteDefinition {
+    let text: U8[]
+    let tokens: SqlToken[]
+
+    init(_ sql: String) {
+        text = sql.utf8Bytes()
+        tokens = SqliteDefinition.read(text)
+    }
+
+    // ---- What there is -------------------------------------------------------
+
+    // The conditions of a table, with their names.
+    var checks: CheckSchema[] {
+        get {
+            var all: CheckSchema[] = []
+            for i in 0..<tokens.count {
+                if tokens[i].word == "CHECK" && tokens[i].depth == 1 && i + 1 < tokens.count && tokens[i + 1].word == "(" {
+                    let isNamed = i >= 2 && tokens[i - 2].word == "CONSTRAINT"
+                    all.append(CheckSchema(name: isNamed ? tokens[i - 1].name : none, condition: inside(i + 1)))
+                }
+            }
+
+            return all
+        }
+    }
+
+    // What the column is computed by: `AS (…)` in its part of the table.
+    fn computed(_ column: String) -> String? {
+        for part in parts {
+            if tokens[part.lowerBound].name != column {
+                continue
+            }
+
+            for i in part {
+                if tokens[i].word == "AS" && tokens[i].depth == 1 && i + 1 < part.upperBound {
+                    return inside(i + 1)
+                }
+            }
+        }
+
+        return none
+    }
+
+    var isCountedOnce: Bool => tokens.contains { $0.word == "AUTOINCREMENT" && $0.depth == 1 }
+
+    // What the index is of, each without its direction.
+    var terms: String[] {
+        get {
+            return parts.map { part in
+                var last = part.upperBound - 1
+                if last > part.lowerBound && (tokens[last].word == "ASC" || tokens[last].word == "DESC") {
+                    last -= 1
+                }
+
+                return slice(tokens[part.lowerBound].start, tokens[last].end)
+            }
+        }
+    }
+
+    // The rows a partial index is of.
+    var condition: String? {
+        get {
+            for i in 0..<(tokens.count - 1) {
+                if tokens[i].word == "WHERE" && tokens[i].depth == 0 {
+                    return slice(tokens[i + 1].start, tokens[tokens.count - 1].end)
+                }
+            }
+
+            return none
+        }
+    }
+
+    // ---- The text ------------------------------------------------------------
+
+    // The tokens of each part of the first parentheses, which commas part.
+    var parts: Range<Int>[] {
+        get {
+            var all: Range<Int>[] = []
+            guard let open = tokens.firstIndex(where: { $0.word == "(" }) else {
+                return all
+            }
+
+            var start = open + 1
+            for i in start..<tokens.count {
+                let isEnd = tokens[i].word == ")" && tokens[i].depth == 0
+                if isEnd || tokens[i].word == "," && tokens[i].depth == 1 {
+                    if i > start {
+                        all.append(start..<i)
+                    }
+
+                    start = i + 1
+                }
+
+                if isEnd {
+                    return all
+                }
+            }
+
+            return all
+        }
+    }
+
+    // What is between the parenthesis and the one that closes it.
+    fn inside(_ open: Int) -> String {
+        for i in (open + 1)..<tokens.count {
+            if tokens[i].word == ")" && tokens[i].depth == tokens[open].depth {
+                return slice(tokens[open].end, tokens[i].start)
+            }
+        }
+
+        return ""
+    }
+
+    fn slice(_ start: Int, _ end: Int) -> String => String.fromUtf8Lossy(text[start..<end]).trimmed()
+
+    static fn isLetter(_ byte: U8) -> Bool {
+        return byte >= 0x80 || byte == 0x5F || byte == 0x24 || byte >= 0x30 && byte <= 0x39 || (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A
+    }
+
+    static fn read(_ text: U8[]) -> SqlToken[] {
+        var tokens: SqlToken[] = []
+        var depth = 0
+        var i = 0
+        while i < text.count {
+            let byte = text[i]
+            let next = i + 1 < text.count ? text[i + 1] : 0
+            let start = i
+            if byte <= 0x20 {
+                i += 1
+                continue
+            }
+
+            // `-- …` to the line's end, and `/* … */`.
+            if byte == 0x2D && next == 0x2D {
+                while i < text.count && text[i] != 0x0A {
+                    i += 1
+                }
+
+                continue
+            }
+
+            if byte == 0x2F && next == 0x2A {
+                i += 2
+                while i < text.count && !(text[i - 1] == 0x2A && text[i] == 0x2F && i > start + 2) {
+                    i += 1
+                }
+
+                i += 1
+                continue
+            }
+
+            // "…", `…`, […] and '…', where a quote of its own is doubled.
+            if byte == 0x22 || byte == 0x60 || byte == 0x5B || byte == 0x27 {
+                let end: U8 = byte == 0x5B ? 0x5D : byte
+                var name: U8[] = []
+                i += 1
+                while i < text.count {
+                    if text[i] == end {
+                        if byte == 0x5B || i + 1 >= text.count || text[i + 1] != end {
+                            break
+                        }
+
+                        i += 1
+                    }
+
+                    name.append(text[i])
+                    i += 1
+                }
+
+                i = i < text.count ? i + 1 : i
+                // SQLite takes a text in single quotes for a name, too.
+                tokens.append(SqlToken(start: start, end: i, word: "", name: .fromUtf8Lossy(name), depth: depth))
+                continue
+            }
+
+            if isLetter(byte) {
+                while i < text.count && isLetter(text[i]) {
+                    i += 1
+                }
+
+                let word = String.fromUtf8Lossy(text[start..<i])
+                tokens.append(SqlToken(start: start, end: i, word: word.uppercased(), name: word, depth: depth))
+                continue
+            }
+
+            i += 1
+            depth -= byte == 0x29 ? 1 : 0
+            tokens.append(SqlToken(start: start, end: i, word: .fromUtf8Lossy(text[start..<i]), name: none, depth: depth))
+            depth += byte == 0x28 ? 1 : 0
+        }
+
+        return tokens
+    }
+}

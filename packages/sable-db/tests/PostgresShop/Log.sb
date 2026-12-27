@@ -1,0 +1,3 @@
+module PostgresShop
+
+// The table 'logs' has no key, which an entity needs, so there is none for it.

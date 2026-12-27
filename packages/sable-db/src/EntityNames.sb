@@ -1,0 +1,135 @@
+module Db
+
+import Sable.Text
+
+// What Sable's names of a database's tables and columns are.
+struct EntityNames {
+    // Those that are no names in Sable, and what every entity has already.
+    static let reserved: String[] = [
+        "abstract", "actor", "alias", "any", "as", "async", "await", "borrowing", "break", "case", "catch", "class", "columnValues", "const",
+        "consuming", "continue", "default", "defer", "deinit", "do", "else", "encode", "entityModel", "enum", "extension", "fallthrough", "false",
+        "final", "fn", "for", "guard", "handler", "if", "import", "in", "inQuery", "init", "inout", "internal", "is", "lazy", "let", "match",
+        "module", "move", "mutating", "none", "nonisolated", "nonmutating", "open", "operator", "out", "override", "package", "postfix", "prefix",
+        "private", "protocol", "public", "ref", "region", "repeat", "required", "rethrows", "return", "sealed", "self", "some", "static", "struct",
+        "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "union", "unowned", "unsafe", "using", "var", "weak",
+        "where", "while", "yield",
+    ]
+
+    // The types an entity's file uses.
+    static let types: String[] = [
+        "Any", "Bool", "Date", "Debug", "Decimal", "Duration", "Entity", "Equatable", "F32", "F64", "I16", "I32", "Int", "LocalDateTime", "Many",
+        "Self", "Serializable", "String", "TimeOfDay", "U8", "UUID", "UtcDateTime",
+    ]
+
+    // `customers` as `Customer`, and `order_lines` as `OrderLine`.
+    static fn type(_ table: String) -> String {
+        let name = capitalized(singular(joined(table)))
+        return types.contains(name) ? "\(name)Row" : name
+    }
+
+    // `full_name` as `fullName`.
+    static fn field(_ column: String) -> String {
+        let name = joined(column)
+        return reserved.contains(name) ? "\(name)Value" : name
+    }
+
+    // Whether @entity makes the column's name of the field's by itself: it puts
+    // `_` before a capital, and small letters for it.
+    static fn isMadeOf(_ field: String, _ column: String) -> Bool {
+        if field != joined(column) || !column.toArray().allSatisfy({ $0 == '_' || $0 >= 'a' && $0 <= 'z' || $0 >= '0' && $0 <= '9' }) {
+            return false
+        }
+
+        let words = column.split("_").map { $0.toString().toArray() }
+        for i in 0..<words.count {
+            // Of two capitals in a row it may take the first for no word.
+            if words[i].isEmpty || words[i][0] <= '9' || i > 0 && i + 1 < words.count && words[i].count == 1 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The words as one, each but the first with a capital.
+    static fn joined(_ name: String) -> String {
+        var all = ""
+        var word = ""
+        for char in name.toArray() {
+            if char.isLetter || char.isDigit {
+                word += "\(char)"
+            } else {
+                all += all.isEmpty ? uncapitalized(word) : capitalized(word)
+                word = ""
+            }
+        }
+
+        all += all.isEmpty ? uncapitalized(word) : capitalized(word)
+        guard let first = all.toArray().first else {
+            return "value"
+        }
+
+        return first.isDigit ? "value\(all)" : all
+    }
+
+    static fn capitalized(_ word: String) -> String {
+        guard let first = word.toArray().first else {
+            return ""
+        }
+
+        return "\(first)".uppercased() + rest(word)
+    }
+
+    // `Name` as `name`, and `ID` as `id`.
+    static fn uncapitalized(_ word: String) -> String {
+        guard let first = word.toArray().first else {
+            return ""
+        }
+
+        return word == word.uppercased() ? word.lowercased() : "\(first)".lowercased() + rest(word)
+    }
+
+    static fn rest(_ word: String) -> String => word.toArray().dropFirst(1).map { "\($0)" }.joined(separator: "")
+
+    // By the endings English has mostly. What it gets wrong is a name still.
+    static fn singular(_ word: String) -> String {
+        for (ending, one) in [("ies", "y"), ("sses", "ss"), ("uses", "us"), ("xes", "x"), ("ches", "ch"), ("shes", "sh")] {
+            if word.hasSuffix(ending) && word.count > ending.count + 1 {
+                return without(word, ending.count) + one
+            }
+        }
+
+        let isMany = word.hasSuffix("s") && !word.hasSuffix("ss") && !word.hasSuffix("us") && !word.hasSuffix("is") && word.count > 2
+        return isMany ? without(word, 1) : word
+    }
+
+    static fn plural(_ word: String) -> String {
+        if singular(word) != word {
+            return word
+        }
+
+        if word.hasSuffix("y") {
+            return without(word, 1) + "ies"
+        }
+
+        return word + (word.hasSuffix("s") || word.hasSuffix("x") || word.hasSuffix("ch") || word.hasSuffix("sh") ? "es" : "s")
+    }
+
+    static fn without(_ word: String, _ count: Int) -> String {
+        let chars = word.toArray()
+        return chars.prefix(chars.count - count).map { "\($0)" }.joined(separator: "")
+    }
+
+    // The first of `name`, `name2`, `name3` that is not taken, which it is then.
+    static fn free(_ name: String, _ taken: inout String[]) -> String {
+        var one = name
+        var number = 2
+        while taken.contains(one.lowercased()) {
+            one = "\(name)\(number)"
+            number += 1
+        }
+
+        taken.append(one.lowercased())
+        return one
+    }
+}

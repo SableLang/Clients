@@ -1,0 +1,19 @@
+module Db
+
+import Sable.Serialize
+
+/// Columns whose values no two rows share: a table's primary key, or a
+/// `UNIQUE` constraint.
+@derive(Serializable, Equatable, Debug)
+public struct KeySchema: Sendable {
+    /// The constraint's name. None on SQLite, which does not tell it.
+    public var name: String?
+
+    /// In the key's order, which need not be the table's.
+    public var columns: String[]
+
+    public init(name: String? = none, columns: String[]) {
+        self.name = name
+        self.columns = columns
+    }
+}
