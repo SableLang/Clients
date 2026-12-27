@@ -54,10 +54,24 @@ struct Condition<T: Entity>: FromExpression {
 
 The text is not made for each database while compiling. That would fix the
 databases when a program is built, and leave a package no way to add one. Making
-it costs little: with SQLite in memory a row read by its key takes 12.7 µs, and
-10.5 µs where the same SQL is given to `Sable.Data`; 1,000 rows take the same
-either way (`sable bench -p sable-db --counters`, an Apple silicon Mac, one
-run). EF Core has not been compared yet.
+it costs little next to running it. The same two reads of a table in SQLite's
+memory, one row by its key and 1,000 rows:
+
+| | One row | 1,000 rows |
+|---|---|---|
+| `Sable.Data`, the SQL given | 10.4 µs | 649 µs |
+| this query layer | 11.8 µs | 645 µs |
+| ADO.NET (`Microsoft.Data.Sqlite`), the SQL given | 2.9 µs | 393 µs |
+| EF Core 11.0.1, a compiled query, not tracked | 5.4 µs | 561 µs |
+
+EF Core is about twice as fast for one row. The difference is below this layer:
+it adds 1 to 2 µs to its driver, EF Core's compiled query 2.5 µs to its own,
+and `sable-sqlite` through `Sable.Data` takes 10 µs where ADO.NET takes 3.
+
+These are medians on an Apple silicon Mac busy with other work, the quieter of
+runs that differed by up to twice, so only the large differences mean anything.
+Sable's are `sable bench -p sable-db --counters`; EF Core's program is in
+[#33](https://github.com/SableLang/Clients/issues/33).
 
 A dialect says how a name is quoted, a placeholder written, two values compared
 where either may be NULL, and a function called. One feature a database lacks
