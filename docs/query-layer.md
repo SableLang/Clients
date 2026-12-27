@@ -59,17 +59,21 @@ memory, one row by its key and 1,000 rows:
 
 | | One row | 1,000 rows |
 |---|---|---|
-| `Sable.Data`, the SQL given | 10.4 µs | 649 µs |
-| this query layer | 11.8 µs | 645 µs |
-| ADO.NET (`Microsoft.Data.Sqlite`), the SQL given | 2.9 µs | 393 µs |
-| EF Core 11.0.1, a compiled query, not tracked | 5.4 µs | 561 µs |
+| `Sable.Data`, the SQL given | 2.4 µs | 510 µs |
+| this query layer | 3.3 µs | 385 µs |
+| ADO.NET (`Microsoft.Data.Sqlite`), the SQL given | 2.9 µs | 390 µs |
+| EF Core 11.0.1, a compiled query, not tracked | 5.5 µs | 530 µs |
 
-EF Core is about twice as fast for one row. The difference is below this layer:
-it adds 1 to 2 µs to its driver, EF Core's compiled query 2.5 µs to its own,
-and `sable-sqlite` through `Sable.Data` takes 10 µs where ADO.NET takes 3.
+One row is for the most part the way to SQLite and back, so `sable-sqlite`
+runs a query that was quick the last time where it is asked for, and not on
+another thread. Making the text is 0.8 µs of this layer's 3.3 µs. Of 1,000 rows,
+this layer decodes with a decoder that knows its columns' order; what is left
+is largely what `Sable.Data` does for each row
+([Rikarin/Sable#6513](https://github.com/Rikarin/Sable/issues/6513)).
 
-These are medians on an Apple silicon Mac busy with other work, the quieter of
-runs that differed by up to twice, so only the large differences mean anything.
+These are medians on an Apple silicon Mac busy with other work, of runs that
+alternated. This layer and ADO.NET are level for 1,000 rows: the difference is
+less than that between two runs.
 Sable's are `sable bench -p sable-db --counters`; EF Core's program is in
 [#33](https://github.com/SableLang/Clients/issues/33).
 

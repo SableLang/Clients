@@ -61,7 +61,6 @@ public struct GroupedQuery<K, T: Entity & Serializable> {
         var plan = self.plan
         plan.join(choice.joins)
         plan.columns = choice.parts
-        plan.isNested = choice.isNested
         return Selection(plan)
     }
 }

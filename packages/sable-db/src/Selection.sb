@@ -80,7 +80,6 @@ public struct Selection<R: Serializable>: PlannedQuery {
             .Text("SELECT * FROM ("), .Query(self.plan), .Text(") "), .Name("t"), .Text(word), .Text("SELECT * FROM ("), .Query(other.plan),
             .Text(") "), .Name("t"),
         ]
-        plan.isNested = self.plan.isNested || other.plan.isNested
         return Selection(plan)
     }
 
@@ -112,12 +111,7 @@ public struct Selection<R: Serializable>: PlannedQuery {
 
     /// All of its rows.
     public async fn all<C: QueryRunner>(on runner: C) throws -> R[] {
-        let statement = try statement(for: runner.driverName)
-        if plan.isNested {
-            return try await runner.query(NestedRow<R>.self, statement).map { $0.value }
-        }
-
-        return try await runner.query(R.self, statement)
+        return try await runner.allRows(R.self, of: try statement(for: runner.driverName))
     }
 
     /// Its first row, or none.
@@ -145,7 +139,6 @@ public struct Selection<R: Serializable>: PlannedQuery {
     /// Its rows as they come, for more than fit in memory. The connection is
     /// the stream's until it is read to its end or closed.
     public async fn stream(on connection: Connection) throws -> SelectedRows<R> {
-        let rows = try await connection.query(try statement(for: connection.driverName))
-        return SelectedRows(rows: rows, isNested: plan.isNested)
+        return SelectedRows(rows: try await connection.query(try statement(for: connection.driverName)))
     }
 }

@@ -7,7 +7,11 @@ import Sable.Interop
 ///
 /// SQLite works in the calling thread and waits for the disk and for other
 /// connections' locks there, so all it does is run on threads kept for what
-/// blocks (`Task.blocking`): other tasks go on meanwhile.
+/// blocks (`Task.blocking`): other tasks go on meanwhile. Only a query that was
+/// quick the last time is run where it is asked for, as going to a thread and
+/// back would take longer than it does. It goes to one after all, from its
+/// beginning, where it meets a lock or is not done in 2 milliseconds. A single
+/// read of a slow disk is not cut short there.
 ///
 /// ```sable
 /// import Sable.Data
@@ -41,7 +45,7 @@ public final class SqliteConnection: DriverConnection {
     /// Runs the SQL: one statement, or several where they take no parameters,
     /// of which the last one's rows are given.
     ///
-    /// Rows are read ahead a few hundred at a time. What fails after some of
+    /// Rows are read ahead a thousand at a time. What fails after some of
     /// them were read is thrown once those are taken.
     public async fn execute(_ statement: Statement) throws -> any DriverResult {
         return try await start(sql: statement.sql, cache.take(statement.sql), statement.parameters)
@@ -64,7 +68,23 @@ public final class SqliteConnection: DriverConnection {
     async fn start(sql: String?, _ kept: CompiledStatement?, _ parameters: Parameter[]) throws -> SqliteResult {
         try checkTransaction()
         let database = self.database
-        let started = try await database.run { try StartedStatement.start(database, sql ?? "", kept, parameters) }
+        if let kept, kept.isQuick {
+            let started = try database.runHere { () throws(DataError) in try StartedStatement.start(database, "", kept, parameters) }
+            if let started {
+                return SqliteResult(self, started, keptFor: sql)
+            }
+
+            // What it had read is read again.
+            _ = kept.reset()
+        }
+
+        let started = try await database.run {
+            let begun = SqliteDatabase.now()
+            let started = try StartedStatement.start(database, sql ?? "", kept, parameters)
+            started.statement?.firstTime.store(SqliteDatabase.now() - begun)
+            return started
+        }
+
         return SqliteResult(self, started, keptFor: started.isWhole ? sql : none)
     }
 

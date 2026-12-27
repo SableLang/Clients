@@ -1,0 +1,55 @@
+module StatementsBench
+
+import Sable.Data
+import Sable.Testing
+import Sqlite
+
+// What a statement costs, layer by layer, on a table in memory: `hop` is a
+// turn on a thread for what blocks and back, `driver` this package alone, and
+// `connection` with Sable.Data on top, to rows.
+
+let byKey = "SELECT id, customer_id, total, note FROM orders WHERE id = ?1"
+let all = "SELECT id, customer_id, total, note FROM orders WHERE total >= ?1 ORDER BY id"
+
+async fn fill(_ connection: Connection) throws {
+    _ = try await connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, total INT NOT NULL, note TEXT NOT NULL)")
+    _ = try await connection.execute(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO orders SELECT i, i % 7, i * 10, 'note ' || i FROM n"
+    )
+}
+
+async fn open() throws -> (SqliteConnection, Connection) {
+    let link = try await SqliteDriver.connect(SqliteSettings(path: ":memory:"))
+    let connection = Connection(link, driverName: "sqlite")
+    try await fill(connection)
+    return (link, connection)
+}
+
+@bench
+async fn hop(_ b: Bencher) {
+    await b.iterateAsync { await Task.blocking { 1 } }
+}
+
+@bench
+async fn driverSelectOne(_ b: Bencher) {
+    let (link, _) = try! await open()
+    await b.iterateAsync { try! await link.execute(Statement("SELECT 1")) }
+}
+
+@bench
+async fn driverOneRow(_ b: Bencher) {
+    let (link, _) = try! await open()
+    await b.iterateAsync { try! await link.execute(Statement(byKey, [.Int(500)])) }
+}
+
+@bench
+async fn connectionOneRow(_ b: Bencher) {
+    let (_, connection) = try! await open()
+    await b.iterateAsync { try! await (try! await connection.query(byKey, [.Int(500)])).all() }
+}
+
+@bench
+async fn connectionManyRows(_ b: Bencher) {
+    let (_, connection) = try! await open()
+    await b.iterateAsync { try! await (try! await connection.query(all, [.Int(0)])).all() }
+}

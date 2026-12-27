@@ -12,9 +12,6 @@ struct SqlTranslator {
     // from the outermost in.
     var joins: JoinedTable[][] = [[]]
 
-    // Whether a chosen column has a path for a name.
-    var isNested: Bool = false
-
     const init(_ scopes: QueryScope[]) {
         self.scopes = scopes
     }
@@ -598,7 +595,6 @@ struct SqlTranslator {
 
     mutating const fn choose(_ node: ExpressionNode, as path: String = "") throws(ExpressionError) {
         if case .Made(_, let labels, let values) = node.kind {
-            isNested = isNested || !path.isEmpty
             for i in 0..<values.count {
                 if labels[i] == "_" || labels[i].isEmpty {
                     throw ExpressionError("a result's values need the names of its fields", at: values[i])
@@ -612,14 +608,12 @@ struct SqlTranslator {
 
         if isRow(node) {
             let row = try row(node)
-            isNested = true
             chooseAll(row, below: "", as: path)
             return
         }
 
         if let (of, entity, field) = field(node), entity.entityModel().column(field) == none, entity.entityModel().hasColumns(below: field) {
             let row = try row(of)
-            isNested = true
             chooseAll(row, below: "\(field).", as: path)
             return
         }
@@ -653,8 +647,6 @@ struct SqlTranslator {
                 text(" AS ")
                 parts.append(.Name(name))
             }
-
-            isNested = isNested || field.contains(".")
         }
     }
 }

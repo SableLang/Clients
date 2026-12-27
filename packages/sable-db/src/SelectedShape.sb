@@ -1,0 +1,96 @@
+module Db
+
+// The columns of a query's rows that a struct is made of, by the names its
+// fields have: all of them, or for a struct in the field `home` those named
+// `home.street` and so on, as `street`. One for all the rows.
+final class SelectedShape {
+    // The fields' names, and the column each is.
+    let names: String[]
+    let columns: Int[]
+
+    // Where the struct is: empty for the row, or `home`.
+    let path: String
+
+    // How many columns the rows have.
+    let width: Int
+
+    // The one after that found last. A struct's fields are asked for in their
+    // order, which is the columns' too, so the first look finds it.
+    var next: Int = 0
+
+    // Those of the structs in this one, by their fields, made when asked for.
+    var inner: (field: String, shape: SelectedShape)[] = []
+
+    init(_ names: String[], _ columns: Int[], path: String, width: Int) {
+        self.names = names
+        self.columns = columns
+        self.path = path
+        self.width = width
+    }
+
+    convenience init(_ names: String[]) {
+        var columns: Int[] = []
+        for i in 0..<names.count {
+            columns.append(i)
+        }
+
+        self.init(names, columns, path: "", width: names.count)
+    }
+
+    // The column of the field, if it is one.
+    fn column(of field: String) -> Int? {
+        if next < names.count && names[next] == field {
+            next += 1
+            return columns[next - 1]
+        }
+
+        // The next row begins again.
+        if let first = names.first, first == field {
+            next = 1
+            return columns[0]
+        }
+
+        guard let i = names.firstIndex(of: field) else {
+            return none
+        }
+
+        next = i + 1
+        return columns[i]
+    }
+
+    // The struct in the field, of no columns where none are named so.
+    fn structure(in field: String) -> SelectedShape {
+        if let known = inner.first(where: { $0.field == field }) {
+            return known.shape
+        }
+
+        let start = "\(field)."
+        var names: String[] = []
+        var columns: Int[] = []
+        for i in 0..<self.names.count {
+            if self.names[i].hasPrefix(start) {
+                names.append(self.names[i].dropFirst(start.count).toString())
+                columns.append(self.columns[i])
+            }
+        }
+
+        let made = SelectedShape(names, columns, path: path.isEmpty ? field : "\(path).\(field)", width: width)
+        inner.append((field, made))
+        return made
+    }
+
+    // Without the fields, for what takes the rest.
+    fn excluding(_ fields: String[]) -> SelectedShape {
+        var names: String[] = []
+        var columns: Int[] = []
+        for i in 0..<self.names.count {
+            let isLeft = !fields.contains { self.names[i] == $0 || self.names[i].hasPrefix("\($0).") }
+            if isLeft {
+                names.append(self.names[i])
+                columns.append(self.columns[i])
+            }
+        }
+
+        return SelectedShape(names, columns, path: path, width: width)
+    }
+}

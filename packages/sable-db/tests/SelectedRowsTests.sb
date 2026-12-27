@@ -1,0 +1,213 @@
+module SelectedRowsTests
+
+import Db
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// The rows of a query are read as Sable.Data reads them: each value is read by
+// both here, and what they give, or the words of their errors, compared.
+
+@derive(Serializable, Equatable, Debug)
+enum Size {
+    Small
+    Large
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Place {
+    var street: String
+    var number: Int?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Person {
+    var id: Int
+    var home: Place
+    var work: Place?
+    var name: String
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Deep {
+    var person: Person
+    var note: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Holder<T: Serializable & Equatable & Debug> {
+    var id: Int
+    var value: T
+}
+
+/// What a decoder says of itself, asked for all of it.
+struct Probe: Serializable {
+    var said: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeString(said)
+    }
+
+    static fn describe<S: Describer>(to describer: S) {
+        String.describe(to: describer)
+    }
+
+    static fn word<T: Debug>(_ read: () throws(SerializeError) -> T) -> String {
+        do {
+            return (try read()).debugDescription()
+        } catch {
+            return error.description()
+        }
+    }
+
+    static fn about<D: Decoder>(_ decoder: D) -> String[] {
+        return [
+            decoder.path, "\(decoder.kind)", "\(decoder.isMissing) \(decoder.isNull)",
+            word { () throws(SerializeError) in
+                try decoder.decodeMap().map { "\($0.key) \($0.value.path)" }
+            },
+            word { () throws(SerializeError) in
+                try decoder.decodeSequence().map { "\($0.kind)" }
+            },
+            word { () throws(SerializeError) in try decoder.decodeElements(Int.self) },
+            word { () throws(SerializeError) in try decoder.decodeInt() },
+            word { () throws(SerializeError) in try decoder.decodeBytes() },
+            word { () throws(SerializeError) in try decoder.caseName() },
+            decoder.invalid("odd").description(), decoder.unknownCase("odd").description(), "\(decoder.casePayload().isMissing)",
+        ]
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Probe {
+        var all = about(decoder)
+        for name in ["a", "b", "z"] {
+            all.append("\(decoder.hasField(name))")
+            all.append(contentsOf: about(decoder.field(name)))
+            all.append("\(decoder.excluding([name]).hasField(name)) \(decoder.excluding([name]).hasField("b"))")
+        }
+
+        for i in -1..<3 {
+            all.append("\(decoder.element(i).kind)")
+        }
+
+        return Probe(said: all.joined(separator: "\n"))
+    }
+}
+
+async fn outcome<T: Debug>(_ read: async () throws -> T) -> String {
+    do {
+        return (try await read()).debugDescription()
+    } catch {
+        return (error as? DataError)?.message ?? "\(error)"
+    }
+}
+
+/// Without the place it begins with: a column has its name in ours, and may
+/// have its number in Sable.Data's.
+fn reason(_ outcome: String) -> String {
+    return outcome.hasPrefix("$") ? outcome.split(separator: ':').dropFirst(1).joined(separator: ":") : outcome
+}
+
+async fn open(_ names: String[], _ rows: DataValue[][]) throws -> Connection {
+    let driver = TestDriver()
+    driver.on("SELECT", columns: names, rows: rows)
+    return try await .open(driver, ConnectionString())
+}
+
+async fn compare<T: Serializable & Equatable & Debug>(_ type: T.Type) throws {
+    let values: DataValue[] = [
+        .Null, .Int(3), .Int(0), .Int(-1), .Int(.max), .Float(2.5), .Float(3), .Bool(true), .Text("Large"), .Text("12"), .Text(""),
+        .Text("2024-05-06"), .Bytes([1, 2]), .Decimal(Decimal(7)),
+    ]
+    let sql = Statement("SELECT")
+    for value in values {
+        let alone = try await open(["value"], [[value]])
+        let ours = await outcome { try await alone.allRows(type, of: sql) }
+        expect(reason(ours) == reason(await outcome { try await alone.query(type, sql) }), "\(value)")
+        let held = try await open(["id", "value"], [[.Int(1), value]])
+        let second = await outcome { try await held.allRows(Holder<T>.self, of: sql) }
+        expect(reason(second) == reason(await outcome { try await held.query(Holder<T>.self, sql) }), "\(value)")
+    }
+}
+
+@test
+async fn valuesAreReadAsSableDataReadsThem() throws {
+    try await compare(Int.self)
+    try await compare(U8.self)
+    try await compare(U64.self)
+    try await compare(F64.self)
+    try await compare(F32.self)
+    try await compare(Bool.self)
+    try await compare(String.self)
+    try await compare(Decimal.self)
+    try await compare(Date.self)
+    try await compare(Size.self)
+    try await compare(U8[].self)
+    try await compare(Int[].self)
+    try await compare(Int?.self)
+    try await compare(String?.self)
+}
+
+@test
+async fn itsDecoderSaysWhatSableDatasDoes() throws {
+    let rows: DataValue[][] = [[.Int(1), .Int(2)], [.Null, .Int(2)], [.Bytes([1]), .Text("x")]]
+    for row in rows {
+        for names in [["a", "b"], ["a"]] {
+            let connection = try await open(names, [row[0..<names.count].toArray()])
+            let ours = try await connection.allRows(Probe.self, of: Statement("SELECT"))[0].said.split(separator: '\n')
+            let theirs = try await connection.query(Probe.self, "SELECT")[0].said.split(separator: '\n')
+            expect(ours.count == theirs.count)
+            for i in 0..<ours.count {
+                // The columns of a sequence have their numbers in Sable.Data's.
+                expect(ours[i] == theirs[i] || theirs[i].hasPrefix("$[") && reason(ours[i]) == reason(theirs[i]), "\(names) \(row): line \(i)")
+            }
+        }
+    }
+}
+
+@test
+async fn structsAreReadOfTheirColumns() throws {
+    let names = ["id", "home.street", "home.number", "work.street", "work.number", "name"]
+    let connection = try await open(names, [
+        [.Int(1), .Text("a"), .Int(1), .Text("b"), .Null, .Text("Ada")],
+        [.Int(2), .Text("a"), .Null, .Null, .Null, .Text("Bob")],
+        [.Int(3), .Text("c"), .Int(2), .Null, .Int(4), .Text("Cy")],
+    ])
+    // The last has a number and no street, which is an error of the data.
+    let error = await expectThrows(DataError.self) { _ = try await connection.allRows(Person.self, of: Statement("SELECT")) }
+    expect(error?.kind == .Data && error?.message.contains("$.work") == true, "\(error:?)")
+    let ada = Person { id: 1, home: Place { street: "a", number: 1 }, work: Place { street: "b", number: none }, name: "Ada" }
+    let bob = Person { id: 2, home: Place { street: "a", number: none }, work: none, name: "Bob" }
+    let two = try await open(names, [
+        [.Int(1), .Text("a"), .Int(1), .Text("b"), .Null, .Text("Ada")],
+        [.Int(2), .Text("a"), .Null, .Null, .Null, .Text("Bob")],
+    ])
+    expect(try await two.allRows(Person.self, of: Statement("SELECT")) == [ada, bob])
+
+    // In any order, and a struct within one.
+    let mixed = try await open(["name", "home.number", "id", "home.street"], [[.Text("Ada"), .Int(1), .Int(1), .Text("a")]])
+    expect(try await mixed.allRows(Person.self, of: Statement("SELECT")) == [Person { id: 1, home: ada.home, work: none, name: "Ada" }])
+    let deep = try await open(["person.id", "person.home.street", "person.name", "note"], [[.Int(2), .Text("a"), .Text("Bob"), .Text("n")]])
+    expect(try await deep.allRows(Deep.self, of: Statement("SELECT")) == [Deep { person: bob, note: "n" }])
+}
+
+/// As what a left join found nothing for.
+@test
+async fn anOptionalRowIsNoneWhereAllIsNull() throws {
+    let connection = try await open(["street", "number"], [[.Null, .Null], [.Text("a"), .Null]])
+    expect(try await connection.allRows(Place?.self, of: Statement("SELECT")) == [none, Place { street: "a", number: none }])
+}
+
+@test
+async fn errorsSayWhichField() throws {
+    let sql = Statement("SELECT")
+    let deep = try await open(["person.id", "person.home.street", "person.name", "note"], [[.Int(1), .Int(5), .Text("Ada"), .Null]])
+    expect((await outcome { try await deep.allRows(Deep.self, of: sql) }).contains("$.person.home.street"))
+    let short = try await open(["person.id", "person.home.street"], [[.Int(1), .Text("a")]])
+    expect((await outcome { try await short.allRows(Deep.self, of: sql) }).contains("name"))
+    let flat = try await open(["id", "value"], [[.Int(1), .Int(2)]])
+    expect((await outcome { try await flat.allRows(Holder<Place>.self, of: sql) }).contains("$.value"))
+    let several = try await open(["id", "value.a", "value.b"], [[.Int(1), .Int(2), .Int(3)]])
+    expect((await outcome { try await several.allRows(Holder<Int>.self, of: sql) }).contains("$.value"))
+}

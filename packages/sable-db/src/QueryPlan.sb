@@ -18,9 +18,6 @@ struct QueryPlan {
     var offset: Int = 0
     var isDistinct: Bool = false
 
-    // Whether a column's name may be a path, `customer.id`.
-    var isNested: Bool = false
-
     const init(columns: SqlPart[], source: SqlPart[] = []) {
         self.columns = columns
         self.source = source

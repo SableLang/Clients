@@ -455,6 +455,141 @@ async fn queriesHoldNoWorker() throws {
     }
 }
 
+/// A query that was quick is run in its task's own thread the next time. One
+/// that then takes long goes to another thread from its beginning, holds no
+/// worker, and is cancelled as any other.
+@test
+async fn aQuickQueryTurnsSlow() throws {
+    let connection = try await open()
+    let count = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) SELECT count(*) FROM n"
+    let listed = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) SELECT i FROM n WHERE i < 4 OR i = ?1"
+    for _ in 0..<3 {
+        expect(try await connection.queryFirst(Int.self, count, [.Int(5)]) == 5)
+        expect(try await connection.query(Int.self, listed, [.Int(5)]) == [1, 2, 3, 5])
+    }
+
+    // Longer than it is given there, also after its first rows: each once.
+    expect(try await connection.queryFirst(Int.self, count, [.Int(300_000)]) == 300_000)
+    expect(try await connection.query(Int.self, listed, [.Int(300_000)]) == [1, 2, 3, 300_000])
+
+    // In a transaction too, which is not lost by it.
+    let transaction = try await connection.begin()
+    _ = try await connection.execute("CREATE TABLE kept (x)")
+    expect(try await connection.queryFirst(Int.self, count, [.Int(5)]) == 5)
+    expect(try await connection.queryFirst(Int.self, count, [.Int(300_000)]) == 300_000)
+    try await transaction.commit()
+    expect(try await connection.query(Int.self, "SELECT x FROM kept") == [])
+    await connection.close()
+
+    let started = Atomic(0)
+    var tasks: Task<String>[] = []
+    for _ in 0..<16 {
+        tasks.append(Task.spawn {
+            do {
+                let own = try await open()
+                for _ in 0..<3 {
+                    _ = try await own.queryFirst(Int.self, count, [.Int(5)])
+                }
+
+                started.add(1)
+                _ = try await own.queryFirst(Int.self, count, [.Int(1_000_000_000_000)])
+                return "ended"
+            } catch {
+                return error is CancellationError ? "cancelled" : "\(error)"
+            }
+        })
+    }
+
+    while started.load() < 16 {
+        await Task.yield()
+    }
+
+    for i in 0..<100 {
+        expect(await Task.spawn { i * 2 }.value == i * 2)
+    }
+
+    for task in tasks {
+        task.cancel()
+    }
+
+    for task in tasks {
+        expect(await task.value == "cancelled")
+    }
+}
+
+/// A quick query that meets a lock waits for it on another thread, for as long
+/// as the settings say, and other tasks run: here the one that lets it go.
+@test
+async fn aQuickQueryMeetsALock() throws {
+    let folder = try Temp.directory()
+    let writer = try await Connection.open(SqliteDriver(), try file(folder))
+    _ = try await writer.execute("CREATE TABLE a (x)")
+    let hasty = try await Connection.open(SqliteDriver(), try file(folder, "Busy Timeout=0"))
+    let sql = "SELECT count(*) FROM a"
+    for _ in 0..<3 {
+        expect(try await hasty.queryFirst(Int.self, sql) == 0)
+    }
+
+    let settings = try file(folder)
+    let isReady = Oneshot<Bool>()
+    let isLocked = Oneshot<Bool>()
+    let waiting = Task.spawn {
+        let patient = try! await Connection.open(SqliteDriver(), settings)
+        for _ in 0..<3 {
+            _ = try! await patient.queryFirst(Int.self, sql)
+        }
+
+        isReady.send(true)
+        _ = await isLocked.receive()
+        let count = try? await patient.queryFirst(Int.self, sql)
+        await patient.close()
+        return count
+    }
+
+    _ = await isReady.receive()
+    _ = try await writer.execute("BEGIN EXCLUSIVE")
+    _ = try await writer.execute("INSERT INTO a VALUES (1)")
+    isLocked.send(true)
+    expect((await failure { _ = try await hasty.queryFirst(Int.self, sql) }).kind == .Conflict)
+    for _ in 0..<200 {
+        await Task.yield()
+    }
+
+    _ = try await writer.execute("COMMIT")
+    expect(await waiting.value == .Some(1))
+    await hasty.close()
+    await writer.close()
+}
+
+/// What is known of a kept statement is found out anew where a table is
+/// changed, on this connection or another.
+@test
+async fn aKeptStatementSeesAChangedTable() throws {
+    let folder = try Temp.directory()
+    let one = try await Connection.open(SqliteDriver(), try file(folder))
+    let other = try await Connection.open(SqliteDriver(), try file(folder))
+    _ = try await one.execute("CREATE TABLE a (x TEXT)")
+    _ = try await one.execute("INSERT INTO a VALUES ('1.50')")
+    for _ in 0..<3 {
+        expect(try await one.query("SELECT * FROM a").all()[0].values == [.Text("1.50")])
+    }
+
+    for connection in [one, other] {
+        _ = try await connection.execute("DROP TABLE a")
+        _ = try await connection.execute("CREATE TABLE a (y DECIMAL, z INT)")
+        _ = try await connection.execute("INSERT INTO a VALUES ('2.5', 3)")
+        let row = try await one.query("SELECT * FROM a").all()[0]
+        expect(row.columns.map { $0.name } == ["y", "z"] && row.values == [.Decimal(try Decimal.parse("2.5")), .Int(3)])
+        _ = try await one.execute("DROP TABLE a")
+        _ = try await one.execute("CREATE TABLE a (x TEXT)")
+        _ = try await one.execute("INSERT INTO a VALUES ('1.50')")
+        expect(try await one.query("SELECT * FROM a").all()[0].values == [.Text("1.50")])
+    }
+
+    await one.close()
+    await other.close()
+}
+
 /// Rows cancelled between two reads: no more than what was read ahead.
 @test
 async fn endlessRowsAreLetGoOf() throws {

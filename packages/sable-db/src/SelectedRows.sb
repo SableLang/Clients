@@ -9,7 +9,6 @@ import Sable.Serialize
 /// them one after the other.
 public struct SelectedRows<R: Serializable>: AsyncSequence {
     let rows: RowStream
-    let isNested: Bool
 
     /// Ends the reading before the last row, so that the connection is free.
     public async fn close() throws {
@@ -17,6 +16,6 @@ public struct SelectedRows<R: Serializable>: AsyncSequence {
     }
 
     public fn makeAsyncIterator() -> SelectedRowIterator<R> {
-        return SelectedRowIterator(rows: rows, isNested: isNested)
+        return SelectedRowIterator(rows)
     }
 }

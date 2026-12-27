@@ -1,0 +1,16 @@
+module Sqlite
+
+import Sable.Data
+import Sable.Interop
+
+/// What the rows of a statement are made of, the same each time it runs until
+/// SQLite compiles it anew, as it does where a table was changed.
+struct StatementShape: Sendable {
+    var columns: Column[]
+
+    /// Which columns have decimals.
+    var isDecimal: Bool[]
+
+    /// How often SQLite had compiled it anew by then.
+    var recompiled: CInt
+}

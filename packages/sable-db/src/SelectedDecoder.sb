@@ -1,0 +1,210 @@
+module Db
+
+import Sable.Data
+import Sable.Serialize
+
+// A decoder of a query's row. The columns `home.street` and `home.city` are a
+// struct in the field `home`, which is none where all of them are NULL. A
+// column is read as Sable.Data reads it: the common ones here, and the others,
+// with all errors, by its `RowDecoder`.
+struct SelectedDecoder: Decoder {
+    let shape: SelectedShape
+    let values: DataValue[]
+
+    // The column's place, -1 for the row or a struct in it, or -2 for what is
+    // not there.
+    let column: Int
+
+    init(_ shape: SelectedShape, _ values: DataValue[], column: Int = -1) {
+        self.shape = shape
+        self.values = values
+        self.column = column
+    }
+
+    fn at(_ i: Int) -> SelectedDecoder => SelectedDecoder(shape, values, column: i)
+
+    // A row of one column is that column too.
+    var place: Int => column == -1 && shape.width == 1 && shape.path.isEmpty ? 0 : column
+
+    var isMissing: Bool => column == -2
+
+    var isNull: Bool {
+        get {
+            if place >= 0 {
+                return values[place].isNull
+            }
+
+            return column == -1 && shape.columns.allSatisfy { values[$0].isNull }
+        }
+    }
+
+    var path: String {
+        get {
+            var path = shape.path.isEmpty ? "$" : "$.\(shape.path)"
+            if let i = shape.columns.firstIndex(of: column) {
+                path += ".\(shape.names[i])"
+            }
+
+            return path
+        }
+    }
+
+    // Sable.Data's decoder of the value alone.
+    var plain: RowDecoder {
+        get {
+            if place < 0 {
+                return RowDecoder(Row([], [])).field("")
+            }
+
+            let row = RowDecoder(Row([Column("")], [values[place]]))
+            return column == -1 ? row : row.element(0)
+        }
+    }
+
+    var kind: DecodedKind {
+        get {
+            if column == -1 {
+                return .Map
+            }
+
+            return column == -2 ? .Missing : plain.kind
+        }
+    }
+
+    fn placed(_ error: SerializeError) -> SerializeError {
+        return match error {
+            case .TypeMismatch(_, let expected, let found) => .TypeMismatch(path: path, expected: expected, found: found)
+            case .MissingField(_)                          => .MissingField(path: path)
+            case _                                         => error
+        }
+    }
+
+    fn mismatch(_ expected: String) -> SerializeError {
+        if place < 0 && column == -1 {
+            return .TypeMismatch(path: path, expected: expected, found: "a row of \(shape.columns.count) columns")
+        }
+
+        return placed(plain.mismatch(expected))
+    }
+
+    fn invalid(_ reason: String) -> SerializeError => .InvalidValue(path: path, reason: reason)
+    fn unknownCase(_ name: String) -> SerializeError => .UnknownCase(path: path, name: name)
+
+    // ---- Values --------------------------------------------------------------
+
+    fn scalar<T>(_ expected: String, _ read: (RowDecoder) throws(SerializeError) -> T) throws(SerializeError) -> T {
+        if place < 0 {
+            throw mismatch(expected)
+        }
+
+        do {
+            return try read(plain)
+        } catch {
+            throw placed(error)
+        }
+    }
+
+    fn decodeInt() throws(SerializeError) -> Int {
+        if place >= 0, case .Int(let value) = values[place] {
+            return value
+        }
+
+        return try scalar("an integer") { try $0.decodeInt() }
+    }
+
+    fn decodeString() throws(SerializeError) -> String {
+        if place >= 0, case .Text(let value) = values[place] {
+            return value
+        }
+
+        return try scalar("a string") { try $0.decodeString() }
+    }
+
+    fn decodeFloat() throws(SerializeError) -> F64 {
+        if place >= 0, case .Float(let value) = values[place] {
+            return value
+        }
+
+        return try scalar("a number") { try $0.decodeFloat() }
+    }
+
+    fn decodeBool() throws(SerializeError) -> Bool {
+        if place >= 0, case .Bool(let value) = values[place] {
+            return value
+        }
+
+        return try scalar("a Bool") { try $0.decodeBool() }
+    }
+
+    fn decodeUInt() throws(SerializeError) -> U64 => try scalar("an unsigned integer") { try $0.decodeUInt() }
+    fn decodeNumberText() throws(SerializeError) -> String => try scalar("a number") { try $0.decodeNumberText() }
+    fn decodeBytes() throws(SerializeError) -> U8[] => try scalar("bytes") { try $0.decodeBytes() }
+    fn caseName() throws(SerializeError) -> String => try scalar("a case's name") { try $0.caseName() }
+    fn casePayload() -> SelectedDecoder => at(-2)
+
+    // ---- Several columns -----------------------------------------------------
+
+    fn decodeSequence() throws(SerializeError) -> SelectedDecoder[] {
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        return shape.columns.map { at($0) }
+    }
+
+    /// The columns, each decoded; the bytes of a column of them.
+    fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        if place >= 0, case .Bytes(_) = values[place] {
+            return try scalar("bytes") { try $0.decodeElements(type) }
+        }
+
+        var all: T[] = []
+        for one in try decodeSequence() {
+            all.append(try T.decode(from: one))
+        }
+
+        return all
+    }
+
+    fn element(_ index: Int) -> SelectedDecoder {
+        let all = column == -1 ? shape.columns : []
+        return at(index >= 0 && index < all.count ? all[index] : -2)
+    }
+
+    fn decodeMap() throws(SerializeError) -> DecodedMember<SelectedDecoder>[] {
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        var all: DecodedMember<SelectedDecoder>[] = []
+        for i in 0..<shape.names.count {
+            all.append(DecodedMember { key: shape.names[i], value: at(shape.columns[i]) })
+        }
+
+        return all
+    }
+
+    fn beginStruct(_ name: String) throws(SerializeError) {
+        if column != -1 {
+            throw mismatch("a row (\(name))")
+        }
+    }
+
+    fn field(_ key: String) -> SelectedDecoder {
+        if column != -1 {
+            return at(-2)
+        }
+
+        if let i = shape.column(of: key) {
+            return at(i)
+        }
+
+        // Of no columns it is missing, and still knows its path.
+        let inner = shape.structure(in: key)
+        return SelectedDecoder(inner, values, column: inner.names.isEmpty ? -2 : -1)
+    }
+
+    fn hasField(_ key: String) -> Bool => !field(key).isMissing
+
+    fn excluding(_ keys: String[]) -> SelectedDecoder => SelectedDecoder(shape.excluding(keys), values, column: column)
+}

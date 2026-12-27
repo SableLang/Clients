@@ -80,7 +80,6 @@ public struct Query<T: Entity & Serializable> {
         var plan = self.plan
         plan.join(choice.joins)
         plan.columns = choice.parts
-        plan.isNested = choice.isNested
         return Selection(plan)
     }
 
@@ -153,7 +152,6 @@ public const fn from<T: Entity & Serializable>(_ _type: T.Type) -> Query<T> {
     let model = T.entityModel()
     var all = SqlTranslator([])
     all.chooseAll(QueryScope(0, "t", T.self), below: "", as: "")
-    var plan = QueryPlan(columns: all.parts, source: SqlTranslator.table(model.table, model.schema, "t"))
-    plan.isNested = all.isNested
+    let plan = QueryPlan(columns: all.parts, source: SqlTranslator.table(model.table, model.schema, "t"))
     return Query(plan)
 }

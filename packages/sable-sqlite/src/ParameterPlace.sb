@@ -1,0 +1,8 @@
+module Sqlite
+
+/// Which value a statement's parameter takes: that of a place, from 1, or that
+/// of a name.
+struct ParameterPlace: Sendable {
+    var place: Int
+    var name: String?
+}

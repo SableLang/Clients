@@ -1,6 +1,7 @@
 module Sqlite
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Data
 import Sable.Interop
 import Sable.Text
@@ -12,9 +13,13 @@ import Sable.Time
 final class CompiledStatement: Sendable {
     /// Rows are read ahead until there are so many, or so many bytes, or it
     /// took so long: one that comes slowly is not kept waiting for the next.
-    static const rowsAhead: Int = 256
+    static const rowsAhead: Int = 1024
     static const bytesAhead: Int = 262_144
     static let timeAhead: Duration = .milliseconds(5)
+
+    /// A query whose first rows took less than so many nanoseconds is run
+    /// again where it is asked for, and not on a thread for what blocks.
+    static const quickTime: Int = 500_000
 
     let database: SqliteDatabase
     let address: Int
@@ -22,10 +27,72 @@ final class CompiledStatement: Sendable {
     /// Whether running it changes nothing.
     let isReadOnly: Bool
 
-    init(_ database: SqliteDatabase, _ pointer: RawPtr<Opaque>) {
+    /// Whether it is a SELECT, which can be stopped and begun again: nothing
+    /// is changed by it, nor is a transaction begun or ended.
+    let isQuery: Bool
+
+    let parameters: ParameterPlace[]
+
+    /// What `StatementCache` knows of it.
+    let isTaken: Atomic<Bool> = Atomic(false)
+    let lastUse: Atomic<Int> = Atomic(0)
+
+    /// How long its first rows took when they were last read on a thread for
+    /// what blocks, in nanoseconds.
+    let firstTime: Atomic<Int> = Atomic(.max)
+    let known: Mutex<StatementShape?> = Mutex(none)
+
+    init(_ database: SqliteDatabase, _ pointer: RawPtr<Opaque>, _ sql: U8[:]) {
         self.database = database
         address = pointer.address
-        isReadOnly = unsafe { sqlite3_stmt_readonly(pointer) != 0 }
+        let isReadOnly = unsafe { sqlite3_stmt_readonly(pointer) != 0 }
+        self.isReadOnly = isReadOnly
+        isQuery = isReadOnly && CompiledStatement.isSelect(sql)
+        parameters = CompiledStatement.places(pointer)
+    }
+
+    var isQuick: Bool => isQuery && firstTime.load() < CompiledStatement.quickTime
+
+    /// Whether the first word is one a query begins with. One after a comment
+    /// is not found, and is run as any other statement.
+    static fn isSelect(_ sql: U8[:]) -> Bool {
+        var word: U8[] = []
+        for byte in sql {
+            if (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A {
+                word.append(byte | 0x20)
+                if word.count > 6 {
+                    return false
+                }
+            } else if !word.isEmpty || byte > 0x20 {
+                break
+            }
+        }
+
+        return word == "select".utf8Bytes() || word == "with".utf8Bytes() || word == "values".utf8Bytes()
+    }
+
+    /// `?1` and `$1` take the value of that place, a `?` the next one, and
+    /// `:id`, `@id` and `$id` the value named `id`.
+    static fn places(_ pointer: RawPtr<Opaque>) -> ParameterPlace[] {
+        var all: ParameterPlace[] = []
+        var next = 0
+        let count = unsafe { sqlite3_bind_parameter_count(pointer) }
+        var i: CInt = 1
+        while i <= count {
+            let found = unsafe { sqlite3_bind_parameter_name(pointer, i) }
+            let name = found.isNull ? "" : unsafe { CStr.viewing(found).string }
+            let bare = name.dropFirst(1).toString()
+            if name.isEmpty || name.hasPrefix("?") || name.hasPrefix("$") && bare.utf8Bytes().allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                next = name.isEmpty ? next + 1 : (try? Int.parse(bare)) ?? 0
+                all.append(ParameterPlace(place: next, name: none))
+            } else {
+                all.append(ParameterPlace(place: 0, name: name))
+            }
+
+            i += 1
+        }
+
+        return all
     }
 
     deinit {
@@ -70,7 +137,24 @@ final class CompiledStatement: Sendable {
         }
 
         let rest = String.fromUtf8Lossy(bytes[used..<count].toArray()).trimmed()
-        return (made.isNull ? none : CompiledStatement(database, made), rest)
+        return (made.isNull ? none : CompiledStatement(database, made, bytes[0..<used]), rest)
+    }
+
+    /// What its rows are made of. Asked for once it was stepped, as that is
+    /// when SQLite compiles it anew.
+    fn shape() -> StatementShape {
+        // SQLITE_STMTSTATUS_REPREPARE
+        let recompiled = unsafe { sqlite3_stmt_status(pointer, 5, 0) }
+        return known.withLock { (known: inout StatementShape?) in
+            if let same = known, same.recompiled == recompiled {
+                return same
+            }
+
+            let columns = self.columns
+            let made = StatementShape(columns: columns, isDecimal: columns.map { ValueFormat.isDecimal($0.typeName) }, recompiled: recompiled)
+            known = made
+            return made
+        }
     }
 
     var columns: Column[] {
@@ -91,52 +175,44 @@ final class CompiledStatement: Sendable {
     // MARK: Parameters
 
     /// Binds the values in place of those bound before.
-    ///
-    /// `?1` and `$1` take the value of that place, a `?` the next one, and
-    /// `:id`, `@id` and `$id` the value named `id`.
-    fn bind(_ parameters: Parameter[]) throws(DataError) {
-        unsafe {
-            _ = sqlite3_clear_bindings(pointer)
+    fn bind(_ given: Parameter[]) throws(DataError) {
+        if !parameters.isEmpty {
+            unsafe {
+                _ = sqlite3_clear_bindings(pointer)
+            }
         }
 
-        let placed = parameters.filter { $0.name == none }
-        var used = Set<String>()
-        var next = 0
+        let hasNames = given.contains { $0.name != none }
+        let placed = hasNames ? given.filter { $0.name == none } : given
         var last = 0
-        let count = unsafe { sqlite3_bind_parameter_count(pointer) }
-        var i: CInt = 1
-        while i <= count {
-            let found = unsafe { sqlite3_bind_parameter_name(pointer, i) }
-            let name = found.isNull ? "" : unsafe { CStr.viewing(found).string }
-            let bare = name.dropFirst(1).toString()
-            if name.isEmpty || name.hasPrefix("?") || name.hasPrefix("$") && bare.utf8Bytes().allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
-                let place = name.isEmpty ? next + 1 : (try? Int.parse(bare)) ?? 0
-                if place < 1 || place > placed.count {
-                    throw DataError(.Usage, "the statement has a parameter \(place), and \(placed.count) values were given")
-                }
-
-                next = place
-                last = last < place ? place : last
-                try bind(placed[place - 1].value, at: i)
-            } else {
-                guard let given = parameters.first(where: { $0.name == bare }) else {
+        for i in 0..<parameters.count {
+            let place = parameters[i].place
+            if let name = parameters[i].name {
+                guard let named = given.first(where: { $0.name != none && $0.name == name.dropFirst(1).toString() }) else {
                     throw DataError(.Usage, "the statement has a parameter '\(name)', which no value was given for")
                 }
 
-                used.insert(bare)
-                try bind(given.value, at: i)
+                try bind(named.value, at: CInt(i + 1))
+                continue
             }
 
-            i += 1
+            if place < 1 || place > placed.count {
+                throw DataError(.Usage, "the statement has a parameter \(place), and \(placed.count) values were given")
+            }
+
+            last = last < place ? place : last
+            try bind(placed[place - 1].value, at: CInt(i + 1))
         }
 
         if last < placed.count {
             throw DataError(.Usage, "\(placed.count) values were given, and the statement has parameters for \(last)")
         }
 
-        for parameter in parameters {
-            if let name = parameter.name, !used.contains(name) {
-                throw DataError(.Usage, "a value was given for '\(name)', which the statement has no parameter of")
+        if hasNames {
+            for parameter in given {
+                if let name = parameter.name, !parameters.contains(where: { $0.name?.dropFirst(1).toString() == name }) {
+                    throw DataError(.Usage, "a value was given for '\(name)', which the statement has no parameter of")
+                }
             }
         }
     }
@@ -160,10 +236,9 @@ final class CompiledStatement: Sendable {
             throw DataError(sqlState: .stringDataRightTruncation, message: "a value of \(given.count) bytes is more than SQLite takes")
         }
 
-        // A byte more, as the pointer of no bytes binds NULL.
-        var bytes = given
-        let count = CInt(bytes.count)
-        bytes.append(0)
+        // A byte where there are none, as the pointer of no bytes binds NULL.
+        let bytes: U8[] = given.isEmpty ? [0] : given
+        let count = CInt(given.count)
         // SQLITE_TRANSIENT: SQLite keeps a copy.
         let copied: RawPtr<Opaque> = RawPtr(address: -1)
         return unsafe {
@@ -174,20 +249,28 @@ final class CompiledStatement: Sendable {
     // MARK: Rows
 
     /// The next rows, as far as they are read ahead; once there are no more,
-    /// or it failed, it is ready to be run again. Which columns have decimals
-    /// is found out with the first step, as that compiles the statement anew
-    /// where a table was changed since.
-    fn read(_ isDecimal: inout Bool[]?) -> RowChunk {
+    /// or it failed, it is ready to be run again.
+    fn read() -> RowChunk {
         var chunk = RowChunk()
         let start = Instant.now()
         var byteCount = 0
+        var isDecimal: Bool[] = []
+        var hasShape = false
+        // Text is made of it: one buffer for all of it.
+        var buffer: U8[] = []
         while true {
             let code = ResultCode(unsafe { sqlite3_step(pointer) })
             if code == .row {
-                let known = isDecimal ?? columns.map { ValueFormat.isDecimal($0.typeName) }
-                isDecimal = known
-                chunk.rows.append(row(known, &byteCount))
-                if chunk.rows.count >= CompiledStatement.rowsAhead || byteCount >= CompiledStatement.bytesAhead || start.elapsed >= CompiledStatement.timeAhead {
+                if !hasShape {
+                    isDecimal = shape().isDecimal
+                    hasShape = true
+                }
+
+                chunk.rows.append(row(isDecimal, &byteCount, &buffer))
+                // The clock is read for the first rows, and then for one in eight.
+                let count = chunk.rows.count
+                let isLate = (count <= 8 || count % 8 == 0) && start.elapsed >= CompiledStatement.timeAhead
+                if isLate || count >= CompiledStatement.rowsAhead || byteCount >= CompiledStatement.bytesAhead {
                     return chunk
                 }
 
@@ -207,10 +290,9 @@ final class CompiledStatement: Sendable {
 
     /// Every row, for a statement of the driver's own.
     fn readAll() throws(DataError) -> DataValue[][] {
-        var isDecimal: Bool[]? = none
         var rows: DataValue[][] = []
         while true {
-            let chunk = read(&isDecimal)
+            let chunk = read()
             rows.append(contentsOf: chunk.rows)
             if let failure = chunk.failure {
                 throw failure
@@ -222,18 +304,21 @@ final class CompiledStatement: Sendable {
         }
     }
 
-    fn row(_ isDecimal: Bool[], _ byteCount: inout Int) -> DataValue[] {
+    fn row(_ isDecimal: Bool[], _ byteCount: inout Int, _ buffer: inout U8[]) -> DataValue[] {
         var values: DataValue[] = []
         values.reserveCapacity(isDecimal.count)
         for i in 0..<isDecimal.count {
-            let value = column(CInt(i), &byteCount)
-            values.append(isDecimal[i] ? ValueFormat.decimal(value) : value)
+            if isDecimal[i] {
+                values.append(ValueFormat.decimal(column(CInt(i), &byteCount, &buffer)))
+            } else {
+                values.append(column(CInt(i), &byteCount, &buffer))
+            }
         }
 
         return values
     }
 
-    fn column(_ i: CInt, _ byteCount: inout Int) -> DataValue {
+    fn column(_ i: CInt, _ byteCount: inout Int, _ buffer: inout U8[]) -> DataValue {
         unsafe {
             match sqlite3_column_type(pointer, i) {
                 case 1 => return .Int(Int(sqlite3_column_int64(pointer, i)))
@@ -243,7 +328,21 @@ final class CompiledStatement: Sendable {
                     let bytes = sqlite3_column_text(pointer, i)
                     let count = Int(sqlite3_column_bytes(pointer, i))
                     byteCount += count
-                    return .Text(count == 0 ? "" : .fromUtf8Lossy(bytes.copied(count: count)))
+                    if count == 0 {
+                        return .Text("")
+                    }
+
+                    // Long text is copied once more for itself alone.
+                    if count > 4096 {
+                        return .Text(.fromUtf8Lossy(bytes.copied(count: count)))
+                    }
+
+                    if buffer.count < count {
+                        buffer = U8[](repeating: 0, count: count < 64 ? 64 : count * 2)
+                    }
+
+                    buffer.withMutablePointer { $0.moveInitialize(from: bytes, count: count) }
+                    return .Text(.fromUtf8Lossy(buffer[0..<count]))
                 }
                 case 4 => {
                     let bytes = sqlite3_column_blob(pointer, i)

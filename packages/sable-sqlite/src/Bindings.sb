@@ -67,6 +67,9 @@ unsafe fn sqlite3_clear_bindings(_ statement: RawPtr<Opaque>) -> CInt
 unsafe fn sqlite3_stmt_readonly(_ statement: RawPtr<Opaque>) -> CInt
 
 @extern("c")
+unsafe fn sqlite3_stmt_status(_ statement: RawPtr<Opaque>, _ counter: CInt, _ resets: CInt) -> CInt
+
+@extern("c")
 unsafe fn sqlite3_bind_parameter_count(_ statement: RawPtr<Opaque>) -> CInt
 
 @extern("c")

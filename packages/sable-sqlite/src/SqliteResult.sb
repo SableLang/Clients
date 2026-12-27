@@ -11,6 +11,9 @@ final class SqliteResult: DriverResult {
     /// The SQL to keep the statement for, once it is done; none for one that
     /// is not to be kept.
     let sql: String?
+
+    /// The rows read ahead, taken out of `started`, and how many were given.
+    var rows: DataValue[][]
     var position: Int = 0
     var isDone: Bool = false
 
@@ -18,6 +21,7 @@ final class SqliteResult: DriverResult {
         self.connection = connection
         self.started = started
         self.sql = sql
+        rows = started.chunk.rows
         if started.chunk.isLast || started.statement == none {
             finish()
         }
@@ -28,9 +32,11 @@ final class SqliteResult: DriverResult {
     var rowsAffected: Int => started.changeCount
 
     async fn next() throws -> DataValue[]? {
-        while position >= started.chunk.rows.count {
+        while position >= rows.count {
             if let failure = started.chunk.failure {
                 started.chunk = RowChunk()
+                rows = []
+                position = 0
                 throw failure
             }
 
@@ -41,7 +47,7 @@ final class SqliteResult: DriverResult {
             let before = started
             started = try await connection.database.run {
                 var after = before
-                after.chunk = statement.read(&after.isDecimal)
+                after.chunk = statement.read()
                 if after.chunk.isLast {
                     after.changeCount = after.changes()
                 }
@@ -49,6 +55,7 @@ final class SqliteResult: DriverResult {
                 return after
             }
 
+            rows = started.chunk.rows
             position = 0
             if started.chunk.isLast {
                 finish()
@@ -56,11 +63,12 @@ final class SqliteResult: DriverResult {
         }
 
         position += 1
-        return started.chunk.rows[position - 1]
+        return rows[position - 1]
     }
 
     async fn close() throws {
         started.chunk = RowChunk()
+        rows = []
         position = 0
         guard !isDone, let statement = started.statement else {
             return

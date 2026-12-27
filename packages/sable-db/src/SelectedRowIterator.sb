@@ -6,7 +6,12 @@ import Sable.Serialize
 /// What `for await` reads a query's rows by.
 public struct SelectedRowIterator<R: Serializable>: AsyncIterator {
     let rows: RowStream
-    let isNested: Bool
+    let shape: SelectedShape
+
+    init(_ rows: RowStream) {
+        self.rows = rows
+        shape = SelectedShape(rows.columns.map { $0.name })
+    }
 
     /// The next row, or none after the last.
     public mutating async fn next() throws -> R? {
@@ -14,6 +19,14 @@ public struct SelectedRowIterator<R: Serializable>: AsyncIterator {
             return none
         }
 
-        return isNested ? try row.decode(NestedRow<R>.self).value : try row.decode(R.self)
+        return try decode(row)
+    }
+
+    fn decode(_ row: Row) throws(DataError) -> R {
+        do {
+            return try R.decode(from: SelectedDecoder(shape, row.values))
+        } catch {
+            throw DataError(.Data, error.description())
+        }
     }
 }

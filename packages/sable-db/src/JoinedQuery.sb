@@ -75,7 +75,6 @@ public struct JoinedQuery<A: Entity & Serializable, B: Entity & Serializable, W>
         var plan = self.plan
         plan.join(choice.joins)
         plan.columns = choice.parts
-        plan.isNested = choice.isNested
         return Selection(plan)
     }
 

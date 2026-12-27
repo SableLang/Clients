@@ -22,6 +22,15 @@ final class SqliteDatabase: Sendable {
     let address: Int
     let isStopped: Atomic<Bool>
     let state: Mutex<DatabaseState> = Mutex(DatabaseState())
+
+    /// When what `runHere` runs is to give up, in nanoseconds of the clock, or
+    /// 0 on a thread for what blocks; and whether it did.
+    let deadline: Atomic<Int>
+    let gaveUp: Atomic<Bool>
+
+    /// For how long `runHere` may hold its caller's thread.
+    static const timeHere: Int = 2_000_000
+
     let _busy: CCallback<(RawPtr<Opaque>, CInt) -> CInt>
     let _progress: CCallback<(RawPtr<Opaque>) -> CInt>
 
@@ -48,9 +57,19 @@ final class SqliteDatabase: Sendable {
         isStopped = stopped
         address = opened.address
         let limit = settings.busyTimeout
+        let deadline = Atomic(0)
+        let gaveUp = Atomic(false)
+        self.deadline = deadline
+        self.gaveUp = gaveUp
         let since = Atomic(0)
         _busy = CCallback(context: .First) { _, times in
-            let now = (Instant.now().durationSince(.origin)).totalNanoseconds
+            // A lock is not waited for there.
+            if deadline.load() != 0 {
+                gaveUp.store(true)
+                return 0
+            }
+
+            let now = SqliteDatabase.now()
             if times == 0 {
                 since.store(now)
             }
@@ -66,7 +85,15 @@ final class SqliteDatabase: Sendable {
             return 1
         }
 
-        _progress = CCallback(context: .First) { _ in stopped.load() ? 1 : 0 }
+        _progress = CCallback(context: .First) { _ in
+            let until = deadline.load()
+            if until != 0 && SqliteDatabase.now() > until {
+                gaveUp.store(true)
+                return 1
+            }
+
+            return stopped.load() ? 1 : 0
+        }
 
         if code != 0 {
             let error = ResultCode(code).error(opened.isNull ? "out of memory" : message)
@@ -87,6 +114,8 @@ final class SqliteDatabase: Sendable {
             sqlite3_progress_handler(opened, SqliteDatabase.stepsBetweenAsking, _progress.function, _progress.context)
         }
     }
+
+    static fn now() -> Int => Instant.now().durationSince(.origin).totalNanoseconds
 
     deinit {
         close()
@@ -122,13 +151,46 @@ final class SqliteDatabase: Sendable {
         return code.error(message, isPreparing: isPreparing)
     }
 
-    /// Runs what blocks on a thread kept for that, and may be stopped by
-    /// `stop` while it does.
-    async fn run<T: Sendable>(isCancellable: Bool = true, _ work: @Sendable () throws(DataError) -> T) throws -> T {
+    /// Runs the work in the caller's own thread, where going to another and
+    /// back would take longer than the work: for a query that was quick the
+    /// last time. None if it was not this time, or met a lock: it was stopped
+    /// before anything came of it, and is to be run again by `run`.
+    fn runHere<T>(_ work: () throws(DataError) -> T) throws -> T? {
+        begin(isCancellable: true)
+        gaveUp.store(false)
+        deadline.store(SqliteDatabase.now() + SqliteDatabase.timeHere)
+        defer {
+            deadline.store(0)
+            state.withLock { $0.isRunning = false }
+        }
+
+        if Task.isCanceled {
+            throw CancellationError()
+        }
+
+        do {
+            let made = try work()
+            return gaveUp.load() && !isStopped.load() ? none : made
+        } catch {
+            if gaveUp.load() && !isStopped.load() {
+                return none
+            }
+
+            throw error
+        }
+    }
+
+    fn begin(isCancellable: Bool) {
         state.withLock { (state: inout DatabaseState) in
             isStopped.store(false)
             state.isRunning = isCancellable
         }
+    }
+
+    /// Runs what blocks on a thread kept for that, and may be stopped by
+    /// `stop` while it does.
+    async fn run<T: Sendable>(isCancellable: Bool = true, _ work: @Sendable () throws(DataError) -> T) throws -> T {
+        begin(isCancellable: isCancellable)
 
         defer {
             state.withLock { $0.isRunning = false }

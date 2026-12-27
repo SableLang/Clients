@@ -12,7 +12,6 @@ struct StartedStatement: Sendable {
     /// Whether the SQL is that statement alone, which may be kept for it.
     var isWhole: Bool = true
     var columns: Column[] = []
-    var isDecimal: Bool[]? = none
     var chunk: RowChunk = RowChunk()
 
     /// -1 if nothing that ran could change any.
@@ -73,11 +72,10 @@ struct StartedStatement: Sendable {
 
     mutating fn run(_ next: CompiledStatement, _ parameters: Parameter[]) throws(DataError) {
         statement = next
-        isDecimal = none
         try next.bind(parameters)
         before = totalChanges(next.database)
-        chunk = next.read(&isDecimal)
-        columns = next.columns
+        chunk = next.read()
+        columns = next.shape().columns
         if chunk.rows.isEmpty, let failure = chunk.failure {
             throw failure
         }

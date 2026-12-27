@@ -1,15 +1,39 @@
 module Db
 
 import Sable.Data
+import Sable.Serialize
 
 /// What runs a query: a `Connection`, also one in a transaction, or a
 /// `DataSource`. Its driver's name says which dialect the query is written in.
-public protocol QueryRunner: StatementRunner where Command == Statement {
+public protocol QueryRunner {
     var driverName: String { get }
+
+    /// The statement's rows, each decoded by the names its columns have:
+    /// `home.street` is the field `street` of the struct in the field `home`.
+    fn allRows<R: Serializable>(_ type: R.Type, of statement: Statement) async throws -> R[]
 }
 
-extension Connection: QueryRunner { }
+extension Connection: QueryRunner {
+    public async fn allRows<R: Serializable>(_ type: R.Type, of statement: Statement) throws -> R[] {
+        let rows = try await query(statement)
+        let decoder = SelectedRowIterator<R>(rows)
+        var all: R[] = []
+        while let row = try await rows.next() {
+            all.append(try decoder.decode(row))
+        }
+
+        return all
+    }
+}
 
 extension DataSource: QueryRunner {
     public var driverName: String => driver.name
+
+    public async fn allRows<R: Serializable>(_ type: R.Type, of statement: Statement) throws -> R[] {
+        // Rows decoded are values made for the caller, which nothing of the
+        // connection's holds.
+        return try await withConnection { connection in
+            return unsafe { try await connection.allRows(type, of: statement) }
+        }
+    }
 }
