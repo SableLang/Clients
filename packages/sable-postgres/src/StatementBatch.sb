@@ -65,15 +65,14 @@ final class StatementBatch {
         return !hasSent || beganIdle && isUndone && connection.session.status == .Idle
     }
 
-    /// The error, saying which statement's it is: in its message, as it has
-    /// no other place for it (#90, a workaround).
-    fn named(_ error: any Error) -> any Error {
+    /// The error, with the place of the statement it is of; none for one of
+    /// the batch's end.
+    fn placed(_ error: any Error) -> any Error {
         guard var failure = error as? DataError, failure.kind != .Connection else {
             return error
         }
 
-        let place = index < statements.count ? "statement \(index + 1) of \(statements.count)" : "the end of the batch"
-        failure.message = "\(place): \(failure.message)"
+        failure.statementIndex = index < statements.count ? index : none
         return failure
     }
 
@@ -264,7 +263,9 @@ final class StatementBatch {
                 // Given the next statement for the data, the server ends the
                 // session.
                 if error.kind == .Connection {
-                    throw DataError(.Connection, "statement \(counts.count + 1) of \(statements.count): \(refusal.message), and the session ended by it")
+                    var failure = DataError(.Connection, "\(refusal.message), and the session ended by it")
+                    failure.statementIndex = counts.count
+                    throw failure
                 }
 
                 throw refusal

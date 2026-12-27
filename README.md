@@ -64,6 +64,10 @@ or PgBouncer is older than 1.21, which has no such setting:
   without a name; one that gives rows takes two round trips, a batch still one.
 - Do not call `Connection.prepare`, which prepares a statement in any case.
 
+In that mode also put `No Reset On Close=true` where a `DataSource` is used: it
+resets a session before it lends a connection again, and PgBouncer would give
+that to any session it has free.
+
 Tested with PgBouncer 1.25, with the setting at 100 and at 0.
 
 ## Building

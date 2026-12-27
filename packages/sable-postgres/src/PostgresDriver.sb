@@ -8,10 +8,9 @@ import Wire
 /// which `PostgresSettings` lists; that of a `postgresql://` address is
 /// `PostgresSettings.connectionString(ofAddress:)`.
 ///
-/// A `DataSource` lends a connection with the session as the last borrower
-/// left it (#89): begin transactions by `transaction` or `begin` and not by
-/// SQL, and set what a session is to have in the connection string, or by
-/// `SET LOCAL`.
+/// A `DataSource` lends a connection with its session reset: what the last
+/// borrower set by SQL, or left open, is gone. What every session is to have
+/// goes in the connection string.
 ///
 /// ```sable
 /// import Sable.Data
@@ -67,7 +66,6 @@ public struct PostgresDriver: DataDriver {
         settings.tls = given.tls ?? TlsSettings.standard(for: given.endpoint)
         do {
             let session = try await PostgresSession.connect(settings)
-            session.transport.makeSteady()
             return PostgresConnection(session, settings, catalog)
         } catch {
             if case .Wire(.Io(.Canceled)) = error {

@@ -15,10 +15,9 @@ module Postgres
 // two databases have the same ones, and SQL's casts and functions reach all
 // that a text does not.
 //
-// Waiting on Sable: a cancelled task's socket (#88), and a pool that lets a
-// driver reset a session (#89), and an error with the place of a batch's
-// statement (#90), and the derived '==' of a private type in its own file
-// (#91).
+// Waiting on Sable: the derived '==' of a private type in its own file
+// (#91), and a statement stopped when its task is cancelled between two rows
+// (#92).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

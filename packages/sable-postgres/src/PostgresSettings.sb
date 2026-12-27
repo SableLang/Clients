@@ -72,6 +72,12 @@ public struct PostgresSettings: Sendable {
     /// The use of a statement by which it is prepared, 1 being its first.
     public var usesBeforePreparing: Int = 2
 
+    /// Whether a pool's connection has its session reset before it is lent
+    /// again, a round trip each time. Without, the next to borrow it finds
+    /// the settings, temporary tables, locks and transaction the last one
+    /// left by SQL.
+    public var resetsSession: Bool = true
+
     /// The longest message taken from the server, a row being one.
     public var maximumMessageByteCount: Int = 64 << 20
 
@@ -158,6 +164,13 @@ public struct PostgresSettings: Sendable {
                 case "fetchsize" => {
                     let count = try PostgresSettings.whole(value, "Fetch Size", 0...1_000_000_000)
                     rowsPerFetch = count == 0 ? none : count
+                }
+                case "noresetonclose" => {
+                    resetsSession = match value.trimmed().lowercased() {
+                        case "true"  => false
+                        case "false" => true
+                        default      => throw DataError(.Usage, "No Reset On Close is true or false")
+                    }
                 }
                 case "maxautoprepare"       => maximumPreparedStatements = try PostgresSettings.whole(value, "Max Auto Prepare", 0...10000)
                 case "autoprepareminusages" => usesBeforePreparing = try PostgresSettings.whole(value, "Auto Prepare Min Usages", 1...1_000_000)

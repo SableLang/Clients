@@ -179,8 +179,8 @@ public final class PostgresConnection: DriverConnection {
     ///
     /// Outside a transaction they are one of their own: if one fails, none is
     /// done, where run one by one those before it would be. What PostgreSQL
-    /// runs in no transaction, as `VACUUM`, is not for a batch. An error says
-    /// which statement's it is.
+    /// runs in no transaction, as `VACUUM`, is not for a batch. An error has
+    /// the place of its statement (`DataError.statementIndex`).
     public async fn executeBatch(_ given: Statement[]) throws -> Int[] {
         if given.isEmpty {
             return []
@@ -191,7 +191,7 @@ public final class PostgresConnection: DriverConnection {
             return try await batch.run()
         } catch {
             if !batch.canRunAgain(error) {
-                throw batch.named(error)
+                throw batch.placed(error)
             }
         }
 
@@ -201,7 +201,7 @@ public final class PostgresConnection: DriverConnection {
         do {
             return try await again.run()
         } catch {
-            throw again.named(error)
+            throw again.placed(error)
         }
     }
 
@@ -340,6 +340,23 @@ public final class PostgresConnection: DriverConnection {
 
     // MARK: The connection
 
+    /// What a program did to the session by SQL undone, for the next to
+    /// borrow the connection from a pool: an open transaction rolled back,
+    /// and all that `DISCARD ALL` drops but the prepared statements. A round
+    /// trip, unless the settings leave it out (`resetsSession`).
+    public async fn reset() throws {
+        if !settings.resetsSession {
+            return
+        }
+
+        if session.status != .Idle {
+            _ = try await run("ROLLBACK", isCancellable: true)
+        }
+
+        let sql = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+        _ = try await run(sql, isCancellable: true)
+    }
+
     public fn cancel() {
         canceller.cancel()
     }
@@ -354,7 +371,7 @@ public final class PostgresConnection: DriverConnection {
     public async fn close() {
         let socket = session.transport
         let deadline = Deadline(after: settings.cancellationTimeout) { socket.close() }
-        await session.close()
+        await withTaskCancellationShield { await session.close() }
         _ = deadline.end()
     }
 
@@ -389,7 +406,7 @@ public final class PostgresConnection: DriverConnection {
 
     async fn send(_ messages: FrontendMessage[]) throws(DataError) {
         do {
-            try await session.send(messages)
+            try await withTaskCancellationShield { try await session.send(messages) }
         } catch {
             canceller.end()
             throw error.dataError
@@ -401,7 +418,7 @@ public final class PostgresConnection: DriverConnection {
     /// `.Connection` where it is not to be again.
     async fn receive() throws(DataError) -> BackendMessage {
         do {
-            let message = try await session.receive()
+            let message = try await take()
             if case .ReadyForQuery(_) = message {
                 canceller.end()
             }
@@ -419,17 +436,26 @@ public final class PostgresConnection: DriverConnection {
         }
     }
 
+    /// The server's next message, in a cancelled task too: a statement that is
+    /// stopped is still read to its end, or the next would read its answers.
+    /// The server is asked to stop it, which ends it soon.
+    async fn take() throws(PostgresError) -> BackendMessage {
+        return try await withTaskCancellationShield { try await session.receive() }
+    }
+
     async fn failure(_ given: DataError) -> DataError {
         var error = given
         if isOpenEnded {
             // Without its end, the server says no more.
             isOpenEnded = false
-            try? await session.transport.settle()
-            try? await session.send([.Sync])
+            try? await withTaskCancellationShield {
+                try await session.transport.settle()
+                try await session.send([.Sync])
+            }
         }
 
         while error.kind != .Connection {
-            guard let message = try? await session.receive() else {
+            guard let message = try? await take() else {
                 error.kind = .Connection
                 break
             }
@@ -470,6 +496,7 @@ public final class PostgresConnection: DriverConnection {
                 case .ParseComplete                   => { }
                 case .CloseComplete                   => { }
                 case .NoData                          => { }
+                case .DataRow(_)                      => { }
                 default                               => throw await lost(.Malformed(what: "a message that has no place in a command's answer"))
             }
         }

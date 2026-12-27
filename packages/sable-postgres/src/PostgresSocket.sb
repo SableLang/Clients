@@ -4,95 +4,44 @@ import Sable.Concurrency
 import Sable.IO
 import Wire
 
-/// A session's socket, which can be made steady: read and written to the
-/// end in a task that is cancelled too.
+/// A session's socket, which can be written behind: a write then returns at
+/// once and is done while the task reads.
 ///
-/// A plain socket throws at every read in such a task. A statement stopped
-/// midway is still to be read to its end, or the next would read its
-/// answers; the server is asked to stop it instead, which ends it soon.
+/// A batch longer than the buffers between is taken by a server only as its
+/// answers are read, so neither side may wait for the other.
 ///
 /// ```sable
 /// fn opened(_ endpoint: WireEndpoint) async throws -> PostgresSocket {
-///     let socket = PostgresSocket(try await WireSocket.connect(to: endpoint))
-///     socket.makeSteady()
-///     return socket
+///     return PostgresSocket(try await WireSocket.connect(to: endpoint))
 /// }
 /// ```
 @immutable
 public final class PostgresSocket: AsyncReader, AsyncWriter {
     let socket: WireSocket
-    let isSteady: Atomic<Bool> = Atomic(false)
     let behind: Mutex<WritesBehind> = Mutex(WritesBehind())
 
     public init(_ socket: WireSocket) {
         self.socket = socket
     }
 
-    /// From now on a cancelled task reads and writes as any other does.
-    public fn makeSteady() {
-        isSteady.store(true)
-    }
-
-    // Sable has no way to wait in a cancelled task but in a task of its own
-    // (#88, a workaround until Rikarin/Sable#1666): a read makes one only once it
-    // was cancelled, by which no byte is lost. A write that is cancelled may
-    // have sent a part, and so is in one from the start.
-
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
-        do {
-            return try await socket.read(upTo: count)
-        } catch {
-            guard case .Canceled = error, isSteady.load() else {
-                throw error
-            }
-        }
-
-        return try await readApart(upTo: count)
+        return try await socket.read(upTo: count)
     }
 
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        do {
-            return try await socket.read(into: &bytes)
-        } catch {
-            guard case .Canceled = error, isSteady.load() else {
-                throw error
-            }
-        }
-
-        let got = try await readApart(upTo: bytes.count)
-        for i in 0..<got.count {
-            bytes[i] = got[i]
-        }
-
-        return got.count
-    }
-
-    async fn readApart(upTo count: Int) throws(IoError) -> U8[] {
-        let socket = self.socket
-        let (bytes, failure) = await Task.detached { () -> (U8[], IoError?) in
-            do {
-                return (try await socket.read(upTo: count), none)
-            } catch {
-                return ([], error)
-            }
-        }.value
-
-        if let failure {
-            throw failure
-        }
-
-        return bytes
+        return try await socket.read(into: &bytes)
     }
 
     public fn write(_ bytes: U8[:]) async throws(IoError) {
-        if !isSteady.load() {
+        if !behind.withLock({ $0.isOn }) {
+            try await settle()
             try await socket.write(bytes)
             return
         }
 
         let socket = self.socket
         let owned = bytes.toArray()
-        let isBehind = behind.withLock { (state: inout WritesBehind) in
+        behind.withLock { (state: inout WritesBehind) in
             let before = state.last
             state.last = Task.detached {
                 if let failure = await before?.value {
@@ -106,18 +55,10 @@ public final class PostgresSocket: AsyncReader, AsyncWriter {
                     return error
                 }
             }
-
-            return state.isOn
-        }
-
-        if !isBehind {
-            try await settle()
         }
     }
 
-    /// Whether a write returns at once, and is done while the task reads: one
-    /// longer than the buffers between is taken by a server only as its
-    /// answers are. For a steady socket.
+    /// Whether writes are done behind from now on.
     fn setWritingBehind(_ isOn: Bool) {
         behind.withLock { $0.isOn = isOn }
     }

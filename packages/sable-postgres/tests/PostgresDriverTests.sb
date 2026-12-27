@@ -256,7 +256,8 @@ async fn cancellingAndLosing() throws {
     let server = try await start()
     let watcher = try await open(server)
     let running = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1 AND pid <> pg_backend_pid()"
-    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server), options: PoolOptions(maximumCount: 1))
+    // Not reset, as a pool drops a connection whose reset was cancelled.
+    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server, "No Reset On Close=true"), options: PoolOptions(maximumCount: 1))
     let backend = "SELECT pg_backend_pid()"
     let first = try await source.query(Int.self, backend)
 
@@ -277,12 +278,13 @@ async fn cancellingAndLosing() throws {
     expect(try await source.query(Int.self, backend) == first)
 
     // Cancelled among the rows, in a transaction, which is rolled back in
-    // the cancelled task.
+    // the cancelled task. Not more rows, as all are read if the cancel falls
+    // between two reads (#92, a workaround).
     let begun = Oneshot<Bool>()
     let reading = Task.spawn {
         do {
             try await source.transaction { transaction in
-                let rows = try await transaction.connection.query("SELECT generate_series(1, 2000000000)")
+                let rows = try await transaction.connection.query("SELECT generate_series(1, 3000000)")
                 _ = try await rows.next()
                 begun.send(true)
                 while (try await rows.next()) != none { }
@@ -425,6 +427,48 @@ async fn aCancelledLoginLeavesNoConnection() throws {
 fn isFoundByItsName() {
     DataDrivers.register(PostgresDriver())
     expect(DataDrivers.named("PostgreSQL")?.name == "postgresql")
+}
+
+/// What one borrower of a pool's connection leaves by SQL, the next does not
+/// find; its prepared statements stay.
+@test
+async fn aPooledSessionIsReset() throws {
+    let server = try await start()
+    let pool = PoolOptions(maximumCount: 1)
+    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server, "Search Path=pg_catalog"), options: pool)
+    let backend = (try await source.query(Int.self, "SELECT pg_backend_pid()"))[0]
+    let prepared = "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 5%'"
+    for sql in [
+        "SET search_path TO elsewhere", "CREATE TEMP TABLE left_over (n int)", "SET ROLE pg_monitor", "SELECT pg_advisory_lock(7)", "LISTEN news",
+        "DECLARE c CURSOR WITH HOLD FOR SELECT 1", "BEGIN", "SELECT 5", "SELECT 5",
+    ] {
+        _ = try await source.execute(sql)
+        let found = try await source.query(
+            String.self,
+            "SELECT concat_ws(',', current_setting('search_path'), current_user, to_regclass('pg_temp.left_over'), (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'), (SELECT count(*) FROM pg_listening_channels()), (SELECT count(*) FROM pg_cursors WHERE is_holdable))"
+        )
+        expect(found == ["pg_catalog,postgres,0,0,0"], "\(sql) left \(found)")
+        // Refused outside a transaction.
+        let refused = await expectThrows(DataError.self) { _ = try await source.execute("SAVEPOINT a") }
+        expect(refused?.sqlState?.code == "25P01", "\(sql) left a transaction")
+        expect(try await source.query(Int.self, "SELECT pg_backend_pid()") == [backend])
+    }
+
+    expect(try await source.query(Int.self, prepared) == [1])
+
+    // A failed transaction too.
+    _ = try await source.withConnection { connection in
+        _ = try await connection.execute("BEGIN")
+        _ = try? await connection.execute("SELECT 1/0")
+    }
+
+    expect(try await source.query(Int.self, "SELECT pg_backend_pid()") == [backend])
+    try await source.drain()
+
+    let without = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server, "No Reset On Close=true"), options: pool)
+    _ = try await without.execute("SET search_path TO elsewhere")
+    expect(try await without.query(String.self, "SHOW search_path") == ["elsewhere"])
+    try await without.drain()
 }
 
 /// Every type there and back through the server, at its limits, and with the
@@ -675,29 +719,29 @@ async fn batches() throws {
             }
 
             let error = await failure { _ = try await connection.executeBatch(given) }
-            expect(error.kind == kind && error.message.hasPrefix("statement 3 of \(given.count): "), "\(bad.sql): \(error)")
+            expect(error.kind == kind && error.statementIndex == 2, "\(bad.sql): \(error)")
             expect(try await connection.queryFirst(Int.self, count) == 100, "\(bad.sql) left something done")
         }
     }
 
     let copy = Statement("COPY parts FROM STDIN")
     let last = await failure { _ = try await connection.executeBatch([Statement(insert, [.Int(1000)]), copy]) }
-    expect(last.kind == .Usage && last.message.hasPrefix("statement 2 of 2: COPY FROM"))
+    expect(last.kind == .Usage && last.statementIndex == 1 && last.message.hasPrefix("COPY FROM"))
     let other = try await open(server)
     let midway = await failure { _ = try await other.executeBatch([Statement(insert, [.Int(1000)]), copy, Statement(count)]) }
-    expect(midway.kind == .Connection && midway.message.hasPrefix("statement 2 of 3: COPY FROM"))
+    expect(midway.kind == .Connection && midway.statementIndex == 1 && midway.message.hasPrefix("COPY FROM"))
     expect(try await connection.queryFirst(Int.self, count) == 100)
 
     // In a transaction, that one is what is failed.
     let transaction = try await connection.begin()
     expect(try await connection.executeBatch([Statement(insert, [.Int(1000)]), Statement(""), Statement("DELETE FROM parts WHERE id < 10")]) == [1, -1, 10])
-    expect((await failure { _ = try await connection.executeBatch([Statement("SELECT 1"), Statement("SELECT 1/0")]) }).message.hasPrefix("statement 2 of 2: "))
+    expect((await failure { _ = try await connection.executeBatch([Statement("SELECT 1"), Statement("SELECT 1/0")]) }).statementIndex == 1)
     try await transaction.rollback()
     expect(try await connection.queryFirst(Int.self, count) == 100)
 
     // What only the end finds wrong.
     let late = await failure { _ = try await connection.executeBatch([Statement("SET CONSTRAINTS ALL DEFERRED"), Statement(insert, [.Int(5)])]) }
-    expect(late.kind == .Constraint && late.message.hasPrefix("the end of the batch: "))
+    expect(late.kind == .Constraint && late.statementIndex == none)
     expect(try await connection.queryFirst(Int.self, count) == 100)
 
     // Values that wait for their types, one of the database's own, of a table
@@ -713,7 +757,7 @@ async fn batches() throws {
     let refused = await failure {
         _ = try await connection.executeBatch([Statement("DELETE FROM log"), Statement("UPDATE log SET at = $1 WHERE n = 1", [.DateTime(at.local)])])
     }
-    expect(refused.kind == .Data && refused.message.hasPrefix("statement 2 of 2: "))
+    expect(refused.kind == .Data && refused.statementIndex == 1)
     expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM log") == 2)
     expect(try await works(connection))
 }
@@ -723,7 +767,8 @@ async fn batches() throws {
 @test
 async fn aCancelledBatchIsWhole() throws {
     let server = try await start()
-    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server), options: PoolOptions(maximumCount: 1))
+    // Not reset, as a pool drops a connection whose reset was cancelled.
+    let source = DataSource(driver: PostgresDriver(), connectionString: try connectionString(server, "No Reset On Close=true"), options: PoolOptions(maximumCount: 1))
     let backend = "SELECT pg_backend_pid()"
     _ = try await source.execute("CREATE TABLE t (n int, turn int)")
     let first = try await source.query(Int.self, backend)
