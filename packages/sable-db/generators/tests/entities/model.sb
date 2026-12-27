@@ -1,0 +1,37 @@
+module Shop
+
+import Db
+import Sable.Serialize
+
+// Db's own is not resolved here (#95).
+struct Many<T> { }
+
+@embeddable
+@derive(Serializable)
+public struct Address {
+    var street: String
+}
+
+@entity(table: "customers", schema: "sales")
+@derive(Serializable)
+public struct Customer {
+    @key(.OnInsert)
+    var id: Int
+
+    var home: Address?
+
+    @hasMany("customerId")
+    var orders: Many<Order> => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int
+
+    @belongsTo("customerId")
+    var customer: Customer => inQuery()
+}

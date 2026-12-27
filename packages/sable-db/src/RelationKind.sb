@@ -1,0 +1,24 @@
+module Db
+
+/// How the rows of two entities belong together, and which of them has the
+/// key of the other.
+///
+/// ```sable
+/// import Db
+///
+/// assert(RelationKind.HasMany != .HasOne)
+/// ```
+@derive(Equatable, Debug)
+public enum RelationKind {
+    /// This one has the key of its one other: an order its customer.
+    BelongsTo
+
+    /// The other has this one's key, and there is one of it at most.
+    HasOne
+
+    /// The others have this one's key: the lines of an order.
+    HasMany
+
+    /// A table between them has both keys: the tags of an order.
+    ManyToMany
+}

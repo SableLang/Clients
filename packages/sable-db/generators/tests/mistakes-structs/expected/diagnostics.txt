@@ -1,0 +1,8 @@
+error S3232 model.sb:44:1: embeddable: 'Empty' has no fields, and so no columns
+error S3232 model.sb:6:1: entity: 'NoKey' has no key: put @key on the field, or fields, that tell its rows apart
+error S3232 model.sb:12:1: entity: 'NotSerializable' is read from rows as a Serializable: add @derive(Serializable)
+error S3232 model.sb:18:1: entity: 'Generic' is generic, and a table is of one type
+error S3232 model.sb:25:1: entity: @entity is for a struct, and 'Kind' is none
+error S3232 model.sb:30:1: entity: @entity takes 'table:', 'schema:', 'naming:', and not 'name'
+error S3232 model.sb:37:1: entity: 'table:' is a name, as a string literal
+error S3232 model.sb:37:1: entity: 'naming:' is .SnakeCase or .AsWritten

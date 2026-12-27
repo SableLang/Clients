@@ -1,0 +1,13 @@
+// Written by the generator 'embeddable' for 'Empty' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Empty: Db.Embeddable {
+    public static const fn embeddedColumns() -> Db.EntityColumn[] {
+        var columns: Db.EntityColumn[] = []
+        return columns
+    }
+}
+

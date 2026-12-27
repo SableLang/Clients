@@ -1,0 +1,20 @@
+module Db
+
+/// When the database makes a column's value itself.
+///
+/// ```sable
+/// import Db
+///
+/// assert(ColumnGeneration.OnInsert != .Never)
+/// ```
+@derive(Equatable, Debug)
+public enum ColumnGeneration {
+    /// The program gives it.
+    Never
+
+    /// As the row is inserted: a key it counts up, or a default.
+    OnInsert
+
+    /// At each write: a computed column.
+    Always
+}

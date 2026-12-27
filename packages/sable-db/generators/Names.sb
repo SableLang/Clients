@@ -1,0 +1,79 @@
+module DbGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// `fullName` as `full_name`, `customerID` as `customer_id` and `HTMLText` as
+// `html_text`.
+fn snakeCase(_ name: String) -> String {
+    let chars = name.toArray()
+    var words = ""
+    for i in 0..<chars.count {
+        let char = chars[i]
+        if char.isUppercase && i > 0 && chars[i - 1] != '_' {
+            let endsWord = !chars[i - 1].isUppercase
+            let startsWord = i + 1 < chars.count && chars[i + 1].isLowercase
+            if endsWord || startsWord {
+                words += "_"
+            }
+        }
+
+        words += "\(char)".lowercased()
+    }
+
+    return words
+}
+
+// The text as a string literal of Sable's.
+fn literal(_ text: String) -> String {
+    return "\"\(text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"").replacing("\n", with: "\\n"))\""
+}
+
+fn literals(_ all: String[]) -> String {
+    return "[\(all.map { literal($0) }.joined(separator: ", "))]"
+}
+
+// Whether names stay as they are written: `naming: .AsWritten`. The labels
+// are those the attribute takes, and any other is an error.
+fn naming(_ attribute: AttributeUse, _ labels: String[], _ output: inout Output) -> Bool {
+    for argument in attribute.arguments {
+        if !labels.contains(argument.label) {
+            output.error("@\(attribute.name) takes \(labels.map { "'\($0):'" }.joined(separator: ", ")), and not '\(argument.label.isEmpty ? argument.text : argument.label)'")
+        } else if argument.label != "naming" && (argument.string ?? "").isEmpty {
+            output.error("'\(argument.label):' is a name, as a string literal")
+        }
+    }
+
+    let naming = attribute.argument(named: "naming") ?? ".SnakeCase"
+    if naming != ".SnakeCase" && naming != ".AsWritten" {
+        output.error("'naming:' is .SnakeCase or .AsWritten")
+    }
+
+    return naming == ".AsWritten"
+}
+
+// Whether the declaration is a struct that can be read from a row.
+fn isPlainStruct(_ declaration: Declaration, _ output: inout Output) -> Bool {
+    let attribute = declaration.trigger.name
+    if declaration.keyword != "struct" {
+        output.error("@\(attribute) is for a struct, and '\(declaration.name)' is none")
+        return false
+    }
+
+    if !declaration.typeParameters.isEmpty {
+        output.error("'\(declaration.name)' is generic, and a table is of one type")
+        return false
+    }
+
+    if !declaration.conforms(to: "Serializable") {
+        output.error("'\(declaration.name)' is read from rows as a Serializable: add @derive(Serializable)")
+        return false
+    }
+
+    return true
+}
+
+// The field's type without its '?'.
+fn unwrapped(_ type: TypeRef) -> TypeRef {
+    return type.kind == "optional" ? type.arguments[0] : type
+}

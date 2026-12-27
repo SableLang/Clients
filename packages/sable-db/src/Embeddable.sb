@@ -1,0 +1,32 @@
+module Db
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// A struct that is several columns of the tables it is in, as an address is.
+/// `@embeddable` conforms a struct to it.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @embeddable
+/// @derive(Serializable)
+/// struct Address {
+///     var street: String
+///     var postalCode: String?
+/// }
+///
+/// @entity(table: "residents")
+/// @derive(Serializable)
+/// struct Resident {
+///     @key
+///     var id: Int
+///     var address: Address
+/// }
+///
+/// assert(Resident.entityModel().column("address.postalCode")?.name == "address_postal_code")
+/// ```
+public protocol Embeddable {
+    /// Its columns, named after its fields alone.
+    static const fn embeddedColumns() -> EntityColumn[]
+}

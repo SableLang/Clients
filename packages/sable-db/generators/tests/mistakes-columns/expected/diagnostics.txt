@@ -1,0 +1,17 @@
+error S3232 model.sb:19:9: embeddable: @key is for a field of an @entity
+error S3232 model.sb:26:9: entity: a key is never NULL, and 'id' is optional
+error S3232 model.sb:28:9: entity: no column holds a 'Money': make it @embeddable for a column for each of its fields, or say what it is stored as with @column(as: .Text)
+error S3232 model.sb:29:9: entity: no column holds a 'String[]'
+error S3232 model.sb:30:9: entity: no column holds a 'U64'
+error S3232 model.sb:34:9: entity: @version is for one column, and 'home' is several
+error S3232 model.sb:40:9: entity: 'second' has the column 'PRICE_1', as 'first' has: name one with @column(name:)
+error S3232 model.sb:43:9: entity: 'name:' is the column's name, as a string literal
+error S3232 model.sb:46:9: entity: 'as:' is one of .Boolean, .Integer, .Float, .Decimal, .Text, .Bytes, .Uuid, .Date, .Time, .DateTime, .Timestamp, .Interval
+error S3232 model.sb:49:9: entity: 'length:' is not for a column of 'Int'
+error S3232 model.sb:52:9: entity: @column takes 'name:', 'as:', 'length:', 'precision:' and 'scale:', and not 'size'
+error S3232 model.sb:58:9: entity: a version is of its own, and never NULL
+error S3232 model.sb:61:9: entity: @generated takes .OnInsert or .Always
+error S3232 model.sb:64:9: entity: @key takes .OnInsert, or nothing
+error S3232 model.sb:68:9: entity: write @key(.OnInsert) for a key the database makes
+error S3232 model.sb:55:9: entity: a row has one version, and 'home' is it already
+error S3232 model.sb:77:9: entity: 'Color' is no Serializable, so it is not read from a column

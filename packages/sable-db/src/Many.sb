@@ -1,0 +1,43 @@
+module Db
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+/// The rows of a relationship to many, for a query's closures alone: a value
+/// of it is never made, and its members have no other meaning than in SQL.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "items")
+/// @derive(Serializable)
+/// struct Item {
+///     @key(.OnInsert)
+///     var id: Int
+///     var basketId: Int
+/// }
+///
+/// @entity(table: "baskets")
+/// @derive(Serializable)
+/// struct Basket {
+///     @key(.OnInsert)
+///     var id: Int
+///
+///     @hasMany("basketId")
+///     var items: Many<Item> => inQuery()
+/// }
+///
+/// assert(Basket.entityModel().relation("items")?.kind == .HasMany)
+/// ```
+public struct Many<T> {
+    /// Whether one of them is as the closure says.
+    public fn contains(_ _matches: (T) -> Bool) -> Bool => inQuery()
+
+    /// How many there are.
+    public fn count() -> Int => inQuery()
+}
+
+/// What a relationship's property is outside of a query: nothing, so asking
+/// for it ends the program. The rows of a relationship are no part of an
+/// entity's value, and are loaded beside it.
+public fn inQuery<T>() -> T => fatalError("a relationship is there in a query's closures alone: load its rows beside the entity")

@@ -1,0 +1,54 @@
+module Db
+
+/// A relationship of an entity: the property a query names it by, and what
+/// it leads to.
+public struct EntityRelation {
+    /// The property.
+    public let name: String
+
+    public let kind: RelationKind
+
+    /// The entity it leads to.
+    public let target: any Entity.Type
+
+    /// The fields that have the key of the other side: this entity's of
+    /// `.BelongsTo`, the target's of `.HasOne` and `.HasMany`, and those of
+    /// the table between, with this one's key, of `.ManyToMany`.
+    public let fields: String[]
+
+    /// Whether there may be none of it.
+    public let isOptional: Bool
+
+    /// The entity of the table between, and its fields with the target's key.
+    public let through: (any Entity.Type)?
+    public let throughFields: String[]
+
+    public const init(
+        _ name: String, _ kind: RelationKind, _ target: any Entity.Type, fields: String[], isOptional: Bool = false,
+        through: (any Entity.Type)? = none, throughFields: String[] = []
+    ) {
+        self.name = name
+        self.kind = kind
+        self.target = target
+        self.fields = fields
+        self.isOptional = isOptional
+        self.through = through
+        self.throughFields = throughFields
+    }
+
+    /// The joins from a row of the entity it is of to those of the target:
+    /// one, or two where there is a table between.
+    public const fn steps(from source: EntityModel) -> RelationStep[] {
+        let target = self.target.entityModel()
+        if kind == .BelongsTo {
+            return [target.step(source.names(of: fields), target.keyNames())]
+        }
+
+        guard let through = self.through else {
+            return [target.step(source.keyNames(), target.names(of: fields))]
+        }
+
+        let between = through.entityModel()
+        return [between.step(source.keyNames(), between.names(of: fields)), target.step(between.names(of: throughFields), target.keyNames())]
+    }
+}

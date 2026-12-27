@@ -1,0 +1,15 @@
+// Written by the generator 'entity' for 'Colored' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Colored: Db.Entity {
+    public static const fn entityModel() -> Db.EntityModel {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isKey: true))
+        var relations: Db.EntityRelation[] = []
+        return Db.EntityModel(table: "colored", schema: none, columns: columns, relations: relations)
+    }
+}
+

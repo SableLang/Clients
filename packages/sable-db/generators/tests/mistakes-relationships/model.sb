@@ -1,0 +1,90 @@
+module Shop
+
+import Db
+import Sable.Serialize
+
+// Db's own is not resolved here (#95).
+struct Many<T> { }
+
+struct Plain {
+    var id: Int
+}
+
+@entity
+@derive(Serializable)
+struct Customer {
+    @key
+    var id: Int
+
+    @hasMany("customer")
+    var noField: Many<Order> => inQuery()
+
+    @hasMany("name")
+    var wrongType: Many<Order> => inQuery()
+
+    @hasMany("customerId")
+    var notMany: Order => inQuery()
+
+    @hasOne("customerId")
+    var notOptional: Order => inQuery()
+
+    @hasOne("customerId")
+    var many: Many<Order> => inQuery()
+
+    @hasMany(through: Plain.self, "customerId", "orderId")
+    var throughNone: Many<Order> => inQuery()
+
+    @hasMany(through: Between.self, "customerId", "orderId")
+    var throughWrong: Many<Order> => inQuery()
+
+    @hasMany(through: Between.self, "customerId")
+    var throughHalf: Many<Order> => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct Between {
+    @key
+    var customerId: Int
+
+    @key
+    var number: Int
+}
+
+@entity
+@derive(Serializable)
+struct Order {
+    @key
+    var id: Int
+
+    var customerId: Int?
+    var otherId: Int
+    var name: String
+
+    @belongsTo("customerId")
+    var notOptional: Customer => inQuery()
+
+    @belongsTo("otherId")
+    var optional: Customer? => inQuery()
+
+    @belongsTo("missing")
+    var missing: Customer? => inQuery()
+
+    @belongsTo
+    var unnamed: Customer? => inQuery()
+
+    @belongsTo(otherId)
+    var noText: Customer => inQuery()
+
+    @belongsTo("name")
+    var text: Customer => inQuery()
+
+    @belongsTo("otherId")
+    var half: Between => inQuery()
+
+    @belongsTo("otherId")
+    var plain: Plain => inQuery()
+
+    @belongsTo("otherId")
+    var stored: Int
+}

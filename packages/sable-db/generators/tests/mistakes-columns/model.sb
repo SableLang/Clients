@@ -1,0 +1,78 @@
+module Shop
+
+import Db
+import Sable.Serialize
+
+@derive(Serializable)
+struct Money {
+    var cents: Int
+}
+
+enum Color {
+    Red
+}
+
+@embeddable
+@derive(Serializable)
+struct Address {
+    @key
+    var street: String
+}
+
+@entity
+@derive(Serializable)
+struct Everything {
+    @key
+    var id: Int?
+
+    var price: Money
+    var tags: String[]
+    var big: U64
+    var address: Address
+
+    @version
+    var home: Address
+
+    @column(name: "price_1")
+    var first: Int
+
+    @column(name: "PRICE_1")
+    var second: Int
+
+    @column(name: 5)
+    var third: Int
+
+    @column(as: .Json)
+    var fourth: String
+
+    @column(length: 5)
+    var fifth: Int
+
+    @column(size: 5)
+    var sixth: Int
+
+    @version
+    var seventh: Int
+
+    @version
+    var eighth: Int?
+
+    @generated
+    var ninth: Int
+
+    @key(.Always)
+    var tenth: Int
+
+    @key
+    @generated(.OnInsert)
+    var eleventh: Int
+}
+
+@entity
+@derive(Serializable)
+struct Colored {
+    @key
+    var id: Int
+
+    var color: Color
+}

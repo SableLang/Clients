@@ -1,0 +1,88 @@
+module Db
+
+/// What an entity is in the database: its table, columns and relationships.
+/// `@entity` writes it, and it can be read while compiling.
+///
+/// ```sable
+/// import Db
+///
+/// const model: EntityModel = EntityModel(table: "customers", columns: [
+///     EntityColumn("id", "id", .Integer(bits: 64), isKey: true, generation: .OnInsert),
+///     EntityColumn("fullName", "full_name", .Text(length: none)),
+/// ])
+/// assert(model.column("fullName")?.name == "full_name" && model.column("name") == none)
+/// assert(model.keyNames() == ["id"])
+/// ```
+public struct EntityModel {
+    public let table: String
+
+    /// The schema the table is in; none for the connection's own.
+    public let schema: String?
+
+    public let columns: EntityColumn[]
+    public let relations: EntityRelation[]
+
+    public const init(table: String, schema: String? = none, columns: EntityColumn[], relations: EntityRelation[] = []) {
+        self.table = table
+        self.schema = schema
+        self.columns = columns
+        self.relations = relations
+    }
+
+    /// The column of the field: `fullName`, `address.street`.
+    public const fn column(_ field: String) -> EntityColumn? {
+        for column in columns {
+            if column.field == field {
+                return column
+            }
+        }
+
+        return none
+    }
+
+    /// The relationship of the property.
+    public const fn relation(_ name: String) -> EntityRelation? {
+        for relation in relations {
+            if relation.name == name {
+                return relation
+            }
+        }
+
+        return none
+    }
+
+    /// The names of the key's columns, in the order of the fields.
+    public const fn keyNames() -> String[] {
+        var names: String[] = []
+        for column in columns {
+            if column.isKey {
+                names.append(column.name)
+            }
+        }
+
+        return names
+    }
+
+    // The names of the fields' columns. `@entity` has checked that they are
+    // there.
+    const fn names(of fields: String[]) -> String[] {
+        var names: String[] = []
+        for field in fields {
+            if let column = column(field) {
+                names.append(column.name)
+            }
+        }
+
+        return names
+    }
+
+    // The join of this table, the columns of the one before first.
+    const fn step(_ from: String[], _ to: String[]) -> RelationStep {
+        var pairs: (from: String, to: String)[] = []
+        for i in 0..<to.count {
+            pairs.append((from: from[i], to: to[i]))
+        }
+
+        return RelationStep(table: table, schema: schema, columns: pairs)
+    }
+}

@@ -1,0 +1,14 @@
+// Written by the generator 'embeddable' for 'Address' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Address: Db.Embeddable {
+    public static const fn embeddedColumns() -> Db.EntityColumn[] {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("street", "street", .Text(length: none)))
+        return columns
+    }
+}
+

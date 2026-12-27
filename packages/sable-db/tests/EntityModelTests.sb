@@ -1,0 +1,290 @@
+module EntityModelTests
+
+import Db
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// What @entity makes of a model with every kind of column and relationship.
+
+@derive(Serializable)
+enum Status {
+    Open
+    Shipped
+}
+
+/// A type of the program's, encoded as text.
+struct Email: Serializable {
+    var text: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeString(text)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Email {
+        return Email(text: try decoder.decodeString())
+    }
+}
+
+@embeddable
+@derive(Serializable)
+struct Place {
+    var latitude: F64
+    var longitude: F64?
+}
+
+@embeddable
+@derive(Serializable)
+struct Address {
+    var street: String
+
+    @column(name: "zip", length: 10)
+    var postalCode: String?
+
+    var place: Place
+}
+
+@entity(table: "customers", schema: "sales")
+@derive(Serializable)
+struct Customer {
+    @key(.OnInsert)
+    var id: Int
+
+    @column(length: 200)
+    var fullName: String
+
+    @column(as: .Text, length: 320)
+    var email: Email?
+
+    var home: Address
+
+    @column(name: "work")
+    var office: Address?
+
+    @hasMany("customerId")
+    var orders: Many<Order> => inQuery()
+
+    @hasOne("customerId")
+    var profile: Profile? => inQuery()
+}
+
+/// Its key is the customer's.
+@entity
+@derive(Serializable)
+struct Profile {
+    @key
+    var customerId: Int
+
+    var about: String
+
+    @belongsTo("customerId")
+    var customer: Customer => inQuery()
+}
+
+@entity(table: "orders")
+@derive(Serializable)
+struct Order {
+    @key
+    var id: UUID
+
+    var customerId: Int?
+    var parentId: UUID?
+
+    @column(precision: 12, scale: 2)
+    var total: Decimal
+
+    var status: Status
+
+    @version
+    var version: Int
+
+    @generated(.OnInsert)
+    var placedAt: UtcDateTime
+
+    @generated(.Always)
+    var totalText: String
+
+    var note = "none"
+
+    /// Not a column.
+    var isLarge: Bool => total > Decimal(100)
+
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
+
+    @belongsTo("parentId")
+    var parent: Order? => inQuery()
+
+    @hasMany(through: OrderTag.self, "orderId", "tagId")
+    var tags: Many<Tag> => inQuery()
+
+    @hasMany("orderId")
+    var parts: Many<Part> => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct OrderTag {
+    @key
+    var orderId: UUID
+
+    @key
+    var tagId: I32
+}
+
+@entity(naming: .AsWritten)
+@derive(Serializable)
+struct Tag {
+    @key
+    var id: I32
+
+    var shownName: String
+}
+
+@entity
+@derive(Serializable)
+struct Part {
+    @key
+    var orderId: UUID
+
+    @key
+    var line: I16
+
+    @hasMany("orderId", "partLine")
+    var serials: Many<Serial> => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct Serial {
+    @key
+    var number: String
+
+    var orderId: UUID
+    var partLine: I16
+
+    @belongsTo("orderId", "partLine")
+    var part: Part => inQuery()
+}
+
+@entity
+@derive(Serializable)
+struct EveryType {
+    @key
+    var customerID: I64
+
+    var a: Bool
+    var b: I8
+    var c: U16
+    var d: U32
+    var e: F32
+    var f: F64
+
+    @column(length: 16)
+    var g: U8[]
+
+    var HTMLText: String
+    var line2: Date
+    var h: TimeOfDay
+    var i: LocalDateTime?
+    var j: Duration
+    var k: Decimal
+}
+
+@test
+fn columnsOfEveryKind() {
+    const model: EntityModel = EveryType.entityModel()
+    expect(model.table == "every_type" && model.schema == none && model.relations.isEmpty)
+    expect(model.columns == [
+        EntityColumn("customerID", "customer_id", .Integer(bits: 64), isKey: true),
+        EntityColumn("a", "a", .Boolean),
+        EntityColumn("b", "b", .Integer(bits: 16)),
+        EntityColumn("c", "c", .Integer(bits: 32)),
+        EntityColumn("d", "d", .Integer(bits: 64)),
+        EntityColumn("e", "e", .Float(bits: 32)),
+        EntityColumn("f", "f", .Float(bits: 64)),
+        EntityColumn("g", "g", .Bytes(length: 16)),
+        EntityColumn("HTMLText", "html_text", .Text(length: none)),
+        EntityColumn("line2", "line2", .Date),
+        EntityColumn("h", "h", .Time),
+        EntityColumn("i", "i", .DateTime, isOptional: true),
+        EntityColumn("j", "j", .Interval),
+        EntityColumn("k", "k", .Decimal(precision: none, scale: none)),
+    ])
+}
+
+@test
+fn whatTheAttributesSay() {
+    const model: EntityModel = Order.entityModel()
+    expect(model.columns.map { $0.name } == ["id", "customer_id", "parent_id", "total", "status", "version", "placed_at", "total_text", "note"])
+    expect(model.column("total")?.type == .Decimal(precision: 12, scale: 2) && model.column("status")?.type == .Text(length: none))
+    expect(model.column("version")?.isVersion == true && model.columns.filter { $0.isVersion }.count == 1)
+    expect(model.column("placedAt")?.generation == .OnInsert && model.column("totalText")?.generation == .Always)
+    expect(model.column("id")?.type == .Uuid && model.column("id")?.generation == .Never)
+    expect(model.column("isLarge") == none && model.column("placed_at") == none)
+    const tag: EntityModel = Tag.entityModel()
+    expect(tag.table == "Tag" && tag.column("shownName")?.name == "shownName")
+}
+
+@test
+fn aStructInSeveralColumns() {
+    const model: EntityModel = Customer.entityModel()
+    expect(model.table == "customers" && model.schema == "sales" && model.keyNames() == ["id"])
+    expect(model.column("id")?.generation == .OnInsert && model.column("email")?.type == .Text(length: 320))
+    let columns = model.columns.filter { $0.field.contains(".") }
+    expect(columns == [
+        EntityColumn("home.street", "home_street", .Text(length: none)),
+        EntityColumn("home.postalCode", "home_zip", .Text(length: 10), isOptional: true),
+        EntityColumn("home.place.latitude", "home_place_latitude", .Float(bits: 64)),
+        EntityColumn("home.place.longitude", "home_place_longitude", .Float(bits: 64), isOptional: true),
+        EntityColumn("office.street", "work_street", .Text(length: none), isOptional: true),
+        EntityColumn("office.postalCode", "work_zip", .Text(length: 10), isOptional: true),
+        EntityColumn("office.place.latitude", "work_place_latitude", .Float(bits: 64), isOptional: true),
+        EntityColumn("office.place.longitude", "work_place_longitude", .Float(bits: 64), isOptional: true),
+    ])
+}
+
+/// The joins to a relationship, as text.
+const fn joins(_ model: EntityModel, _ name: String) -> String {
+    var all = ""
+    guard let relation = model.relation(name) else {
+        return "no relationship"
+    }
+
+    for step in relation.steps(from: model) {
+        all += "\(step.schema ?? "")/\(step.table)"
+        for (from, to) in step.columns {
+            all += " \(from)=\(to)"
+        }
+
+        all += ";"
+    }
+
+    return all
+}
+
+@test
+fn relationshipsOfEveryKind() {
+    // Entities that lead to each other, and one to itself, are constants too.
+    const customer: String = joins(Order.entityModel(), "customer")
+    const parent: String = joins(Order.entityModel(), "parent")
+    const tags: String = joins(Order.entityModel(), "tags")
+    const orders: String = joins(Customer.entityModel(), "orders")
+    const profile: String = joins(Customer.entityModel(), "profile")
+    const serials: String = joins(Part.entityModel(), "serials")
+    const part: String = joins(Serial.entityModel(), "part")
+    expect(customer == "sales/customers customer_id=id;")
+    expect(parent == "/orders parent_id=id;")
+    expect(tags == "/order_tag id=order_id;/Tag tag_id=id;")
+    expect(orders == "/orders id=customer_id;")
+    expect(profile == "/profile id=customer_id;")
+    expect(serials == "/serial order_id=order_id line=part_line;")
+    expect(part == "/part order_id=order_id part_line=line;")
+    expect(joins(Order.entityModel(), "total") == "no relationship")
+
+    let model = Order.entityModel()
+    expect(model.relations.map { $0.kind } == [.BelongsTo, .BelongsTo, .ManyToMany, .HasMany])
+    expect(model.relation("customer")?.isOptional == true && Profile.entityModel().relation("customer")?.isOptional == false)
+    expect(Customer.entityModel().relation("profile")?.kind == .HasOne)
+}

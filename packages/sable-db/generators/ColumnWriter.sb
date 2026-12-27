@@ -1,0 +1,204 @@
+module DbGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// The columns of a struct's stored fields, as the code that makes them.
+struct ColumnWriter {
+    /// `Db.`, where the file is in another module.
+    let db: String
+    let isAsWritten: Bool
+    let text: TextBuilder = TextBuilder()
+
+    // The columns' names there are, and the field each is of.
+    var names: Dictionary<String, String> = [:]
+
+    static fn columns(of declaration: Declaration, _ isAsWritten: Bool, _ types: inout TypeWriter, _ output: inout Output) -> String {
+        var writer = ColumnWriter(db: types.qualifier("Db"), isAsWritten: isAsWritten)
+        writer.text.appendLine("        var columns: \(writer.db)EntityColumn[] = []")
+        for field in declaration.fields {
+            writer.write(field, &types, &output)
+        }
+
+        if declaration.fields.isEmpty {
+            output.error("'\(declaration.name)' has no fields, and so no columns")
+        }
+
+        return writer.text.build()
+    }
+
+    mutating fn write(_ field: Field, _ types: inout TypeWriter, _ output: inout Output) {
+        let column = field.attribute(named: "column")
+        check(column, field, &output)
+        for relation in ["belongsTo", "hasOne", "hasMany"] {
+            if field.attribute(named: relation) != none {
+                output.error("a relationship is no part of the value: write '\(field.name)' as a computed property, '=> inQuery()'", at: field.location)
+                return
+            }
+        }
+
+        let isOptional = field.resolved.kind == "optional"
+        let type = unwrapped(field.resolved)
+        let name = column?.string(named: "name") ?? (isAsWritten ? field.name : snakeCase(field.name))
+        if let other = names[name.lowercased()] {
+            output.error("'\(field.name)' has the column '\(name)', as '\(other)' has: name one with @column(name:)", at: field.location)
+        }
+
+        names[name.lowercased()] = field.name
+        if type.has(attribute: "embeddable") {
+            for attribute in ["key", "generated", "version"] {
+                if field.attribute(named: attribute) != none {
+                    output.error("@\(attribute) is for one column, and '\(field.name)' is several", at: field.location)
+                }
+            }
+
+            text.appendLine(
+                "        columns.append(contentsOf: \(db)EntityColumn.embedded(\(types.source(type)).embeddedColumns(), in: \(literal(field.name)), named: \(literal(name)), isOptional: \(isOptional)))"
+            )
+            return
+        }
+
+        guard let kind = columnType(type, column, field, &output) else {
+            return
+        }
+
+        let key = field.attribute(named: "key")
+        if key != none && isOptional {
+            output.error("a key is never NULL, and '\(field.name)' is optional", at: field.location)
+        }
+
+        var more = isOptional ? ", isOptional: true" : ""
+        more += key != none ? ", isKey: true" : ""
+        if let when = generation(key, field, &output) {
+            more += ", generation: \(when)"
+        }
+
+        if field.attribute(named: "version") != none {
+            if isOptional || key != none {
+                output.error("a version is of its own, and never NULL", at: field.location)
+            }
+
+            more += ", isVersion: true"
+        }
+
+        text.appendLine("        columns.append(\(db)EntityColumn(\(literal(field.name)), \(literal(name)), \(kind)\(more)))")
+    }
+
+    // When the database makes the value, by @key(…) or @generated(…).
+    fn generation(_ key: AttributeUse?, _ field: Field, _ output: inout Output) -> String? {
+        let generated = field.attribute(named: "generated")
+        if key != none && generated != none {
+            output.error("write @key(.OnInsert) for a key the database makes", at: field.location)
+            return none
+        }
+
+        guard let attribute = key ?? generated else {
+            return none
+        }
+
+        if key != none && attribute.arguments.isEmpty {
+            return none
+        }
+
+        let when = attribute.arguments.count == 1 ? attribute.arguments[0].text : ""
+        if when == ".OnInsert" || when == ".Always" && key == none {
+            return when
+        }
+
+        output.error(key != none ? "@key takes .OnInsert, or nothing" : "@generated takes .OnInsert or .Always", at: field.location)
+        return none
+    }
+
+    fn check(_ column: AttributeUse?, _ field: Field, _ output: inout Output) {
+        for argument in column?.arguments ?? [] {
+            if argument.label == "name" {
+                if (argument.string ?? "").isEmpty {
+                    output.error("'name:' is the column's name, as a string literal", at: field.location)
+                }
+            } else if !["as", "length", "precision", "scale"].contains(argument.label) {
+                output.error("@column takes 'name:', 'as:', 'length:', 'precision:' and 'scale:', and not '\(argument.label.isEmpty ? argument.text : argument.label)'", at: field.location)
+            }
+        }
+    }
+
+    // What the column holds: what the field's type says, or 'as:'.
+    fn columnType(_ type: TypeRef, _ column: AttributeUse?, _ field: Field, _ output: inout Output) -> String? {
+        var kind = ColumnWriter.kind(of: type)
+        if let said = column?.argument(named: "as") {
+            kind = said
+            if !ColumnWriter.kinds.contains(said) {
+                output.error("'as:' is one of \(ColumnWriter.kinds.joined(separator: ", "))", at: field.location)
+                return none
+            }
+        }
+
+        if kind.isEmpty {
+            let hint = type.kind == "struct" && !type.moduleName.hasPrefix("Sable.") ? ": make it @embeddable for a column for each of its fields, or say what it is stored as with @column(as: .Text)" : ""
+            output.error("no column holds a '\(type.short)'\(hint)", at: field.location)
+            return none
+        }
+
+        if (type.kind == "enum" || type.kind == "struct" && type.moduleName != "Sable.Core") && !type.conforms(to: "Serializable") {
+            output.error("'\(type.short)' is no Serializable, so it is not read from a column", at: field.location)
+            return none
+        }
+
+        for label in ["length", "precision", "scale"] {
+            let takes = label == "length" ? kind == ".Text" || kind == ".Bytes" : kind == ".Decimal"
+            if column?.has(label) == true && !takes {
+                output.error("'\(label):' is not for a column of '\(type.short)'", at: field.location)
+            }
+        }
+
+        return match kind {
+            case ".Text" | ".Bytes" => "\(kind)(length: \(column?.argument(named: "length") ?? "none"))"
+            case ".Decimal"         => ".Decimal(precision: \(column?.argument(named: "precision") ?? "none"), scale: \(column?.argument(named: "scale") ?? "none"))"
+            case ".Integer"         => ".Integer(bits: \(ColumnWriter.bits(type)))"
+            case ".Float"           => ".Float(bits: \(type.name == "F32" ? 32 : 64))"
+            case _                  => kind
+        }
+    }
+
+    static let kinds: String[] = [
+        ".Boolean", ".Integer", ".Float", ".Decimal", ".Text", ".Bytes", ".Uuid", ".Date", ".Time", ".DateTime", ".Timestamp", ".Interval",
+    ]
+
+    // The bits an integer needs with a sign, as few databases have a type
+    // without.
+    static fn bits(_ type: TypeRef) -> Int {
+        return match type.name {
+            case "I8" | "U8" | "I16" => 16
+            case "U16" | "I32"       => 32
+            case _                   => 64
+        }
+    }
+
+    static fn kind(of type: TypeRef) -> String {
+        if type.kind == "enum" {
+            return ".Text"
+        }
+
+        if type.kind == "array" {
+            return type.suffix == "[]" && type.arguments[0].name == "U8" && type.arguments[0].kind == "struct" ? ".Bytes" : ""
+        }
+
+        if type.kind != "struct" || !type.moduleName.hasPrefix("Sable.") {
+            return ""
+        }
+
+        return match type.name {
+            case "Bool"                                                      => ".Boolean"
+            case "Int" | "I8" | "I16" | "I32" | "I64" | "U8" | "U16" | "U32" => ".Integer"
+            case "F32" | "F64"                                               => ".Float"
+            case "Decimal"                                                   => ".Decimal"
+            case "String"                                                    => ".Text"
+            case "UUID"                                                      => ".Uuid"
+            case "Date"                                                      => ".Date"
+            case "TimeOfDay"                                                 => ".Time"
+            case "LocalDateTime"                                             => ".DateTime"
+            case "UtcDateTime"                                               => ".Timestamp"
+            case "Duration"                                                  => ".Interval"
+            case _                                                           => ""
+        }
+    }
+}

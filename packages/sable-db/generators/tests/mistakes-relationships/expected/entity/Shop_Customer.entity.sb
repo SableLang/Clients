@@ -1,0 +1,19 @@
+// Written by the generator 'entity' for 'Customer' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Customer: Db.Entity {
+    public static const fn entityModel() -> Db.EntityModel {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isKey: true))
+        var relations: Db.EntityRelation[] = []
+        relations.append(Db.EntityRelation("noField", .HasMany, Order.self, fields: ["customer"]))
+        relations.append(Db.EntityRelation("wrongType", .HasMany, Order.self, fields: ["name"]))
+        relations.append(Db.EntityRelation("throughNone", .ManyToMany, Order.self, fields: ["customerId"], through: Plain.self, throughFields: ["orderId"]))
+        relations.append(Db.EntityRelation("throughWrong", .ManyToMany, Order.self, fields: ["customerId"], through: Between.self, throughFields: ["orderId"]))
+        return Db.EntityModel(table: "customer", schema: none, columns: columns, relations: relations)
+    }
+}
+

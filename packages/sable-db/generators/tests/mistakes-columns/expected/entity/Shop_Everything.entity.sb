@@ -1,0 +1,27 @@
+// Written by the generator 'entity' for 'Everything' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Everything: Db.Entity {
+    public static const fn entityModel() -> Db.EntityModel {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isOptional: true, isKey: true))
+        columns.append(contentsOf: Db.EntityColumn.embedded(Address.embeddedColumns(), in: "address", named: "address", isOptional: false))
+        columns.append(contentsOf: Db.EntityColumn.embedded(Address.embeddedColumns(), in: "home", named: "home", isOptional: false))
+        columns.append(Db.EntityColumn("first", "price_1", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("second", "PRICE_1", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("third", "third", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("fifth", "fifth", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("sixth", "sixth", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("seventh", "seventh", .Integer(bits: 64), isVersion: true))
+        columns.append(Db.EntityColumn("eighth", "eighth", .Integer(bits: 64), isOptional: true, isVersion: true))
+        columns.append(Db.EntityColumn("ninth", "ninth", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("tenth", "tenth", .Integer(bits: 64), isKey: true))
+        columns.append(Db.EntityColumn("eleventh", "eleventh", .Integer(bits: 64), isKey: true))
+        var relations: Db.EntityRelation[] = []
+        return Db.EntityModel(table: "everything", schema: none, columns: columns, relations: relations)
+    }
+}
+

@@ -2,12 +2,13 @@ module Db
 
 // A query layer on Sable.Data, which works with any driver and brings none.
 //
-// Here so far (#29): what Dapper has that Sable.Data has not, a joined row
+// Here so far, what Dapper has that Sable.Data has not (#29): a joined row
 // read as several values, the rows of a one-to-many join as parents with
 // their children, and lists as parameters. They extend Sable.Data's own
-// types, so that there is one way to run a statement.
+// types, so that there is one way to run a statement. And the entities (#31):
+// a struct as a table's row, described by the generators in generators/.
 //
-// Planned in #31 to #37: the typed query builder and its entities, writing,
+// Planned in #32 to #37: the typed query builder, writing,
 // a database's schema and migrations. docs/query-layer.md has the design (#30),
 // and tests/QueryPrototypeTests.sb its prototype.
 //

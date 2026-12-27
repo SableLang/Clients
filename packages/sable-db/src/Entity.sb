@@ -1,0 +1,69 @@
+module Db
+
+// The example's types have names no other example has (#96, Rikarin/Sable#6508).
+
+// `Entity` does not refine Serializable, which what reads rows asks for beside
+// it: `sable check` fails on constants that use an entity's type where it does
+// (#93, Rikarin/Sable#6503).
+
+/// A struct that is a row of a table, a field for each column. `@entity`
+/// conforms a struct to it, and says at the field what it cannot be.
+///
+/// Its columns are its stored fields, named in snake case unless said
+/// otherwise:
+///
+/// - `@entity(table: "orders", schema: "sales")`: the table is the struct's
+///   name in snake case if it is not said. `naming: .AsWritten` leaves names
+///   as they are written.
+/// - `@key`: the key, on each field of it. `@key(.OnInsert)` where the
+///   database makes it.
+/// - `@column(name: "…")`, and `length:`, `precision:` and `scale:`.
+///   `as: .Text` says how a type of the program's is stored, which has to be
+///   what it is encoded as.
+/// - `@generated(.OnInsert)` or `(.Always)`: the database makes the value.
+/// - `@version`: which version of the row this is.
+///
+/// A field of an `@embeddable` struct is its columns, and an enum is the text
+/// of its case.
+///
+/// Its relationships are computed properties, which a query's closures use.
+/// They are no part of a value:
+///
+/// - `@belongsTo("customerId")`: this struct's field has the other's key.
+/// - `@hasOne("orderId")` and `@hasMany("orderId")`: the other's field has
+///   this one's key.
+/// - `@hasMany(through: OrderTag.self, "orderId", "tagId")`: an entity
+///   between has both.
+///
+/// ```sable
+/// import Db
+/// import Sable.Serialize
+///
+/// @entity(table: "payers")
+/// @derive(Serializable)
+/// struct Payer {
+///     @key(.OnInsert)
+///     var id: Int
+///     var fullName: String
+/// }
+///
+/// @entity(table: "invoices")
+/// @derive(Serializable)
+/// struct Invoice {
+///     @key(.OnInsert)
+///     var id: Int
+///     var payerId: Int?
+///
+///     @belongsTo("payerId")
+///     var payer: Payer? => inQuery()
+/// }
+///
+/// const model: EntityModel = Invoice.entityModel()
+/// assert(model.table == "invoices" && model.column("payerId")?.name == "payer_id")
+/// assert(model.relation("payer")?.isOptional == true)
+/// ```
+public protocol Entity {
+    /// Its table, columns and relationships, which can be asked for while
+    /// compiling.
+    static const fn entityModel() -> EntityModel
+}

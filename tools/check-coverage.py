@@ -45,6 +45,10 @@ def main():
     for line in path.read_text(encoding="utf-8").splitlines():
         record, _, value = line.partition(":")
         if record == "SF":
+            if re.search(r"(?:^|/)target/generated/", value.replace("\\", "/")):
+                # A generator's output, which its cases under generators/tests/ test.
+                totals = {}
+                continue
             found = re.search(r"(?:^|/)packages/([^/]+)/", value.replace("\\", "/"))
             if not found:
                 print(f"{value} is in no package")

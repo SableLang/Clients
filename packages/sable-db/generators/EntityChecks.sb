@@ -1,0 +1,82 @@
+module DbGenerators
+
+import Sable.Generators
+import Sable.Text
+
+/// Says at a relationship what is wrong with it in the entities it leads to,
+/// which `entity`, run for one at a time, does not see. It writes nothing.
+@generator("entityChecks", with: ["entity"])
+fn entityChecks(_ pkg: Package, into output: inout Output) {
+    for declaration in pkg.declarations {
+        // A package's own are checked with it.
+        if !declaration.packageName.isEmpty || declaration.keyword != "struct" {
+            continue
+        }
+
+        for property in declaration.properties {
+            for attribute in property.attributes {
+                if property.isComputed && RelationWriter.names.contains(attribute.name) {
+                    check(attribute, property, declaration, pkg, &output)
+                }
+            }
+        }
+    }
+}
+
+fn check(_ attribute: AttributeUse, _ property: Member, _ declaration: Declaration, _ pkg: Package, _ output: inout Output) {
+    guard let type = RelationWriter.target(property), let target = pkg.declarations.first(where: { $0.type?.identity == type.identity }) else {
+        return
+    }
+
+    let fields = attribute.arguments.filter { $0.label.isEmpty }.compactMap { $0.string }
+    if attribute.name == "belongsTo" {
+        compare(fields, of: declaration, target, property, &output)
+        return
+    }
+
+    guard let through = attribute.argument(named: "through") else {
+        compare(fields, of: target, declaration, property, &output)
+        return
+    }
+
+    let name = through.replacing(".self", with: "")
+    guard let between = pkg.declarations.first(where: { $0.name == name || $0.qualifiedName == name || "\($0.moduleName).\($0.qualifiedName)" == name }) else {
+        output.error("'through:' is an @entity with both keys, and '\(name)' is none", at: property.location)
+        return
+    }
+
+    compare(fields.prefix(fields.count / 2).toArray(), of: between, declaration, property, &output)
+    compare(fields.dropFirst(fields.count / 2).toArray(), of: between, target, property, &output)
+}
+
+// Whether the fields of one entity can have the key of another.
+fn compare(_ names: String[], of holder: Declaration, _ keyed: Declaration, _ property: Member, _ output: inout Output) {
+    let keys = keyed.fields.filter { $0.attribute(named: "key") != none }
+    if keys.isEmpty {
+        // An error of that entity's.
+        return
+    }
+
+    // What is wrong with the names alone, `entity` has said.
+    if names.isEmpty || property.attribute(named: "belongsTo") != none && !names.allSatisfy({ name in
+        holder.fields.contains { $0.name == name }
+    }) {
+        return
+    }
+
+    if keys.count != names.count {
+        output.error("the key of '\(keyed.name)' is \(keys.map { "'\($0.name)'" }.joined(separator: ", ")), and the fields named for it are \(names.map { "'\($0)'" }.joined(separator: ", "))", at: property.location)
+        return
+    }
+
+    for i in 0..<names.count {
+        guard let field = holder.fields.first(where: { $0.name == names[i] }) else {
+            output.error("'\(holder.name)' has no field '\(names[i])'", at: property.location)
+            continue
+        }
+
+        if unwrapped(field.resolved).identity != keys[i].resolved.identity {
+            output.error("'\(holder.name).\(field.name)' is of type '\(unwrapped(field.resolved).short)', and the key '\(keyed.name).\(keys[i].name)' of type '\(keys[i].resolved.short)'", at: property.location)
+        }
+    }
+}

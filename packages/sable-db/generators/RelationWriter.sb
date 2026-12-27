@@ -1,0 +1,135 @@
+module DbGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// The relationships of a struct's computed properties, as the code that makes
+// them.
+struct RelationWriter {
+    static let names: String[] = ["belongsTo", "hasOne", "hasMany"]
+
+    static fn relations(of declaration: Declaration, _ types: inout TypeWriter, _ output: inout Output) -> String {
+        let db = types.qualifier("Db")
+        let text = TextBuilder()
+        text.appendLine("        var relations: \(db)EntityRelation[] = []")
+        for property in declaration.properties {
+            for attribute in property.attributes {
+                // One that is stored is an error of the columns'.
+                if names.contains(attribute.name) && property.isComputed {
+                    if let made = relation(attribute, property, declaration, &types, &output) {
+                        text.appendLine("        relations.append(\(db)EntityRelation(\(literal(property.name)), \(made)))")
+                    }
+                }
+            }
+        }
+
+        return text.build()
+    }
+
+    // The fields an attribute names; an error for what is none.
+    static fn fields(_ attribute: AttributeUse, _ property: Member, _ output: inout Output) -> String[]? {
+        var fields: String[] = []
+        for argument in attribute.arguments {
+            if argument.label == "through" && attribute.name == "hasMany" {
+                continue
+            }
+
+            guard argument.label.isEmpty, let field = argument.string else {
+                output.error("@\(attribute.name) takes the names of the fields that have the key, as string literals", at: property.location)
+                return none
+            }
+
+            fields.append(field)
+        }
+
+        if fields.isEmpty {
+            output.error("@\(attribute.name) needs the field that has the key: @\(attribute.name)(\"…\")", at: property.location)
+            return none
+        }
+
+        return fields
+    }
+
+    /// Whether it is a `Many<…>`: of any module, as a generator's cases do not
+    /// resolve Db's own (#95, Rikarin/Sable#6506).
+    static fn isMany(_ type: TypeRef) -> Bool {
+        return type.name == "Many" && type.arguments.count == 1
+    }
+
+    /// What a property leads to: `Customer` of `Customer?` and `Many<Customer>`.
+    static fn target(_ property: Member) -> TypeRef? {
+        guard let type = property.returned else {
+            return none
+        }
+
+        if type.kind == "optional" || isMany(type) {
+            return type.arguments[0]
+        }
+
+        return type
+    }
+
+    static fn relation(_ attribute: AttributeUse, _ property: Member, _ declaration: Declaration, _ types: inout TypeWriter, _ output: inout Output) -> String? {
+        guard let fields = fields(attribute, property, &output), let type = property.returned, let target = target(property) else {
+            return none
+        }
+
+        let isMany = isMany(type)
+        let isOptional = type.kind == "optional"
+        if !target.has(attribute: "entity") {
+            output.error("a relationship leads to an @entity, and '\(target.short)' is none", at: property.location)
+            return none
+        }
+
+        let start = "\(types.source(target)).self, fields: \(literals(fields))"
+        if attribute.name == "hasMany" {
+            if !isMany {
+                output.error("@hasMany is of a 'Many<\(target.short)>'", at: property.location)
+                return none
+            }
+
+            guard let through = attribute.argument(named: "through") else {
+                return ".HasMany, \(start)"
+            }
+
+            if fields.count % 2 != 0 {
+                output.error("@hasMany(through:) needs the fields that have this key, and then as many with that of '\(target.short)'", at: property.location)
+                return none
+            }
+
+            let half = fields.count / 2
+            return ".ManyToMany, \(types.source(target)).self, fields: \(literals(fields.prefix(half).toArray())), through: \(through), throughFields: \(literals(fields.dropFirst(half).toArray()))"
+        }
+
+        if isMany {
+            output.error("'\(property.name)' is of many: @hasMany says so", at: property.location)
+            return none
+        }
+
+        if attribute.name == "hasOne" {
+            if !isOptional {
+                output.error("there may be no '\(target.short)' with this key, so '\(property.name)' is a '\(target.short)?'", at: property.location)
+                return none
+            }
+
+            return ".HasOne, \(start), isOptional: true"
+        }
+
+        var mayBeNone = false
+        for name in fields {
+            guard let field = declaration.fields.first(where: { $0.name == name }) else {
+                output.error("'\(declaration.name)' has no field '\(name)'", at: property.location)
+                return none
+            }
+
+            mayBeNone = mayBeNone || field.resolved.kind == "optional"
+        }
+
+        if mayBeNone != isOptional {
+            output.error(mayBeNone ? "the key may be none, so '\(property.name)' is a '\(target.short)?'" : "the key is always there, so '\(property.name)' is a '\(target.short)'", at: property.location)
+            return none
+        }
+
+        return ".BelongsTo, \(start), isOptional: \(isOptional)"
+    }
+}

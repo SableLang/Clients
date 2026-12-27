@@ -1,0 +1,17 @@
+// Written by the generator 'entity' for 'Customer' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Customer: Db.Entity {
+    public static const fn entityModel() -> Db.EntityModel {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isKey: true, generation: .OnInsert))
+        columns.append(contentsOf: Db.EntityColumn.embedded(Address.embeddedColumns(), in: "home", named: "home", isOptional: true))
+        var relations: Db.EntityRelation[] = []
+        relations.append(Db.EntityRelation("orders", .HasMany, Order.self, fields: ["customerId"]))
+        return Db.EntityModel(table: "customers", schema: "sales", columns: columns, relations: relations)
+    }
+}
+

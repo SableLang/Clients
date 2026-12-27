@@ -1,0 +1,43 @@
+module Db
+
+/// What a column holds, whichever database it is in: each has a type of its
+/// own for it.
+///
+/// ```sable
+/// import Db
+///
+/// assert(ColumnType.Text(length: 40) != .Text(length: none))
+/// ```
+@derive(Equatable, Debug)
+public union ColumnType {
+    Boolean
+
+    /// A whole number of so many bits, with a sign.
+    Integer(bits: Int)
+
+    /// A binary floating-point number of 32 or 64 bits.
+    Float(bits: Int)
+
+    /// An exact number, of so many digits, and so many of them after the
+    /// point; none where the database is to take any.
+    Decimal(precision: Int?, scale: Int?)
+
+    /// Text, of so many characters at most; none for any number.
+    Text(length: Int?)
+
+    /// Bytes, so many at most; none for any number.
+    Bytes(length: Int?)
+
+    Uuid
+    Date
+    Time
+
+    /// A date and a time of no zone.
+    DateTime
+
+    /// A moment.
+    Timestamp
+
+    /// A length of time.
+    Interval
+}

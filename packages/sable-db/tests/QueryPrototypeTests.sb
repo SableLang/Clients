@@ -11,35 +11,6 @@ import Sqlite
 // It shows that the design can be built, and is not the query builder: #31
 // to #33 are, and this goes when they do its ten queries.
 
-// ---- What an entity says of itself -------------------------------------------
-
-/// How one entity leads to another: `column` of it is `other` of the target.
-struct Relation {
-    var target: any Entity.Type
-    var column: String
-    var other: String
-
-    // Whether there may be none of it, which joins it with LEFT JOIN.
-    var isOptional: Bool = false
-    var isMany: Bool = false
-}
-
-/// What the generator writes for a struct (#31), here by hand.
-///
-/// It does not refine `Serializable`, which each `Query` asks for beside it:
-/// `sable check` then fails on a query that is a constant (#93, Rikarin/Sable#6503).
-protocol Entity {
-    static const fn table() -> String
-    static const fn columns() -> (field: String, column: String)[]
-    static const fn relation(_ name: String) -> Relation?
-}
-
-/// The many of a relationship, in a query alone: a value of it is never made.
-struct Many<T> {
-    fn contains(_ _matches: (T) -> Bool) -> Bool => fatalError("only in a query")
-    fn count() -> Int => fatalError("only in a query")
-}
-
 /// The rows of one key, in a query alone.
 struct Group<K, T> {
     var key: K { get { fatalError("only in a query") } }
@@ -100,7 +71,8 @@ struct Join {
     var label: String
     var table: String
     var from: String
-    var relation: Relation
+    var relation: EntityRelation
+    var step: RelationStep
 }
 
 protocol MaybeNone { }
@@ -158,7 +130,7 @@ struct Translator {
             return scope
         }
 
-        guard case .Member(let on, let name, let owner) = node.kind, let entity = owner as? any Entity.Type, let relation = entity.relation(name), !relation.isMany else {
+        guard case .Member(let on, let name, let owner) = node.kind, let entity = owner as? any Entity.Type, let relation = entity.entityModel().relation(name), relation.kind == .BelongsTo else {
             throw ExpressionError("this is no row of a table", at: node)
         }
 
@@ -170,7 +142,7 @@ struct Translator {
         }
 
         if !isJoined {
-            joins.append(Join(label: label, table: relation.target.table(), from: from.label, relation: relation))
+            joins.append(Join(label: label, table: relation.target.entityModel().table, from: from.label, relation: relation, step: relation.steps(from: entity.entityModel())[0]))
         }
 
         return Scope(parameter: -1, label: label, entity: relation.target)
@@ -191,12 +163,10 @@ struct Translator {
                     throw ExpressionError("'\(name)' is no column of a table", at: node)
                 }
 
-                for (field, column) in entity.columns() {
-                    if field == name {
-                        let row = try row(on)
-                        self.column(row.label, column)
-                        return
-                    }
+                if let column = entity.entityModel().column(name) {
+                    let row = try row(on)
+                    self.column(row.label, column.name)
+                    return
                 }
 
                 throw ExpressionError("'\(name)' is no column of a table", at: node)
@@ -285,17 +255,18 @@ struct Translator {
         }
 
         // The many of a relationship: a query of its own.
-        if case .Member(let of, let relationName, let owner) = on.kind, let entity = owner as? any Entity.Type, let relation = entity.relation(relationName), relation.isMany {
+        if case .Member(let of, let relationName, let owner) = on.kind, let entity = owner as? any Entity.Type, let relation = entity.entityModel().relation(relationName), relation.kind == .HasMany {
+            let key = relation.steps(from: entity.entityModel())[0].columns[0]
             let outer = try row(of)
             let label = "\(outer.label)_\(relationName)"
             text(name == "count()" ? "(SELECT count(*) FROM " : "EXISTS (SELECT 1 FROM ")
-            parts.append(.Name(relation.target.table()))
+            parts.append(.Name(relation.target.entityModel().table))
             text(" ")
             parts.append(.Name(label))
             text(" WHERE ")
-            column(label, relation.other)
+            column(label, key.to)
             text(" = ")
-            column(outer.label, relation.column)
+            column(outer.label, key.from)
             if arguments.count == 1, case .Closure(let numbers, let body) = arguments[0].kind {
                 text(" AND ")
                 scopes.append(Scope(parameter: numbers[0], label: label, entity: relation.target))
@@ -485,7 +456,7 @@ struct Plan {
         for join in joins {
             let of = join.relation
             sql += "\(of.isOptional ? " LEFT" : "") JOIN \(dialect.name(join.table)) \(dialect.name(join.label))"
-            sql += " ON \(dialect.name(join.label)).\(dialect.name(of.other)) = \(dialect.name(join.from)).\(dialect.name(of.column))"
+            sql += " ON \(dialect.name(join.label)).\(dialect.name(join.step.columns[0].to)) = \(dialect.name(join.from)).\(dialect.name(join.step.columns[0].from))"
         }
 
         try put(filter, " WHERE ")
@@ -644,71 +615,57 @@ struct Groups<K, T: Entity & Serializable> {
 
 const fn from<T: Entity & Serializable>(_ type: T.Type) -> Query<T> {
     var columns: SqlPart[] = []
-    for (field, column) in T.columns() {
+    for column in T.entityModel().columns {
         columns.append(.Text(columns.isEmpty ? "" : ", "))
         columns.append(.Name("t"))
         columns.append(.Text("."))
-        columns.append(.Name(column))
-        if field != column {
+        columns.append(.Name(column.name))
+        if column.field != column.name {
             columns.append(.Text(" AS "))
-            columns.append(.Name(field))
+            columns.append(.Name(column.field))
         }
     }
 
-    return Query(plan: Plan(table: T.table(), columns: columns))
+    return Query(plan: Plan(table: T.entityModel().table, columns: columns))
 }
 
 // ---- The entities ------------------------------------------------------------
 
+@entity(table: "customers")
 @derive(Serializable, Equatable, Debug)
 struct Customer {
+    @key
     var id: Int
+
     var fullName: String
     var email: String?
 }
 
+@entity(table: "lines")
 @derive(Serializable, Equatable, Debug)
 struct Line {
+    @key
     var id: Int
+
     var orderId: Int
     var part: String
 }
 
+@entity(table: "orders")
 @derive(Serializable, Equatable, Debug)
 struct Order {
+    @key
     var id: Int
+
     var customerId: Int?
     var total: Int
     var isPaid: Bool
-}
 
-extension Customer: Entity {
-    static const fn table() -> String => "customers"
-    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("fullName", "full_name"), ("email", "email")]
-    static const fn relation(_ name: String) -> Relation? => none
-}
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
 
-extension Line: Entity {
-    static const fn table() -> String => "lines"
-    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("orderId", "order_id"), ("part", "part")]
-    static const fn relation(_ name: String) -> Relation? => none
-}
-
-extension Order: Entity {
-    static const fn table() -> String => "orders"
-    static const fn columns() -> (field: String, column: String)[] => [("id", "id"), ("customerId", "customer_id"), ("total", "total"), ("isPaid", "is_paid")]
-
-    static const fn relation(_ name: String) -> Relation? {
-        return match name {
-            case "customer" => Relation(target: Customer.self, column: "customer_id", other: "id", isOptional: true)
-            case "lines"    => Relation(target: Line.self, column: "id", other: "order_id", isMany: true)
-            case _          => none
-        }
-    }
-
-    /// In a query alone.
-    var customer: Customer? { get { fatalError("only in a query") } }
-    var lines: Many<Line> { get { fatalError("only in a query") } }
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
 }
 
 @derive(Serializable, Equatable, Debug)

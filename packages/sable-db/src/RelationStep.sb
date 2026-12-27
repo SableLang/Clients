@@ -1,0 +1,15 @@
+module Db
+
+/// A join on the way from an entity to another: the table joined, and the
+/// columns that are equal, first the one of the table before.
+public struct RelationStep {
+    public let table: String
+    public let schema: String?
+    public let columns: (from: String, to: String)[]
+
+    public const init(table: String, schema: String?, columns: (from: String, to: String)[]) {
+        self.table = table
+        self.schema = schema
+        self.columns = columns
+    }
+}

@@ -11,6 +11,7 @@
 | `packages/<package>/src/<Type>.sb` | one file per type of the root module, named after it |
 | `packages/<package>/src/<Module>/<Module>.sb` | another module's index |
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type of that module |
+| `packages/<package>/generators/` | its source generators, and under `tests/` a case for each thing they write or refuse: read what `sable test --bless` writes before committing it |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/make-saslprep-tables.py` | writes the tables of SASLprep in `sable-wire` |

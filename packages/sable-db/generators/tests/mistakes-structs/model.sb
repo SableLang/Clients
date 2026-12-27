@@ -1,0 +1,46 @@
+module Shop
+
+import Db
+import Sable.Serialize
+
+@entity
+@derive(Serializable)
+struct NoKey {
+    var id: Int
+}
+
+@entity
+struct NotSerializable {
+    @key
+    var id: Int
+}
+
+@entity
+@derive(Serializable)
+struct Generic<T: Serializable> {
+    @key
+    var id: Int
+}
+
+@entity
+enum Kind {
+    One
+}
+
+@entity(name: "orders")
+@derive(Serializable)
+struct Labels {
+    @key
+    var id: Int
+}
+
+@entity(table: 5, naming: .Loud)
+@derive(Serializable)
+struct Values {
+    @key
+    var id: Int
+}
+
+@embeddable
+@derive(Serializable)
+struct Empty { }

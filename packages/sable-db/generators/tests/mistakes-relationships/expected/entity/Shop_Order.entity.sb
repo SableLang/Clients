@@ -1,0 +1,20 @@
+// Written by the generator 'entity' for 'Order' in model.sb. Do not edit: it is written again on every build.
+module Shop
+import Sable.Serialize
+
+import Db
+
+extension Order: Db.Entity {
+    public static const fn entityModel() -> Db.EntityModel {
+        var columns: Db.EntityColumn[] = []
+        columns.append(Db.EntityColumn("id", "id", .Integer(bits: 64), isKey: true))
+        columns.append(Db.EntityColumn("customerId", "customer_id", .Integer(bits: 64), isOptional: true))
+        columns.append(Db.EntityColumn("otherId", "other_id", .Integer(bits: 64)))
+        columns.append(Db.EntityColumn("name", "name", .Text(length: none)))
+        var relations: Db.EntityRelation[] = []
+        relations.append(Db.EntityRelation("text", .BelongsTo, Customer.self, fields: ["name"], isOptional: false))
+        relations.append(Db.EntityRelation("half", .BelongsTo, Between.self, fields: ["otherId"], isOptional: false))
+        return Db.EntityModel(table: "order", schema: none, columns: columns, relations: relations)
+    }
+}
+

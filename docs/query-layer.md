@@ -82,32 +82,38 @@ order of text, and the type a sum has.
 
 ```sable
 @entity(table: "orders")
+@derive(Serializable)
 struct Order {
-    @key(.Generated)
+    @key(.OnInsert)
     var id: Int
-    @references(Customer.self)
     var customerId: Int?
     var total: Int
     var isPaid: Bool
+
+    @belongsTo("customerId")
+    var customer: Customer? => inQuery()
+
+    @hasMany("orderId")
+    var lines: Many<Line> => inQuery()
 }
 ```
 
-The attributes and their generator are
-[#31](https://github.com/SableLang/Clients/issues/31)'s; the prototype has by
-hand what it would write. It writes an extension with the table, the columns by
-the naming policy (`isPaid` is `is_paid`), and the relationships as properties:
+`@entity` is a generator, which writes a `const fn entityModel()` with the
+table, the columns and the relationships. A column is a stored field, named in
+snake case (`isPaid` is `is_paid`) unless `@column(name:)` or
+`naming: .AsWritten` says otherwise. The comment of
+[Entity](../packages/sable-db/src/Entity.sb) has all the attributes: keys,
+values the database makes, a version, an `@embeddable` struct as several
+columns, and a type of the program's stored as another.
 
-```sable
-extension Order: Entity {
-    static const fn table() -> String => "orders"
-    static const fn columns() -> (field: String, column: String)[] => …
-    static const fn relation(_ name: String) -> Relation? => …
+A mistake is a compile error at its field or property. No key, a type no
+column holds, two fields with one column, a relationship by a field that is
+not there or is of another type than the key: each has a case under
+`packages/sable-db/generators/tests/`.
 
-    // In a query alone.
-    var customer: Customer? { get { fatalError("only in a query") } }
-    var lines: Many<Line> { get { fatalError("only in a query") } }
-}
-```
+Relationships are computed properties, written out. A generator could have
+made them from an attribute, but then nothing in the source would say that
+`order.customer` is there. They are used in a query's closures alone.
 
 **Why relationships are no fields.** A field `customer` has to be something
 when the customer was not loaded. If it is `none`, "not loaded" and "has none"
@@ -118,7 +124,8 @@ result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
 [#34](https://github.com/SableLang/Clients/issues/34)'s.
 
 **What it costs.** `order.customer` on a value compiles, and traps with a
-message. Sable has no way to say that a member is for expressions alone.
+message, as Sable has no way to say that a member is for expressions alone
+(Rikarin/Sable#6507).
 
 A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 `JOIN`. A relationship named twice in a query is joined once.
@@ -214,5 +221,7 @@ second set of names for the columns.
 - Rikarin/Sable#6503: a constant that uses an entity's type fails `sable check`
   where `Entity` refines `Serializable`. Worked around
   ([#93](https://github.com/SableLang/Clients/issues/93)).
-- A member for expressions alone, as above. Not reported yet: it matters only
-  if relationships stay as they are here.
+- Rikarin/Sable#6507: a member for expressions alone, as above.
+- Rikarin/Sable#6506: a generator's cases do not resolve the types of its own
+  library. Worked around
+  ([#95](https://github.com/SableLang/Clients/issues/95)).

@@ -1,0 +1,71 @@
+module Db
+
+/// A column of an entity's table, and the field it is read into.
+///
+/// ```sable
+/// import Db
+///
+/// let column = EntityColumn("fullName", "full_name", .Text(length: none))
+/// assert(!column.isKey && !column.isOptional && column.generation == .Never)
+/// ```
+@derive(Equatable, Debug)
+public struct EntityColumn {
+    /// The field it is read into, as a closure says it: `fullName`, or
+    /// `address.street` for one of a struct in several columns.
+    public let field: String
+
+    /// Its name in the database.
+    public let name: String
+
+    public let type: ColumnType
+
+    /// Whether it may be NULL.
+    public let isOptional: Bool
+
+    /// Whether it is the table's key, or part of it.
+    public let isKey: Bool
+
+    /// Whether the database makes its value.
+    public let generation: ColumnGeneration
+
+    /// Whether it says which version of the row this is, to find out that
+    /// another writer was first.
+    public let isVersion: Bool
+
+    public const init(
+        _ field: String, _ name: String, _ type: ColumnType, isOptional: Bool = false, isKey: Bool = false, generation: ColumnGeneration = .Never,
+        isVersion: Bool = false
+    ) {
+        self.field = field
+        self.name = name
+        self.type = type
+        self.isOptional = isOptional
+        self.isKey = isKey
+        self.generation = generation
+        self.isVersion = isVersion
+    }
+
+    /// The columns of a struct as those of a field of another, their names
+    /// after the field's. All may be NULL where the field is optional.
+    ///
+    /// ```sable
+    /// import Db
+    ///
+    /// let street = EntityColumn("street", "street", .Text(length: none))
+    /// let columns = EntityColumn.embedded([street], in: "address", named: "address", isOptional: true)
+    /// assert(columns[0].field == "address.street" && columns[0].name == "address_street" && columns[0].isOptional)
+    /// ```
+    public static const fn embedded(_ columns: EntityColumn[], in field: String, named name: String, isOptional: Bool) -> EntityColumn[] {
+        var all: EntityColumn[] = []
+        for column in columns {
+            all.append(
+                EntityColumn(
+                    "\(field).\(column.field)", "\(name)_\(column.name)", column.type, isOptional: isOptional || column.isOptional,
+                    generation: column.generation
+                )
+            )
+        }
+
+        return all
+    }
+}

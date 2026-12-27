@@ -1,0 +1,72 @@
+module DbGenerators
+
+import Sable.Generators
+import Sable.Text
+
+/// Writes the conformance to `Entity`, and says at a field what is wrong
+/// with it. What needs the other entities too is checked by `entityChecks`.
+@generator("entity", members: ["key", "column", "generated", "version", "belongsTo", "hasOne", "hasMany"])
+fn entity(_ declaration: Declaration, into output: inout Output) {
+    guard isPlainStruct(declaration, &output) else {
+        return
+    }
+
+    let isAsWritten = naming(declaration.trigger, ["table", "schema", "naming"], &output)
+    var types = TypeWriter(in: declaration.moduleName)
+    let db = types.qualifier("Db")
+    let columns = ColumnWriter.columns(of: declaration, isAsWritten, &types, &output)
+    let relations = RelationWriter.relations(of: declaration, &types, &output)
+    if !declaration.fields.contains(where: { $0.attribute(named: "key") != none }) {
+        output.error("'\(declaration.name)' has no key: put @key on the field, or fields, that tell its rows apart")
+    }
+
+    let versions = declaration.fields.filter { $0.attribute(named: "version") != none }
+    if versions.count > 1 {
+        output.error("a row has one version, and '\(versions[0].name)' is it already", at: versions[1].location)
+    }
+
+    let table = declaration.trigger.string(named: "table") ?? (isAsWritten ? declaration.name : snakeCase(declaration.name))
+    let schema = declaration.trigger.string(named: "schema").map { literal($0) } ?? "none"
+    let text = TextBuilder()
+    text.appendLine("extension \(declaration.qualifiedName): \(db)Entity {")
+    text.appendLine("    public static const fn entityModel() -> \(db)EntityModel {")
+    text.append(columns)
+    text.append(relations)
+    text.appendLine("        return \(db)EntityModel(table: \(literal(table)), schema: \(schema), columns: columns, relations: relations)")
+    text.appendLine("    }")
+    text.appendLine("}")
+    output.add(file: fileName(declaration, "entity"), types.importLines() + "\n" + text.build())
+}
+
+/// Writes the conformance to `Embeddable`.
+@generator("embeddable")
+fn embeddable(_ declaration: Declaration, into output: inout Output) {
+    guard isPlainStruct(declaration, &output) else {
+        return
+    }
+
+    let isAsWritten = naming(declaration.trigger, ["naming"], &output)
+    for field in declaration.fields {
+        for attribute in ["key", "generated", "version"] {
+            if field.attribute(named: attribute) != none {
+                output.error("@\(attribute) is for a field of an @entity", at: field.location)
+            }
+        }
+    }
+
+    var types = TypeWriter(in: declaration.moduleName)
+    let db = types.qualifier("Db")
+    let columns = ColumnWriter.columns(of: declaration, isAsWritten, &types, &output)
+    let text = TextBuilder()
+    text.appendLine("extension \(declaration.qualifiedName): \(db)Embeddable {")
+    text.appendLine("    public static const fn embeddedColumns() -> \(db)EntityColumn[] {")
+    text.append(columns)
+    text.appendLine("        return columns")
+    text.appendLine("    }")
+    text.appendLine("}")
+    output.add(file: fileName(declaration, "embeddable"), types.importLines() + "\n" + text.build())
+}
+
+fn fileName(_ declaration: Declaration, _ kind: String) -> String {
+    return "\(declaration.moduleName)_\(declaration.qualifiedName)".replacing(".", with: "_") + ".\(kind).sb"
+}
