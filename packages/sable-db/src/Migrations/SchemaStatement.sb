@@ -1,0 +1,16 @@
+module Db.Migrations
+
+/// A statement that changes a schema, and what is to be known before it runs.
+@derive(Equatable, Debug)
+public struct SchemaStatement: Sendable {
+    /// Without a `;`.
+    public var sql: String
+
+    /// What it loses, or may fail on.
+    public var warning: String?
+
+    public init(_ sql: String, warning: String? = none) {
+        self.sql = sql
+        self.warning = warning
+    }
+}

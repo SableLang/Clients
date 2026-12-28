@@ -1,0 +1,193 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Text
+
+/// What makes one schema of another: tables made, dropped, renamed and changed.
+///
+/// ```sable
+/// import Db
+/// import Db.Migrations
+///
+/// let before = DatabaseSchema(driverName: "sqlite", tables: [])
+/// var bolts = TableSchema(name: "bolts")
+/// bolts.columns = [ColumnSchema(name: "size", databaseType: "INTEGER", type: .Integer(bits: 64))]
+/// let difference = try! SchemaDifference(from: before, to: DatabaseSchema(driverName: "sqlite", tables: [bolts]))
+/// assert(difference.created == [bolts] && !difference.isEmpty)
+/// assert(try! difference.reversed().dropped == [bolts])
+/// ```
+public struct SchemaDifference {
+    public let driverName: String
+    public private(set) var created: TableSchema[] = []
+    public private(set) var dropped: TableSchema[] = []
+    public private(set) var changed: TableChange[] = []
+
+    /// The tables renamed, and then the columns, by their tables' new names.
+    public private(set) var renamedTables: (schema: String?, old: String, new: String)[] = []
+    public private(set) var renamedColumns: (schema: String?, table: String, old: String, new: String)[] = []
+
+    let old: DatabaseSchema
+    let new: DatabaseSchema
+
+    /// Compares two schemas of one database's kind.
+    ///
+    /// A column that is gone from a table where one of the same type is new may
+    /// have been renamed, and so may a table. That is an error of the kind
+    /// `.Usage` until `renames` says so, or `isCertain` that all are said.
+    public init(from old: DatabaseSchema, to new: DatabaseSchema, renames: SchemaRename[] = [], isCertain: Bool = false) throws(DataError) {
+        if old.driverName != new.driverName {
+            throw DataError(.Usage, "a schema of '\(old.driverName)' does not compare with one of '\(new.driverName)'")
+        }
+
+        self.old = old
+        self.new = new
+        driverName = new.driverName
+        let before = try rename(old, renames)
+        for table in new.tables {
+            if let same = before.table(table.name, in: table.schema) {
+                if !Self.isSame(same, table) {
+                    changed.append(TableChange(before: same, after: table))
+                }
+            } else {
+                created.append(table)
+            }
+        }
+
+        dropped = before.tables.filter { new.table($0.name, in: $0.schema) == none }
+        if !isCertain {
+            try ask()
+        }
+    }
+
+    public var isEmpty: Bool => created.isEmpty && dropped.isEmpty && changed.isEmpty && renamedTables.isEmpty && renamedColumns.isEmpty
+
+    /// The way back. What was dropped is made again, without its rows.
+    public fn reversed() throws(DataError) -> SchemaDifference {
+        var back: SchemaRename[] = []
+        for one in renamedColumns {
+            back.append(SchemaRename("\(Self.title(one.schema, one.table)).\(one.new)", to: one.old))
+        }
+
+        for one in renamedTables {
+            back.append(SchemaRename(Self.title(one.schema, one.new), to: one.old))
+        }
+
+        return try SchemaDifference(from: new, to: old, renames: back, isCertain: true)
+    }
+
+    static fn title(_ schema: String?, _ name: String) -> String => schema == none ? name : "\(schema!).\(name)"
+
+    // The old schema, with what is renamed called as it is now.
+    mutating fn rename(_ old: DatabaseSchema, _ renames: SchemaRename[]) throws(DataError) -> DatabaseSchema {
+        var made = old
+        var tables: (place: Int, new: String)[] = []
+        for rename in renames {
+            if let i = old.tables.firstIndex(where: { Self.title($0.schema, $0.name) == rename.old }) {
+                tables.append((place: i, new: rename.new))
+                continue
+            }
+
+            guard let i = old.tables.firstIndex(where: { table in
+                table.columns.contains { "\(Self.title(table.schema, table.name)).\($0.name)" == rename.old }
+            }) else {
+                throw DataError(.Usage, "there is no '\(rename.old)' to rename")
+            }
+
+            let table = old.tables[i]
+            let column = table.columns.first { "\(Self.title(table.schema, table.name)).\($0.name)" == rename.old }!.name
+            for j in 0..<made.tables.count {
+                made.tables[j].renameColumn(column, to: rename.new, of: table, isIts: i == j)
+            }
+
+            renamedColumns.append((schema: table.schema, table: table.name, old: column, new: rename.new))
+        }
+
+        for (i, name) in tables {
+            let table = old.tables[i]
+            made.tables[i].name = name
+            for j in 0..<made.tables.count {
+                for k in 0..<made.tables[j].foreignKeys.count {
+                    if made.tables[j].foreignKeys[k].table == table.name && made.tables[j].foreignKeys[k].schema == table.schema {
+                        made.tables[j].foreignKeys[k].table = name
+                    }
+                }
+            }
+
+            renamedTables.append((schema: table.schema, old: table.name, new: name))
+            for k in 0..<renamedColumns.count {
+                if renamedColumns[k].table == table.name && renamedColumns[k].schema == table.schema {
+                    renamedColumns[k].table = name
+                }
+            }
+        }
+
+        for rename in renames {
+            let isThere = new.tables.contains { $0.name == rename.new || $0.column(rename.new) != none }
+            if !isThere {
+                throw DataError(.Usage, "'\(rename.old)' is renamed to '\(rename.new)', which there is not")
+            }
+        }
+
+        return made
+    }
+
+    fn ask() throws(DataError) {
+        for change in changed {
+            for gone in change.dropped {
+                if let one = change.added.first(where: { $0.type == gone.type }) {
+                    let was = renamedTables.first { $0.new == change.after.name && $0.schema == change.after.schema }?.old ?? change.after.name
+                    throw question("\(Self.title(change.after.schema, was)).\(gone.name)", one.name)
+                }
+            }
+        }
+
+        for gone in dropped {
+            // One with most of the same columns.
+            let one = created.first { made in
+                gone.columns.filter { made.column($0.name)?.type == $0.type && made.column($0.name) != none }.count * 2 > gone.columns.count
+            }
+
+            if let one {
+                throw question(Self.title(gone.schema, gone.name), one.name)
+            }
+        }
+    }
+
+    fn question(_ old: String, _ new: String) -> DataError {
+        return DataError(.Usage, "'\(old)' is gone and '\(new)' is new. If that is a rename, say '\(old)=\(new)'; if not, say that nothing more is renamed: what '\(old)' holds is lost then")
+    }
+
+    // Whether nothing is to be done, whatever the constraints are called.
+    static fn isSame(_ a: TableSchema, _ b: TableSchema) -> Bool {
+        return a.columns.count == b.columns.count && a.columns.allSatisfy { b.column($0.name) == $0 } && a.key == b.key && a.uniques == b.uniques
+            && a.foreignKeys == b.foreignKeys
+    }
+}
+
+extension TableSchema {
+    // The columns of the table that was renamed one, here where this is it, and
+    // in what leads to it.
+    mutating fn renameColumn(_ old: String, to new: String, of table: TableSchema, isIts: Bool) {
+        if isIts {
+            for i in 0..<columns.count {
+                columns[i].name = columns[i].name == old ? new : columns[i].name
+            }
+
+            key?.columns = key!.columns.map { $0 == old ? new : $0 }
+            for i in 0..<uniques.count {
+                uniques[i].columns = uniques[i].columns.map { $0 == old ? new : $0 }
+            }
+        }
+
+        for i in 0..<foreignKeys.count {
+            if isIts {
+                foreignKeys[i].columns = foreignKeys[i].columns.map { $0 == old ? new : $0 }
+            }
+
+            if foreignKeys[i].table == table.name && foreignKeys[i].schema == table.schema {
+                foreignKeys[i].references = foreignKeys[i].references.map { $0 == old ? new : $0 }
+            }
+        }
+    }
+}

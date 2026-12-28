@@ -1,0 +1,237 @@
+module DbTool
+
+import Db
+import Db.Migrations
+import Postgres
+import Sable.CommandLine
+import Sable.Data
+import Sable.IO
+import Sable.Text
+import Sqlite
+
+/// The command `sable db`: `add`, `list`, `migrate`, `undo`, `script` and
+/// `mark`.
+///
+/// A migration made from entities needs a program that has them. It is an
+/// executable called `sable-db`, in a package that the workspace names under
+/// `tools:`, and `sable db` runs it:
+///
+/// ```sable
+/// import DbTool
+/// import Sable.Serialize
+/// import Db
+///
+/// @entity(table: "rivets")
+/// @derive(Serializable)
+/// struct Rivet {
+///     @key(.OnInsert)
+///     var id: Int
+/// }
+///
+/// async fn main() -> Int {
+///     return await DbCommand(entities: [Rivet.self]).run()
+/// }
+/// ```
+///
+/// Without entities, `add` writes files to fill in.
+///
+/// The connection string is read from `--connection` or, as others can see the
+/// arguments of a program that runs, from `SABLE_DB_CONNECTION`.
+public struct DbCommand {
+    let entities: (any Entity.Type)[]
+    let code: Migration[]
+    let drivers: (any DataDriver)[]
+
+    /// `code` are the migrations that are no files, and `drivers` those of
+    /// databases beside PostgreSQL and SQLite.
+    public init(entities: (any Entity.Type)[] = [], code: Migration[] = [], drivers: (any DataDriver)[] = []) {
+        self.entities = entities
+        self.code = code
+        self.drivers = drivers
+    }
+
+    /// Does what the arguments say, and gives the status to end with: 0, or 1
+    /// where it failed, and 2 where the arguments are wrong.
+    public async fn run(_ arguments: String[] = Environment.arguments(), environment: [String: String] = Environment.variables()) -> Int {
+        return await parser().run(arguments, environment: environment)
+    }
+
+    fn parser() -> ArgumentParser {
+        return ArgumentParser("sable-db", about: "Changes a database's schema by migrations kept with the code.")
+            .option("dir", help: "The folder of the migrations", defaultValue: "migrations")
+            .option("driver", help: "sqlite or postgresql; that of the folder's schema.json where there is one")
+            .option("connection", help: "The connection string. Others can see it here: rather set the variable", environment: "SABLE_DB_CONNECTION")
+            .subcommand(
+                ArgumentParser("add", about: "Writes a migration to what the entities are now")
+                .argument("name", help: "What it is for")
+                .option("rename", help: "What was renamed: orders=purchases, or orders.total=amount", repeats: true)
+                .flag("no-renames", help: "Nothing more was renamed: what is gone is dropped")
+                .flag("empty", help: "Files to fill in, whatever the entities are")
+                .action { try add($0) }
+            )
+            .subcommand(ArgumentParser("list", about: "Says which migrations were applied").action { try await list($0) })
+            .subcommand(
+                ArgumentParser("migrate", about: "Applies the migrations that were not").option("to", help: "The version of the last to apply").action { try await migrate($0) }
+            )
+            .subcommand(
+                ArgumentParser("undo", about: "Undoes the migration applied last").option("count", help: "How many", defaultValue: "1").action { try await undo($0) }
+            )
+            .subcommand(
+                ArgumentParser("script", about: "Writes the SQL of the migrations, and asks no database")
+                .option("after", help: "The version after which to begin")
+                .action { try script($0) }
+            )
+            .subcommand(
+                ArgumentParser("mark", about: "Says that a migration was applied, and does nothing else")
+                .argument("version", help: "Its version")
+                .flag("pending", help: "Says that it was not")
+                .action { try await mark($0) }
+            )
+    }
+
+    // ---- What it does --------------------------------------------------------
+
+    fn add(_ parsed: ParsedArguments) throws -> Int {
+        let folder = folder(parsed)
+        let last = try folder.schema()
+        let driver = try driverName(parsed, folder)
+        let isEmpty = parsed.flag("empty") || entities.isEmpty
+        let renames = try parsed.values("rename").map { text throws(DataError) in try SchemaRename.parse(text) }
+        if isEmpty && !renames.isEmpty {
+            throw DataError(.Usage, "a rename is of the entities' columns, and this migration is of none")
+        }
+
+        let schema = isEmpty ? last ?? DatabaseSchema(driverName: driver, tables: []) : try DatabaseSchema(entities: entities, driverName: driver)
+        if !isEmpty && last == schema {
+            throw DataError(.Usage, "the entities are as the last migration left them. For what they do not say, use --empty")
+        }
+
+        let draft: MigrationDraft
+        do {
+            draft = try folder.add(parsed.value("name")!, for: schema, renames: renames, isCertain: parsed.flag("no-renames"))
+        } catch let error as DataError {
+            let hint = error.message.contains("If that is a rename") ? "\n(on the command line: --rename old=new, or --no-renames)" : ""
+            throw DataError(error.kind, error.message + hint)
+        }
+
+        for file in draft.files {
+            Console.writeLine(file)
+        }
+
+        for warning in draft.warnings {
+            Console.writeErrorLine("warning: \(warning)")
+        }
+
+        return 0
+    }
+
+    async fn list(_ parsed: ParsedArguments) throws -> Int {
+        let all = try await connected(parsed) { migrator, connection in try await migrator.status(connection) }
+        for one in all {
+            let state = match one.state {
+                case .Pending    => "pending"
+                case .Applied    => "applied"
+                case .Changed    => "applied, and changed since"
+                case .Unfinished => "unfinished"
+                case .Missing    => "applied, and not here"
+            }
+
+            let when = one.appliedAt.map { ", \($0)" } ?? ""
+            Console.writeLine("\(one.version) \(one.name): \(state)\(when)")
+        }
+
+        return 0
+    }
+
+    async fn migrate(_ parsed: ParsedArguments) throws -> Int {
+        let last = parsed.value("to")
+        let done = try await connected(parsed) { migrator, connection in try await migrator.migrate(connection, to: last) }
+        say("applied", done)
+        return 0
+    }
+
+    async fn undo(_ parsed: ParsedArguments) throws -> Int {
+        guard let count = try? Int.parse(parsed.value("count") ?? "1"), count > 0 else {
+            throw DataError(.Usage, "--count is a number from 1")
+        }
+
+        let done = try await connected(parsed) { migrator, connection in try await migrator.undo(connection, count: count) }
+        say("undone", done)
+        return 0
+    }
+
+    fn script(_ parsed: ParsedArguments) throws -> Int {
+        let folder = folder(parsed)
+        Console.write(try migrator(folder).script(for: driverName(parsed, folder), after: parsed.value("after")))
+        return 0
+    }
+
+    async fn mark(_ parsed: ParsedArguments) throws -> Int {
+        let version = parsed.value("version")!
+        let isApplied = !parsed.flag("pending")
+        try await connected(parsed) { migrator, connection in try await migrator.mark(connection, version, isApplied: isApplied) }
+        Console.writeLine("\(version): marked as \(isApplied ? "applied" : "pending")")
+        return 0
+    }
+
+    // ---- What it needs -------------------------------------------------------
+
+    fn say(_ what: String, _ done: String[]) {
+        if done.isEmpty {
+            Console.writeLine("nothing to do")
+        }
+
+        for title in done {
+            Console.writeLine("\(what) \(title)")
+        }
+    }
+
+    fn folder(_ parsed: ParsedArguments) -> MigrationFolder => MigrationFolder(parsed.value("dir") ?? "migrations")
+
+    fn migrator(_ folder: MigrationFolder) throws -> Migrator {
+        var all = try folder.load()
+        all.append(contentsOf: code)
+        return try Migrator(all)
+    }
+
+    fn driverName(_ parsed: ParsedArguments, _ folder: MigrationFolder) throws -> String {
+        let last = try folder.schema()?.driverName
+        guard let name = parsed.value("driver") ?? last else {
+            throw DataError(.Usage, "which database is it? Say --driver sqlite or --driver postgresql")
+        }
+
+        if last != none && last != name {
+            throw DataError(.Usage, "the migrations of '\(folder.path)' are for '\(last!)', and not for '\(name)'")
+        }
+
+        return name
+    }
+
+    async fn connected<R>(_ parsed: ParsedArguments, _ body: async (Migrator, Connection) throws -> R) throws -> R {
+        let folder = folder(parsed)
+        let name = try driverName(parsed, folder)
+        let migrator = try migrator(folder)
+        guard let driver = ([SqliteDriver(), PostgresDriver()] as (any DataDriver)[]).first(where: { $0.name == name }) ?? drivers.first(where: { $0.name == name }) else {
+            throw DataError(.Usage, "there is no driver '\(name)'")
+        }
+
+        guard let text = parsed.value("connection") else {
+            throw DataError(.Usage, "which database is it? Set SABLE_DB_CONNECTION to its connection string, or say --connection")
+        }
+
+        // What is wrong with it is not said with what it holds.
+        guard let settings = try? ConnectionString.parse(text) else {
+            throw DataError(.Usage, "the connection string is not of the form 'key=value;key=value'")
+        }
+
+        let connection = try await Connection.open(driver, settings)
+        do {
+            let result = try await body(migrator, connection)
+            await connection.close()
+            return result
+        } catch {
+            await connection.close()
+            throw error
+        }
+    }
+}

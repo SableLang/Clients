@@ -1,0 +1,17 @@
+module Db.Migrations
+
+import Sable.Serialize
+import Sable.Time
+
+// A row of the history: a migration that was applied, or was begun.
+@derive(Serializable)
+struct MigrationRecord {
+    let version: String
+    let name: String
+    let checksum: String?
+
+    // Which one it was, as a merged one may have an earlier version.
+    let place: Int
+    let appliedAt: UtcDateTime
+    let isFinished: Bool
+}

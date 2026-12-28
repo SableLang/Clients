@@ -1,0 +1,11 @@
+module Db.Migrations
+
+// Changing a database's schema in steps kept with the code (#37). `sable db` of
+// the package sable-db-tool is a command line for it.
+//
+// Migration is a step, MigrationFolder where they are kept, and Migrator runs
+// them. DatabaseSchema(entities:driverName:) says what the entities need, and
+// SchemaDifference what has changed. What each database does its own way is a
+// MigrationDialect: PostgresMigrations and SqliteMigrations.
+//
+// This file is the module's index and declares nothing.

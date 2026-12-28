@@ -1,0 +1,146 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// The folder a program's migrations are kept in, with its code:
+///
+/// | File | What it is |
+/// |---|---|
+/// | `20261228103000_add_bolts.sql` | a migration, named by when it was made and what for |
+/// | `20261228103000_add_bolts.undo.sql` | the way back, if there is one |
+/// | `schema.json` | the schema the entities needed when the last was made |
+///
+/// They are of one kind of database. A program for two has a folder for each.
+///
+/// ```sable
+/// import Db.Migrations
+///
+/// let files = [(path: "20261228103000_add_bolts.sql", bytes: "CREATE TABLE bolts (size INTEGER)".utf8Bytes())]
+/// let migrations = try! MigrationFolder.migrations(embedded: files)
+/// assert(migrations[0].version == "20261228103000" && migrations[0].name == "add bolts" && migrations[0].undo == none)
+/// ```
+public struct MigrationFolder: Sendable {
+    public let path: String
+
+    public init(_ path: String = "migrations") {
+        self.path = path
+    }
+
+    /// The migrations in it, by their versions; none where there is no folder.
+    public fn load() throws -> Migration[] {
+        if !Directory.exists(path) {
+            return []
+        }
+
+        var files: (path: String, bytes: U8[])[] = []
+        for name in try Directory.list(path) {
+            if name.hasSuffix(".sql") {
+                files.append((path: name, bytes: try File.read("\(path)/\(name)").utf8Bytes()))
+            }
+        }
+
+        return try Self.migrations(embedded: files)
+    }
+
+    /// The migrations a program carries:
+    /// `#embed(directory: "migrations", bytes: true)`. What is no `.sql` is left
+    /// out.
+    public static fn migrations(embedded files: (path: String, bytes: U8[])[]) throws(DataError) -> Migration[] {
+        var steps: (title: String, name: String, sql: String)[] = []
+        var undos: Dictionary<String, String> = [:]
+        for file in files {
+            if !file.path.hasSuffix(".sql") {
+                continue
+            }
+
+            let isUndo = file.path.hasSuffix(".undo.sql")
+            let title = FileTitle.without(file.path, isUndo ? 9 : 4)
+            let version = title.split("_")[0].toString()
+            if version.isEmpty || version == title || !version.toArray().allSatisfy({ $0 >= '0' && $0 <= '9' }) {
+                throw DataError(.Usage, "'\(file.path)' is no name of a migration, which is '<digits>_<name>.sql'")
+            }
+
+            let sql = String.fromUtf8Lossy(file.bytes)
+            if isUndo {
+                undos[title] = sql
+            } else {
+                steps.append((title: title, name: title.toArray().dropFirst(version.count + 1).map { "\($0)" }.joined(separator: ""), sql: sql))
+            }
+        }
+
+        var all: Migration[] = []
+        for (title, name, sql) in steps {
+            all.append(Migration(title.split("_")[0].toString(), name.replacing("_", with: " "), sql: sql, undo: undos[title]))
+        }
+
+        for (title, _) in undos {
+            if !steps.contains(where: { $0.title == title }) {
+                throw DataError(.Usage, "'\(title).undo.sql' undoes no migration: there is no '\(title).sql'")
+            }
+        }
+
+        all.sort { $0.version < $1.version }
+        return all
+    }
+
+    /// The schema the last migration made for the entities ends with.
+    public fn schema() throws -> DatabaseSchema? {
+        return File.exists("\(path)/schema.json") ? try .parse(File.read("\(path)/schema.json")) : none
+    }
+
+    /// Writes a migration that makes the schema of the last one, and the way
+    /// back: SQL to read, and to change where it does not do what is meant.
+    ///
+    /// With no difference, the files are empty, for what the entities do not
+    /// say. What may be a rename is an error until it is said: see
+    /// `SchemaDifference`.
+    public fn add(
+        _ name: String, for schema: DatabaseSchema, renames: SchemaRename[] = [], isCertain: Bool = false, now: UtcDateTime = .now()
+    ) throws -> MigrationDraft {
+        let last = try self.schema() ?? DatabaseSchema(driverName: schema.driverName, tables: [])
+        let difference = try SchemaDifference(from: last, to: schema, renames: renames, isCertain: isCertain)
+        let dialect = try MigrationDialects.dialect(schema.driverName)
+        let there = try load()
+
+        // Two made in a second, or on a clock that is behind.
+        var version = now.format(pattern: "yyyyMMddHHmmss")
+        if let latest = there.last?.version, latest >= version {
+            version = "\(((try? Int.parse(latest)) ?? 0) + 1)"
+        }
+
+        let words = name.lowercased().toArray().map { $0.isLetter || $0.isDigit ? "\($0)" : " " }.joined(separator: "").split(" ").filter { !$0.isEmpty }
+        if words.isEmpty {
+            throw DataError(.Usage, "a migration needs a name that says what it is for")
+        }
+
+        let title = "\(path)/\(version)_\(words.map { $0.toString() }.joined(separator: "_"))"
+        let steps = dialect.statements(for: difference)
+        let undo = try dialect.statements(for: difference.reversed())
+        try Directory.create(path, recursive: true)
+        try File.write("\(title).sql", Self.text(steps))
+        try File.write("\(title).undo.sql", Self.text(undo))
+        try File.write("\(path)/schema.json", schema.text())
+        return MigrationDraft(version: version, files: ["\(title).sql", "\(title).undo.sql"], warnings: steps.compactMap { $0.warning })
+    }
+
+    static fn text(_ statements: SchemaStatement[]) -> String {
+        var parts: String[] = []
+        for statement in statements {
+            let warning = statement.warning.map { "-- Warning: \($0.replacing("\n", with: " "))\n" } ?? ""
+            parts.append("\(warning)\(statement.sql);\n")
+        }
+
+        return parts.joined(separator: "\n")
+    }
+}
+
+enum FileTitle {
+    static fn without(_ text: String, _ count: Int) -> String {
+        let chars = text.toArray()
+        return chars.prefix(chars.count - count).map { "\($0)" }.joined(separator: "")
+    }
+}

@@ -1,0 +1,15 @@
+module Db.Migrations
+
+/// A migration that was written: its files, and what is to be known of it.
+@derive(Equatable, Debug)
+public struct MigrationDraft: Sendable {
+    /// Its version, `20261228103000`.
+    public let version: String
+
+    /// The paths of the files written.
+    public let files: String[]
+
+    /// What it loses, may fail on, or leaves to be written. The files say the
+    /// same, at each statement.
+    public let warnings: String[]
+}

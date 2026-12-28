@@ -1,0 +1,35 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Time
+
+/// How a kind of database changes its schema, and keeps two from doing it at
+/// once. `MigrationDialects` has those there are.
+public protocol MigrationDialect: Sendable {
+    /// The type of a column that holds this.
+    fn typeName(_ type: ColumnType) -> String
+
+    /// The SQL that makes a UUID.
+    var newUuid: String { get }
+
+    /// What a constraint is called: none where the database has no use for it.
+    fn name(of table: String, _ columns: String[], _ ending: String) -> String?
+
+    /// The statements that make the new schema of the old one.
+    fn statements(for difference: SchemaDifference) -> SchemaStatement[]
+
+    /// Waits until no other process migrates the connection's database, for so
+    /// long; after that it is a `DataError` of the kind `.Conflict`.
+    async fn lock(_ connection: Connection, for timeout: Duration) throws
+
+    async fn unlock(_ connection: Connection) throws
+
+    /// Runs the closure in a transaction that can change any table.
+    async fn transaction(on connection: Connection, _ body: async () throws -> ()) throws
+
+    /// The statements around a script's migration in a transaction.
+    var scriptStart: String { get }
+    var scriptEnd: String { get }
+    async fn hasTable(_ name: String, on connection: Connection) throws -> Bool
+}

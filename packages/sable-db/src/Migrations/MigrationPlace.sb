@@ -1,0 +1,9 @@
+module Db.Migrations
+
+// How far a migration has come.
+struct MigrationPlace {
+    // The statement that is running, from 1, and its line.
+    var statement: Int? = none
+    var line: Int? = none
+    var done: Int = 0
+}

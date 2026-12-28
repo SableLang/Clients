@@ -1,0 +1,48 @@
+module Db.Migrations
+
+/// A migration that failed, with what was and was not done.
+public struct MigrationError: Error {
+    /// The migration, as `20261228103000 add bolts`.
+    public let migration: String
+
+    /// Whether it was being undone.
+    public let isUndo: Bool
+
+    /// Those this call had done before, which stay so.
+    public let done: String[]
+
+    /// Those after it, which were not begun.
+    public let left: String[]
+
+    /// Its statement that failed, from 1, with its line; none where that is
+    /// code, or what comes after its statements.
+    public let statement: Int?
+    public let line: Int?
+
+    /// How many of its statements are done all the same, as it is in no
+    /// transaction. Of one in a transaction nothing is.
+    public let kept: Int
+    public let isInTransaction: Bool
+
+    /// What was wrong.
+    public let cause: any Error
+
+    public fn description() -> String {
+        var text = "the migration '\(migration)' failed"
+        text += isUndo ? " to be undone" : ""
+        if let statement, let line {
+            text += " at statement \(statement), line \(line)"
+        }
+
+        text += ": \(cause.description())\n"
+        if isInTransaction {
+            text += "Nothing of it is \(isUndo ? "undone" : "applied")."
+        } else {
+            text += "It is in no transaction: \(kept) of its statements \(kept == 1 ? "is" : "are") done, and stay so. Finish it or take it back by hand, and then mark it."
+        }
+
+        text += done.isEmpty ? "" : "\n\(isUndo ? "Undone" : "Applied") before it: \(done.joined(separator: ", "))."
+        text += left.isEmpty ? "" : "\nNot begun: \(left.joined(separator: ", "))."
+        return text
+    }
+}

@@ -4,9 +4,9 @@ The typed queries of `sable-db`: how they are made and what they mean. Reading
 ([#32](https://github.com/SableLang/Clients/issues/32),
 [#33](https://github.com/SableLang/Clients/issues/33)), loading relationships
 ([#34](https://github.com/SableLang/Clients/issues/34)), writing
-([#35](https://github.com/SableLang/Clients/issues/35)) and reading a database's
-schema ([#36](https://github.com/SableLang/Clients/issues/36)) are built;
-migrations are not.
+([#35](https://github.com/SableLang/Clients/issues/35)), reading a database's
+schema ([#36](https://github.com/SableLang/Clients/issues/36)) and migrations
+([#37](https://github.com/SableLang/Clients/issues/37)) are built.
 
 ## In short
 
@@ -363,6 +363,85 @@ for file in schema.entityFiles(module: "Shop") {
   no entity. Its file says so.
 - Defaults are left to the database for keys alone. An insert gives every other
   column.
+
+## Migrations
+
+```bash
+sable db --driver postgresql add "add customers"   # writes migrations/20261228103000_add_customers.sql, and .undo.sql
+sable db list
+sable db migrate
+sable db undo
+```
+
+**A migration is an SQL file**, `<version>_<name>.sql`, with the way back beside
+it in `<version>_<name>.undo.sql`: what is run is what was read in review. What
+SQL cannot do is a `Migration` with `.Code`. A folder is for one kind of
+database; a program for two has two.
+
+**`add` compares the entities** with the schema the last migration left, which
+`schema.json` in the folder has. It writes the SQL of the difference, for a
+person to read and to change:
+
+- What loses data or may fail has a comment `-- Warning:`, and `add` prints it.
+- A rename looks as a drop and an add do. Where it may be one, `add` stops until
+  `--rename orders.total=amount` or `--no-renames` says which.
+- A new column that is never NULL has a zero, an empty text or the like in the
+  rows there are.
+- Entities do not say indexes, checks, defaults, or what a computed column is
+  made of. Write those into the file; for them alone, `add --empty` makes one.
+  Where the entity says that the database makes a value, and not how, the
+  statement fails until that is written.
+- `@hasOne` makes its key `UNIQUE`, and `@belongsTo` a foreign key. No index is
+  made for a foreign key.
+- **SQLite** changes little of a table that is there. For the rest a new one is
+  made and the rows copied, and indexes, checks and triggers written by hand go
+  with the old one: the warning says to make them again.
+
+To see the entities, `sable db` has to be a program that has them. That is an
+executable called `sable-db`, in a package the workspace names under `tools:`:
+
+```sable
+import DbTool
+import ShopModel
+
+async fn main() -> Int {
+    return await DbCommand(entities: [Customer.self, Order.self]).run()
+}
+```
+
+`sable-db-tool` has one without entities, for migrations written by hand.
+
+**From inside the program:**
+
+```sable
+let migrations = try MigrationFolder.migrations(embedded: #embed(directory: "../migrations", bytes: true))
+try await Migrator(migrations).migrate(source)
+```
+
+**What is done, and when:**
+
+- The table `sable_migrations` of the database says which were applied. Those
+  that are not there are applied by their versions, also one a merge brought that
+  is older than others.
+- **Two processes at once** apply each migration once. PostgreSQL has an advisory
+  lock, waited for up to `timeout`, a minute; on SQLite each migration looks
+  again within its own transaction.
+- **Each is in a transaction** with its row of the history. One that fails leaves
+  nothing, those before it stay, and the `MigrationError` says the statement and
+  its line, what was applied and what was not begun.
+- **`-- no transaction`** as the first line is for what a database refuses in one,
+  such as `CREATE INDEX CONCURRENTLY`. If that fails halfway, what was done stays,
+  and nothing more is applied until it is finished or taken back by hand and
+  `sable db mark` says which.
+- One **changed after it was applied** is an error, until it is as it was, or
+  marked.
+- An undo makes a dropped table or column again, without what it held.
+- `sable db script` writes the SQL for one who runs it by hand, history included.
+- The connection string is in `SABLE_DB_CONNECTION`. Arguments of a program can
+  be seen by others of the machine.
+
+To begin with a database that is there: `add` its first migration, and `mark` it
+as applied.
 
 ## The ten queries
 

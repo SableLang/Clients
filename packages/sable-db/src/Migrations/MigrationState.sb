@@ -1,0 +1,18 @@
+module Db.Migrations
+
+/// What has become of a migration in a database.
+@derive(Equatable, Debug)
+public enum MigrationState: Sendable {
+    Pending
+    Applied
+
+    /// Applied, and its SQL is another now.
+    Changed
+
+    /// In no transaction, and left halfway, or not done yet by a process that
+    /// runs.
+    Unfinished
+
+    /// Applied, and none of those there are.
+    Missing
+}

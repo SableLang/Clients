@@ -1,0 +1,23 @@
+module SqlScriptTests
+
+import Db.Migrations
+import Sable.Testing
+import Sable.Text
+
+@test(arguments: [
+    ("", 0), (" ;; -- nothing;\n", 0), ("a; b", 2), ("SELECT ';'; b", 2), ("SELECT 'it''s; '; b", 2), ("SELECT \";\"; b", 2), ("SELECT `;`; b", 2), ("/* ; /* ; */ ; */ a; b", 2),
+    ("SELECT $$ ; $$; b", 2), ("SELECT $x$ ; $$ ; $x$; b", 2), ("SELECT $1; b", 2), ("SELECT E'\\'; '; b", 2), ("SELECT '\\'; b", 2),
+    ("CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = CASE WHEN 1 THEN 2 END; DELETE FROM c; END; b", 2),
+    ("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; b", 2), ("CREATE TABLE t (begin int, x text); b", 2), ("SELECT 'open; b", 1),
+])
+fn aStatementEndsWhereItDoes(_ text: String, _ count: Int) {
+    let script = SqlScript(text)
+    expect(script.statements.count == count)
+    expect(count != 2 || script.statements[1].sql == "b")
+}
+
+@test
+fn linesAreCounted() {
+    let script = SqlScript("-- one\na\n  b;\n\n/* x\n */ c; d;")
+    expect(script.statements.map { $0.sql } == ["a\n  b", "c", "d"] && script.statements.map { $0.line } == [2, 6, 6])
+}

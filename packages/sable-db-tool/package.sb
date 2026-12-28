@@ -1,0 +1,30 @@
+import Sable.Build
+
+// Apart from sable-db, so that a program that only queries does not depend on
+// the drivers. `publish` stays false until there is a client to publish.
+
+let manifest = Package {
+    name: "sable-db-tool",
+    version: "0.1.0",
+    edition: 2027,
+    description: "`sable db`: migrations of sable-db on the command line.",
+    license: "Apache-2.0",
+    repository: "https://github.com/SableLang/Clients",
+    keywords: ["database", "sql", "migration", "command"],
+    publish: false,
+    targets: [
+        .library(path: "src/lib.sb"),
+        .executable("sable-db", path: "cli/main.sb"),
+    ],
+    modules: [
+        .core("DbTool"),
+    ],
+    dependencies: [
+        .path("sable-db", "../sable-db"),
+        .path("sable-postgres", "../sable-postgres"),
+        .path("sable-sqlite", "../sable-sqlite"),
+    ],
+    devDependencies: [
+        .path("sable-client-testing", "../sable-client-testing"),
+    ],
+}

@@ -1,0 +1,118 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Text
+
+extension DatabaseSchema {
+    /// The schema the entities need: their tables, columns and keys, a foreign
+    /// key for each `@belongsTo`, and `UNIQUE` for each `@hasOne`.
+    ///
+    /// Entities do not say the rest, such as other indexes, checks, defaults and
+    /// what a computed column is made of. That is written into a migration.
+    ///
+    /// ```sable
+    /// import Db
+    /// import Db.Migrations
+    /// import Sable.Serialize
+    ///
+    /// @entity(table: "screws")
+    /// @derive(Serializable)
+    /// struct Screw {
+    ///     @key(.OnInsert)
+    ///     var id: Int
+    ///     var width: I32?
+    /// }
+    ///
+    /// let schema = try! DatabaseSchema(entities: [Screw.self], driverName: "postgresql")
+    /// assert(schema.table("screws")?.column("width")?.databaseType == "integer")
+    /// ```
+    public init(entities: (any Entity.Type)[], driverName: String) throws(DataError) {
+        let dialect = try MigrationDialects.dialect(driverName)
+        var tables: TableSchema[] = []
+        for entity in entities {
+            let model = entity.entityModel()
+            // Two entities of a table have each some of its columns.
+            let place = tables.firstIndex { $0.name == model.table && $0.schema == model.schema }
+            var table = place == none ? TableSchema(name: model.table, schema: model.schema) : tables[place!]
+            for column in model.columns {
+                let made = Self.column(column, model, dialect)
+                if let known = table.column(column.name) {
+                    if known != made {
+                        throw DataError(.Usage, "two entities of the table '\(model.table)' do not agree on its column '\(column.name)'")
+                    }
+
+                    continue
+                }
+
+                table.columns.append(made)
+            }
+
+            table.key = KeySchema(name: dialect.name(of: model.table, [], "pkey"), columns: model.keyNames())
+            if let place {
+                tables[place] = table
+            } else {
+                tables.append(table)
+            }
+        }
+
+        for entity in entities {
+            let model = entity.entityModel()
+            for relation in model.relations {
+                try Self.relate(model, relation, &tables, dialect)
+            }
+        }
+
+        tables.sort { $0.schema == $1.schema ? $0.name < $1.name : ($0.schema ?? "") < ($1.schema ?? "") }
+        self = DatabaseSchema(driverName: driverName, tables: tables)
+    }
+
+    static fn relate(_ model: EntityModel, _ relation: EntityRelation, _ tables: inout TableSchema[], _ dialect: any MigrationDialect) throws(DataError) {
+        if relation.kind != .BelongsTo && relation.kind != .HasOne {
+            return
+        }
+
+        let step = relation.steps(from: model)[0]
+        guard let target = tables.firstIndex(where: { $0.name == step.table && $0.schema == step.schema }) else {
+            throw DataError(.Usage, "'\(relation.name)' of the table '\(model.table)' leads to '\(step.table)', and no entity given is of that")
+        }
+
+        if relation.kind == .HasOne {
+            let columns = step.columns.map { $0.to }
+            if tables[target].key?.columns != columns && !tables[target].uniques.contains(where: { $0.columns == columns }) {
+                tables[target].uniques.append(KeySchema(name: dialect.name(of: step.table, columns, "key"), columns: columns))
+                tables[target].uniques.sort { $0.columns.joined(separator: " ") < $1.columns.joined(separator: " ") }
+            }
+
+            return
+        }
+
+        let own = tables.firstIndex { $0.name == model.table && $0.schema == model.schema }!
+        let columns = step.columns.map { $0.from }
+        let key = ForeignKeySchema(
+            name: dialect.name(of: model.table, columns, "fkey"), columns: columns, table: step.table, schema: step.schema, references: step.columns.map { $0.to }
+        )
+        if !tables[own].foreignKeys.contains(key) {
+            tables[own].foreignKeys.append(key)
+            tables[own].foreignKeys.sort { $0.columns.joined(separator: " ") < $1.columns.joined(separator: " ") }
+        }
+    }
+
+    static fn column(_ column: EntityColumn, _ model: EntityModel, _ dialect: any MigrationDialect) -> ColumnSchema {
+        var made = ColumnSchema(name: column.name, databaseType: dialect.typeName(column.type), type: column.type, isOptional: column.isOptional)
+        match column.generation {
+            case .Never => { }
+            // What it is made by, no entity says: it is left to be written.
+            case .Always => made.computed = ""
+            case .OnInsert => {
+                if case .Integer(_) = column.type, column.isKey && model.keyNames().count == 1 {
+                    made.counting = .ByDefault
+                } else {
+                    made.defaultValue = column.type == .Uuid ? dialect.newUuid : ""
+                }
+            }
+        }
+
+        return made
+    }
+}

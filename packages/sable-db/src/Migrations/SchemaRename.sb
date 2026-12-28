@@ -1,0 +1,36 @@
+module Db.Migrations
+
+import Sable.Data
+import Sable.Text
+
+/// What a table or a column is called from now on. No comparison can tell a
+/// rename from one that is gone and another that is new, so it is said.
+///
+/// ```sable
+/// import Db.Migrations
+///
+/// let rename = SchemaRename("orders.total", to: "amount")
+/// assert(try! SchemaRename.parse("orders.total=amount") == rename)
+/// ```
+@derive(Equatable, Debug)
+public struct SchemaRename: Sendable {
+    /// `orders`, or `orders.total` for a column, by the table's name so far.
+    /// One of another schema is `sales.orders`.
+    public let old: String
+    public let new: String
+
+    public init(_ old: String, to new: String) {
+        self.old = old
+        self.new = new
+    }
+
+    /// `orders.total=amount`.
+    public static fn parse(_ text: String) throws(DataError) -> SchemaRename {
+        let parts = text.split("=")
+        if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty {
+            throw DataError(.Usage, "a rename is 'table=new' or 'table.column=new', and not '\(text)'")
+        }
+
+        return SchemaRename(parts[0].toString(), to: parts[1].toString())
+    }
+}

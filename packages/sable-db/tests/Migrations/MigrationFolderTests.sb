@@ -1,0 +1,48 @@
+module MigrationFolderTests
+
+import Db
+import Db.Migrations
+import Sable.Data
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn schema(_ names: String[]) -> DatabaseSchema {
+    return DatabaseSchema(
+        driverName: "sqlite", tables: names.map { name in
+            var table = TableSchema(name: name)
+            table.columns = [ColumnSchema(name: "\(name)_id", databaseType: "INTEGER", type: .Integer(bits: 64), counting: .ByDefault)]
+            table.key = KeySchema(columns: ["\(name)_id"])
+            return table
+        }
+    )
+}
+
+@test
+fn whatIsWrittenIsRead() throws {
+    let place = try Temp.directory()
+    let folder = MigrationFolder("\(place.path)/some/migrations")
+    expect(try folder.load().isEmpty && folder.schema() == none)
+    let now = try UtcDateTime.parse("2026-12-28T10:30:00Z")
+    let first = try folder.add("Add  bolts & nuts!", for: schema(["bolts"]), now: now)
+    expect(first.version == "20261228103000" && first.files[0].hasSuffix("/20261228103000_add_bolts_nuts.sql") && first.warnings.isEmpty)
+    // In the same second, and with nothing to do.
+    let second = try folder.add("by hand", for: schema(["bolts"]), now: now)
+    expect(second.version == "20261228103001" && try File.read(second.files[0]).isEmpty)
+    let third = try folder.add("drop", for: schema([]), now: now)
+    expect(third.warnings == ["All rows of 'bolts' are lost."] && try File.read(third.files[0]) == "-- Warning: All rows of 'bolts' are lost.\nDROP TABLE \"bolts\";\n")
+    let made = "CREATE TABLE \"bolts\" (\n    \"bolts_id\" INTEGER PRIMARY KEY NOT NULL\n);\n"
+    expect(try File.read(first.files[0]) == made && try File.read(third.files[1]) == made)
+    expect(try folder.load().map { $0.name } == ["add bolts nuts", "by hand", "drop"] && folder.schema() == schema([]))
+    expect(expectThrows(DataError.self) { _ = try folder.add("!", for: schema([])) }?.kind == .Usage)
+}
+
+@test
+fn namesThatAreNone() {
+    for name in ["bolts.sql", "_x.sql", "12.sql", "1a_x.sql", "1_x.undo.sql"] {
+        expect(expectThrows(DataError.self) { _ = try MigrationFolder.migrations(embedded: [(path: name, bytes: [])]) }?.message.contains("1_x") == (name == "1_x.undo.sql"))
+    }
+
+    expect(try! MigrationFolder.migrations(embedded: [(path: "schema.json", bytes: [])]).isEmpty)
+}

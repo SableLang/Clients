@@ -1,0 +1,351 @@
+module MigratorTests
+
+import ClientTesting
+import Db
+import Db.Migrations
+import Postgres
+import Sable.Data
+import Sable.IO
+import Sable.Math
+import Sable.Net
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sqlite
+
+// A program's entities as they were at three times, the migrations made from
+// them, and a database taken through those and back.
+
+@entity(table: "customers")
+@derive(Serializable)
+struct FirstCustomer {
+    @key(.OnInsert)
+    var id: Int
+
+    var name: String
+    var note: String?
+}
+
+@entity(table: "customers")
+@derive(Serializable)
+struct SecondCustomer {
+    @key(.OnInsert)
+    var id: Int
+
+    @column(length: 40)
+    var fullName: String
+
+    var isActive: Bool
+
+    @hasOne("customerId")
+    var card: Card? => inQuery()
+}
+
+@entity(table: "cards")
+@derive(Serializable)
+struct Card {
+    @key(.OnInsert)
+    var id: UUID
+
+    var customerId: Int
+
+    @belongsTo("customerId")
+    var customer: SecondCustomer => inQuery()
+}
+
+@entity(table: "clients")
+@derive(Serializable)
+struct Client {
+    @key(.OnInsert)
+    var id: Int
+
+    @column(length: 40)
+    var fullName: String?
+
+    var isActive: Bool
+    var score: F64
+    var cardId: UUID?
+
+    @belongsTo("cardId")
+    var card: LooseCard? => inQuery()
+}
+
+@entity(table: "cards")
+@derive(Serializable)
+struct LooseCard {
+    @key(.OnInsert)
+    var id: UUID
+
+    var customerId: Int?
+}
+
+@entity(table: "things")
+@derive(Serializable)
+struct Thing {
+    @key(.OnInsert)
+    var id: Int
+
+    var old: Int?
+}
+
+@entity(table: "things")
+@derive(Serializable)
+struct FullThing {
+    @key(.OnInsert)
+    var id: Int
+
+    var flag: Bool
+    var small: I16
+    var ratio: F32
+    var share: F64
+
+    @column(precision: 10, scale: 2)
+    var price: Decimal
+
+    var name: String
+    var data: U8[]
+    var code: UUID
+    var day: Date
+    var hour: TimeOfDay
+    var local: LocalDateTime
+    var moment: UtcDateTime
+    var took: Duration
+    var more: String?
+}
+
+async fn count(_ connection: Connection, _ sql: String) throws -> Int => try await connection.queryFirst(Int.self, sql) ?? -1
+
+/// The database has what the entities need, but for the history.
+async fn isAs(_ connection: Connection, _ schema: DatabaseSchema) throws {
+    var there = try await DatabaseSchema.read(from: connection)
+    there.tables = there.tables.filter { $0.name != "sable_migrations" }
+    let difference = try SchemaDifference(from: there, to: schema, isCertain: true)
+    expect(difference.isEmpty, "the database is not as the entities: \(there)")
+}
+
+async fn thereAndBack(_ connection: Connection) throws {
+    let driver = connection.driverName
+    let place = try Temp.directory()
+    let folder = MigrationFolder("\(place.path)/migrations")
+    let schemas = [
+        try DatabaseSchema(entities: [FirstCustomer.self], driverName: driver), try DatabaseSchema(entities: [SecondCustomer.self, Card.self], driverName: driver),
+        try DatabaseSchema(entities: [Client.self, LooseCard.self], driverName: driver),
+    ]
+    _ = try folder.add("Add customers", for: schemas[0])
+    let second = try folder.add("Full names, and cards", for: schemas[1], renames: [SchemaRename("customers.name", to: "full_name")])
+    expect(second.warnings.contains { $0.contains("'note' of 'customers'") })
+    _ = try folder.add("clients", for: schemas[2], renames: [SchemaRename("customers", to: "clients")], isCertain: true)
+    let migrator = try Migrator(folder.load())
+    let versions = migrator.migrations.map { $0.version }
+    expect(migrator.migrations.map { $0.name } == ["add customers", "full names and cards", "clients"])
+    expect(try await migrator.status(connection).map { $0.state } == [.Pending, .Pending, .Pending])
+    expect(try await migrator.undo(connection).isEmpty)
+
+    expect(try await migrator.migrate(connection, to: versions[0]).count == 1)
+    try await isAs(connection, schemas[0])
+    _ = try await connection.execute("INSERT INTO customers (name, note) VALUES ('Ada', 'x'), ('Bill', NULL)")
+
+    expect(try await migrator.migrate(connection, to: versions[1]) == ["\(versions[1]) full names and cards"])
+    try await isAs(connection, schemas[1])
+    expect(try await count(connection, "SELECT count(*) FROM customers WHERE full_name IN ('Ada', 'Bill') AND NOT is_active") == 2)
+    _ = try await connection.execute("INSERT INTO cards (customer_id) SELECT id FROM customers WHERE full_name = 'Ada'")
+
+    expect(try await migrator.migrate(connection).count == 1)
+    try await isAs(connection, schemas[2])
+    expect(try await count(connection, "SELECT count(*) FROM clients WHERE score = 0") == 2 && try await count(connection, "SELECT count(*) FROM cards") == 1)
+    expect(try await migrator.migrate(connection).isEmpty)
+    expect(try await migrator.status(connection).allSatisfy { $0.state == .Applied && $0.appliedAt != none })
+
+    expect(try await migrator.undo(connection) == ["\(versions[2]) clients"])
+    try await isAs(connection, schemas[1])
+    expect(try await count(connection, "SELECT count(*) FROM customers JOIN cards ON customers.id = customer_id WHERE full_name = 'Ada'") == 1)
+    expect(try await migrator.undo(connection, count: 5) == ["\(versions[1]) full names and cards", "\(versions[0]) add customers"])
+    try await isAs(connection, DatabaseSchema(driverName: driver, tables: []))
+
+    // And once more, with what was undone.
+    expect(try await migrator.migrate(connection).count == 3)
+    expect(try await migrator.undo(connection, count: 3).count == 3)
+}
+
+/// A new column that is never NULL has a value in the rows there are, that is
+/// read as its type.
+async fn newColumns(_ connection: Connection) throws {
+    let driver = connection.driverName
+    let nothing = DatabaseSchema(driverName: driver, tables: [])
+    let small = try DatabaseSchema(entities: [Thing.self], driverName: driver)
+    let full = try DatabaseSchema(entities: [FullThing.self], driverName: driver)
+    let dialect = MigrationDialects.named(driver)!
+    let growth = try SchemaDifference(from: small, to: full, isCertain: true)
+    let texts = [try SchemaDifference(from: nothing, to: small), growth, try growth.reversed(), try SchemaDifference(from: small, to: nothing)].map { one in
+        dialect.statements(for: one).map { "\($0.sql);" }.joined(separator: "\n")
+    }
+
+    expect(!texts[1].contains("CREATE TABLE") && !texts[2].contains("CREATE TABLE"), "the table is not replaced for this")
+    let migrator = try Migrator([Migration("1", "small", sql: texts[0], undo: texts[3]), Migration("2", "full", sql: texts[1], undo: texts[2])])
+    _ = try await migrator.migrate(connection, to: "1")
+    _ = try await connection.execute("INSERT INTO things (id, old) VALUES (1, 2)")
+    _ = try await migrator.migrate(connection)
+    let one = require(try await from(FullThing.self).rows().first(on: connection))
+    expect(!one.flag && one.small == 0 && one.ratio == 0 && one.share == 0 && one.price == Decimal(0) && one.name.isEmpty && one.data.isEmpty)
+    expect("\(one.code)" == "00000000-0000-0000-0000-000000000000" && "\(one.day)" == "1970-01-01" && one.hour.hour == 0 && one.local.year == 1970)
+    expect(one.moment == UtcDateTime.unixEpoch && one.took == .zero && one.more == none)
+    expect(try await migrator.undo(connection) == ["2 full"])
+    try await isAs(connection, small)
+    _ = try await migrator.undo(connection)
+}
+
+async fn failing(_ connection: Connection) throws {
+    let good = Migration("1", "good", sql: "CREATE TABLE good (id INTEGER)", undo: "DROP TABLE good")
+    let bad = Migration("2", "bad", sql: "CREATE TABLE half (id INTEGER);\n\nINSERT INTO nowhere VALUES (1);\nCREATE TABLE never (id INTEGER)")
+    let last = Migration("3", "last", sql: "CREATE TABLE last (id INTEGER)")
+    let error = await expectThrows(MigrationError.self) { _ = try await Migrator([last, bad, good]).migrate(connection) }
+    expect(error?.migration == "2 bad" && error?.done == ["1 good"] && error?.left == ["3 last"])
+    expect(error?.statement == 2 && error?.line == 3 && error?.kept == 0 && error?.isInTransaction == true)
+    let text = error?.description() ?? ""
+    expect(text.contains("'2 bad' failed at statement 2, line 3") && text.contains("Nothing of it is applied.") && text.contains("Applied before it: 1 good.") && text.contains("Not begun: 3 last."))
+    var schema = try await DatabaseSchema.read(from: connection)
+    expect(schema.table("good") != none && schema.table("half") == none && schema.table("last") == none)
+    expect(try await Migrator([good, bad]).status(connection).map { $0.state } == [.Applied, .Pending])
+
+    // Without a transaction what is done stays, and nothing goes on from there
+    // unasked.
+    let loose = Migration("2", "loose", sql: "-- no transaction\nCREATE TABLE half (id INTEGER);\nINSERT INTO nowhere VALUES (1);", undo: "DROP TABLE half")
+    let half = await expectThrows(MigrationError.self) { _ = try await Migrator([good, loose, last]).migrate(connection) }
+    expect(half?.kept == 1 && half?.isInTransaction == false && half?.statement == 2 && half?.description().contains("1 of its statements is done") == true)
+    schema = try await .read(from: connection)
+    expect(schema.table("half") != none)
+    let migrator = try Migrator([good, loose, last])
+    expect(try await migrator.status(connection).map { $0.state } == [.Applied, .Unfinished, .Pending])
+    expect(await expectThrows(DataError.self) { _ = try await migrator.migrate(connection) }?.message.contains("left halfway") == true)
+    expect(await expectThrows(DataError.self) { _ = try await migrator.undo(connection) }?.kind == .Usage)
+    try await migrator.mark(connection, "2", isApplied: true)
+    expect(try await migrator.migrate(connection) == ["3 last"])
+
+    // One changed since, one that is not here, and one with no way back.
+    let changed = try Migrator([Migration("1", "good", sql: "CREATE TABLE better (id INTEGER)"), loose])
+    expect(try await changed.status(connection).map { $0.state } == [.Changed, .Applied, .Missing])
+    expect(await expectThrows(DataError.self) { _ = try await changed.migrate(connection) }?.message.contains("was changed") == true)
+    expect(await expectThrows(DataError.self) { _ = try await Migrator([good, loose]).undo(connection) }?.message.contains("not here") == true)
+    expect(await expectThrows(DataError.self) { _ = try await migrator.undo(connection) }?.message.contains("does not say how") == true)
+    try await migrator.mark(connection, "3", isApplied: false)
+    expect(try await migrator.undo(connection, count: 2) == ["2 loose", "1 good"])
+    _ = try await connection.execute("DROP TABLE last")
+}
+
+async fn byCode(_ connection: Connection) throws {
+    let table = Migration("1", "pairs", sql: "-- no transaction\nCREATE TABLE pairs (a INTEGER, b INTEGER)", undo: "-- no transaction\nDROP TABLE pairs")
+    let code = Migration(
+        "2", "fill", .Code({ connection in _ = try await connection.execute("INSERT INTO pairs VALUES (1, 2)") }),
+        undo: .Code({ connection in _ = try await connection.execute("DELETE FROM pairs") })
+    )
+    let broken = Migration("3", "broken", .Code({ connection in
+        _ = try await connection.execute("DELETE FROM pairs")
+        throw DataError(.Other, "no more")
+    }))
+
+    let migrator = try Migrator([table, code])
+    expect(try await migrator.migrate(connection).count == 2 && try await migrator.status(connection)[1].state == .Applied)
+    let error = await expectThrows(MigrationError.self) { _ = try await Migrator([table, code, broken]).migrate(connection) }
+    expect(error?.statement == none && error?.description().contains("no more") == true)
+    expect(try await count(connection, "SELECT count(*) FROM pairs") == 1)
+    expect(try await migrator.undo(connection, count: 2).count == 2)
+}
+
+async fn byScript(_ connection: Connection) throws {
+    let add = Migration("1", "it's", sql: "CREATE TABLE scripted (id INTEGER); -- the first")
+    let more = Migration("2", "more", sql: "INSERT INTO scripted VALUES (1)", undo: "DELETE FROM scripted")
+    let migrator = try Migrator([add, more])
+    let script = try migrator.script(for: connection.driverName)
+    for one in SqlScript(script).statements {
+        _ = try await connection.execute(one.sql)
+    }
+
+    expect(try await migrator.status(connection).map { $0.state } == [.Applied, .Applied])
+    expect(try await migrator.undo(connection) == ["2 more"])
+    expect(!(try migrator.script(for: connection.driverName, after: "1")).contains("CREATE TABLE scripted"))
+}
+
+@test
+async fn onSqlite() throws {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    try await thereAndBack(connection)
+    try await newColumns(connection)
+    try await failing(connection)
+    try await byCode(connection)
+    expect(try await count(connection, "PRAGMA foreign_keys") == 1)
+    try await byScript(connection)
+    await connection.close()
+}
+
+/// A row that leads nowhere after a migration is one of its mistakes, though
+/// SQLite does not look while a table is replaced.
+@test
+async fn aRowThatLeadsNowhere() throws {
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
+    let tables = Migration("1", "tables", sql: "CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (a INTEGER REFERENCES a); INSERT INTO a VALUES (1); INSERT INTO b VALUES (1)")
+    let drop = Migration("2", "drop", sql: "DELETE FROM a")
+    let error = await expectThrows(MigrationError.self) { _ = try await Migrator([tables, drop]).migrate(connection) }
+    expect(error?.migration == "2 drop" && error?.description().contains("1 rows lead to rows there are not") == true)
+    expect(try await count(connection, "SELECT count(*) FROM a") == 1 && try await count(connection, "PRAGMA foreign_keys") == 1)
+    await connection.close()
+}
+
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    // The length, the protocol's version 3.0, and the user.
+    var startup: U8[] = [0, 0, 0, 23, 0, 3, 0, 0]
+    startup.append(contentsOf: "user\0postgres\0\0".utf8Bytes())
+    try await connection.write(startup)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+async fn postgres() throws -> TestServer {
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = ["POSTGRES_PASSWORD": "pencil"]
+    image.arguments = ["postgres", "-c", "fsync=off"]
+    return try await .start(image, isReady: takesLogins)
+}
+
+fn settings(_ server: TestServer) -> String => "Host=127.0.0.1;Port=\(server.address.port);Username=postgres;Password=pencil"
+
+@test
+async fn onPostgres() throws {
+    let server = try await postgres()
+    let connection = try await Connection.open(PostgresDriver(), try ConnectionString.parse(settings(server)))
+    try await thereAndBack(connection)
+    try await newColumns(connection)
+    try await failing(connection)
+    try await byCode(connection)
+    try await byScript(connection)
+
+    // What PostgreSQL refuses in a transaction, and one that waits in vain.
+    let index = Migration("5", "index", sql: "-- No transaction\nCREATE INDEX CONCURRENTLY scripted_id ON scripted (id)", undo: "DROP INDEX scripted_id")
+    var migrator = try Migrator([index])
+    expect(try await migrator.migrate(connection) == ["5 index"])
+    let other = try await Connection.open(PostgresDriver(), try ConnectionString.parse(settings(server)))
+    try await PostgresMigrations().lock(other, for: .seconds(5))
+    migrator.timeout = .milliseconds(1)
+    let error = await expectThrows(DataError.self) { _ = try await migrator.undo(connection) }
+    expect(error?.kind == .Conflict)
+    await other.close()
+    await connection.close()
+}
+
+@test(arguments: ["COMMIT", "begin", "ROLLBACK", "END"])
+async fn aTransactionOfItsOwn(_ word: String) throws {
+    let connection = try await Connection.open(TestDriver(name: "sqlite"), ConnectionString())
+    let error = await expectThrows(DataError.self) { _ = try await Migrator([Migration("1", "one", sql: "SELECT 1;\n\(word);")]).migrate(connection) }
+    expect(error?.kind == .Usage && error?.message.contains("'\(word)' at line 2") == true)
+}
+
+@test
+async fn whatThereIsNot() throws {
+    let connection = try await Connection.open(TestDriver(name: "nothing"), ConnectionString())
+    let one = Migration("1", "one", sql: "SELECT 1")
+    expect(await expectThrows(DataError.self) { _ = try await Migrator([one]).migrate(connection) }?.kind == .Usage)
+    expect(await expectThrows(DataError.self) { _ = try await Migrator([one]).migrate(connection, to: "2") }?.message.contains("no migration '2'") == true)
+    expect(expectThrows(DataError.self) { _ = try Migrator([one, one]) }?.message.contains("same version") == true)
+    let code = Migration("2", "code", .Code({ _ in }))
+    expect(expectThrows(DataError.self) { _ = try Migrator([code]).script(for: "sqlite") }?.message.contains("is code") == true)
+}

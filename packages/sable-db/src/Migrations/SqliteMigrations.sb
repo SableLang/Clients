@@ -1,0 +1,207 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Text
+import Sable.Time
+
+/// Migrating SQLite, from version 3.37 on.
+///
+/// SQLite changes little of a table that is there. For the rest a new one is
+/// made, the rows are copied, and it takes the old one's place.
+public struct SqliteMigrations: MigrationDialect {
+    public init() { }
+
+    /// Words other databases have, by which `DatabaseSchema.read` knows what the
+    /// column holds.
+    public fn typeName(_ type: ColumnType) -> String {
+        return match type {
+            case .Boolean                           => "BOOLEAN"
+            case .Integer(_)                        => "INTEGER"
+            case .Float(_)                          => "REAL"
+            case .Decimal(let precision, let scale) => precision == none ? "DECIMAL" : "DECIMAL(\(precision!), \(scale ?? 0))"
+            case .Text(let length)                  => length == none ? "TEXT" : "VARCHAR(\(length!))"
+            case .Bytes(_)                          => "BLOB"
+            case .Uuid                              => "UUID"
+            case .Date                              => "DATE"
+            case .Time                              => "TIME"
+            case .DateTime                          => "DATETIME"
+            case .Timestamp                         => "TIMESTAMPTZ"
+            case .Interval                          => "INTERVAL"
+        }
+    }
+
+    /// One of version 4, as SQLite has no function for it.
+    public var newUuid: String => "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89AB', 1 + (random() & 3), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))"
+
+    /// SQLite does not tell a constraint's name, nor takes one to change it.
+    public fn name(of _table: String, _ _columns: String[], _ _ending: String) -> String? => none
+
+    public fn statements(for difference: SchemaDifference) -> SchemaStatement[] {
+        var all: SchemaStatement[] = []
+        for one in difference.renamedTables {
+            all.append(SchemaStatement("ALTER TABLE \(SchemaText.table(one.schema, one.old)) RENAME TO \(SchemaText.quoted(one.new))"))
+        }
+
+        for one in difference.renamedColumns {
+            all.append(SchemaStatement("ALTER TABLE \(SchemaText.table(one.schema, one.table)) RENAME COLUMN \(SchemaText.quoted(one.old)) TO \(SchemaText.quoted(one.new))"))
+        }
+
+        for table in difference.dropped {
+            all.append(SchemaStatement("DROP TABLE \(SchemaText.table(table))", warning: "All rows of '\(SchemaText.title(table))' are lost."))
+        }
+
+        for table in difference.created {
+            all.append(SchemaStatement(Self.create(table, table.name), warning: SchemaText.unsaidWarning(table.columns, table.name)))
+        }
+
+        for change in difference.changed {
+            if Self.isRebuilt(change) {
+                Self.rebuild(change, &all)
+            } else {
+                Self.change(change, &all)
+            }
+        }
+
+        return all
+    }
+
+    static fn create(_ table: TableSchema, _ name: String) -> String {
+        // The key SQLite counts up is `INTEGER PRIMARY KEY`, said at the column.
+        let counted = table.columns.first { $0.counting != none }?.name
+        var lines = table.columns.map { SchemaText.column($0, counting: " PRIMARY KEY") }
+        if let key = table.key, counted == none {
+            lines.append(SchemaText.unique(key, "PRIMARY KEY"))
+        }
+
+        lines.append(contentsOf: table.uniques.map { SchemaText.unique($0, "UNIQUE") })
+        lines.append(contentsOf: table.foreignKeys.map { SchemaText.foreignKey(local($0)) })
+        return SchemaText.create(SchemaText.table(table.schema, name), lines)
+    }
+
+    // A foreign key there leads to a table of the same database, and says none.
+    static fn local(_ key: ForeignKeySchema) -> ForeignKeySchema {
+        var made = key
+        made.schema = none
+        return made
+    }
+
+    static fn isRebuilt(_ change: TableChange) -> Bool {
+        let after = change.after
+        let before = change.before
+        if before.key != after.key || before.uniques != after.uniques || before.foreignKeys != after.foreignKeys {
+            return true
+        }
+
+        // A column with a default that is no constant cannot be added, nor one
+        // that is stored as it is computed.
+        return change.kept.contains { $0.before != $0.after } || change.added.contains { $0.computed != none || $0.defaultValue != none }
+    }
+
+    // An empty text is no bytes there.
+    static fn zero(_ type: ColumnType?) -> String {
+        if case .Some(.Bytes(_)) = type {
+            return "X''"
+        }
+
+        return SchemaText.zero(type)
+    }
+
+    static fn change(_ change: TableChange, _ all: inout SchemaStatement[]) {
+        let table = "ALTER TABLE \(SchemaText.table(change.after))"
+        let title = SchemaText.title(change.after)
+        for column in change.dropped {
+            all.append(SchemaStatement("\(table) DROP COLUMN \(SchemaText.quoted(column.name))", warning: "What '\(column.name)' of '\(title)' holds is lost."))
+        }
+
+        for column in change.added {
+            all.append(
+                SchemaStatement(
+                    "\(table) ADD COLUMN \(SchemaText.column(column))\(column.isOptional ? "" : " DEFAULT \(zero(column.type))")",
+                    warning: column.isOptional ? none : SchemaText.zeroWarning(column, title)
+                )
+            )
+        }
+    }
+
+    static fn rebuild(_ change: TableChange, _ all: inout SchemaStatement[]) {
+        let after = change.after
+        let title = SchemaText.title(after)
+        let name = "new_\(after.name)"
+        all.append(SchemaStatement(create(after, name), warning: SchemaText.unsaidWarning(after.columns, after.name)))
+        var into: String[] = []
+        var values: String[] = []
+        var warnings: String[] = []
+        for column in after.columns {
+            let isKept = change.before.column(column.name) != none
+            // What is computed cannot be written, and a default comes by itself.
+            if column.computed != none || !isKept && (column.isOptional || column.defaultValue != none || column.counting != none) {
+                continue
+            }
+
+            into.append(column.name)
+            values.append(isKept ? SchemaText.quoted(column.name) : zero(column.type))
+            if !isKept {
+                warnings.append(SchemaText.zeroWarning(column, title))
+            } else if !column.isOptional && change.before.column(column.name)!.isOptional {
+                warnings.append("It fails if a row of '\(title)' has no '\(column.name)'.")
+            }
+        }
+
+        if !into.isEmpty {
+            let sql = "INSERT INTO \(SchemaText.table(after.schema, name)) (\(SchemaText.names(into)))\n    SELECT \(values.joined(separator: ", ")) FROM \(SchemaText.table(after))"
+            all.append(SchemaStatement(sql, warning: warnings.isEmpty ? none : warnings.joined(separator: " ")))
+        }
+
+        let lost = change.dropped.map { "'\($0.name)'" }
+        let loss = lost.isEmpty ? "" : "What \(lost.joined(separator: ", ")) of '\(title)' holds is lost. "
+        all.append(
+            SchemaStatement("DROP TABLE \(SchemaText.table(after))", warning: "\(loss)Indexes, checks and triggers of '\(title)' that were written by hand go with it: make them again after this.")
+        )
+        all.append(SchemaStatement("ALTER TABLE \(SchemaText.table(after.schema, name)) RENAME TO \(SchemaText.quoted(after.name))"))
+    }
+
+    /// Nothing is to be locked: a transaction that writes is alone there, and
+    /// each migration looks in its own whether another process was first.
+    public async fn lock(_ _connection: Connection, for _timeout: Duration) throws { }
+
+    public async fn unlock(_ _connection: Connection) throws { }
+
+    /// Foreign keys are not held to in it, as a table that is replaced is gone
+    /// for a moment. That they all lead somewhere is looked at in the end.
+    public async fn transaction(on connection: Connection, _ body: async () throws -> ()) throws {
+        let isHeld = try await connection.queryFirst(Int.self, "PRAGMA foreign_keys") == 1
+        _ = try await connection.execute("PRAGMA foreign_keys = OFF")
+        do {
+            try await connection.transaction { _ in
+                let before = try await Self.broken(connection)
+                try await body()
+                let after = try await Self.broken(connection)
+                if after > before {
+                    throw DataError(sqlState: .foreignKeyViolation, message: "\(after - before) rows lead to rows there are not")
+                }
+            }
+        } catch {
+            if isHeld {
+                _ = try? await connection.execute("PRAGMA foreign_keys = ON")
+            }
+
+            throw error
+        }
+
+        if isHeld {
+            _ = try await connection.execute("PRAGMA foreign_keys = ON")
+        }
+    }
+
+    static async fn broken(_ connection: Connection) throws -> Int {
+        return try await connection.queryFirst(Int.self, "SELECT count(*) FROM pragma_foreign_key_check") ?? 0
+    }
+
+    public var scriptStart: String => "PRAGMA foreign_keys = OFF;\nBEGIN IMMEDIATE;"
+    public var scriptEnd: String => "COMMIT;\nPRAGMA foreign_keys = ON;"
+
+    public async fn hasTable(_ name: String, on connection: Connection) throws -> Bool {
+        return try await connection.queryFirst(Int.self, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1", [.Text(name)]) != none
+    }
+}

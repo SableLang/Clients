@@ -1,0 +1,232 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Text
+import Sable.Time
+
+/// Applies migrations to a database, and undoes them.
+///
+/// Which were applied is kept in a table of the database. Processes that start
+/// at once wait for each other, and each migration is applied once.
+///
+/// ```sable
+/// import Db.Migrations
+/// import Sable.Data
+///
+/// async fn prepare(_ connection: Connection) throws {
+///     let bolts = Migration("20261228103000", "add bolts", sql: "CREATE TABLE bolts (size INTEGER)", undo: "DROP TABLE bolts")
+///     let applied = try await Migrator([bolts]).migrate(connection)
+///     assert(applied == ["20261228103000 add bolts"])
+/// }
+/// ```
+public struct Migrator: Sendable {
+    /// By their versions.
+    public let migrations: Migration[]
+
+    /// The table that says which were applied.
+    public var table: String = "sable_migrations"
+
+    /// How long to wait for another process that migrates.
+    public var timeout: Duration = .seconds(60)
+
+    /// An error where two have the same version.
+    public init(_ migrations: Migration[]) throws(DataError) {
+        var all = migrations
+        all.sort { $0.version < $1.version }
+        for i in 1..<(all.isEmpty ? 1 : all.count) {
+            if all[i].version == all[i - 1].version {
+                throw DataError(.Usage, "'\(all[i - 1].name)' and '\(all[i].name)' have the same version, \(all[i].version)")
+            }
+        }
+
+        self.migrations = all
+    }
+
+    // ---- What there is to do -------------------------------------------------
+
+    /// Applies those that were not, up to and with the version, or all; and
+    /// gives them, as `20261228103000 add bolts`.
+    ///
+    /// One of an earlier version than some applied, as a merge brings, is
+    /// applied too. It is an error if one that was applied is another now, or
+    /// was left halfway. Where one fails, a `MigrationError` says what was done.
+    public async fn migrate(_ connection: Connection, to last: String? = none) throws -> String[] {
+        if let last {
+            _ = try find(last)
+        }
+
+        let run = try MigrationRun(self, connection)
+        try check()
+        return try await run.locked {
+            try await run.makeHistory()
+            let records = try await run.records()
+            try verify(records)
+            let pending = migrations.filter { one in
+                !records.contains { $0.version == one.version } && (last == none || one.version <= last!)
+            }
+
+            return try await run.all(pending, isUndo: false)
+        }
+    }
+
+    /// As `migrate(_:to:)`, on a connection of the source.
+    public async fn migrate(_ source: DataSource, to last: String? = none) throws -> String[] {
+        return try await source.withConnection { try await migrate($0, to: last) }
+    }
+
+    /// Undoes so many of those applied last, the last one first.
+    public async fn undo(_ connection: Connection, count: Int = 1) throws -> String[] {
+        let run = try MigrationRun(self, connection)
+        try check()
+        return try await run.locked {
+            if !(try await run.dialect.hasTable(table, on: connection)) {
+                return []
+            }
+
+            let records = try await run.records()
+            try verify(records)
+            var all: Migration[] = []
+            for record in records.reversed().prefix(count < 0 ? 0 : count) {
+                guard let migration = migrations.first(where: { $0.version == record.version }) else {
+                    throw DataError(.Usage, "'\(record.version) \(record.name)' was applied and is not here, so it cannot be undone")
+                }
+
+                if migration.undo == none {
+                    throw DataError(.Usage, "'\(MigrationRun.title(migration))' does not say how it is undone")
+                }
+
+                all.append(migration)
+            }
+
+            return try await run.all(all, isUndo: true)
+        }
+    }
+
+    /// The migrations, those here and those applied, by their versions. Nothing
+    /// is changed.
+    public async fn status(_ connection: Connection) throws -> MigrationStatus[] {
+        let run = try MigrationRun(self, connection)
+        let records = try await run.dialect.hasTable(table, on: connection) ? try await run.records() : []
+        var all = migrations.map { one in
+            let record = records.first { $0.version == one.version }
+            return MigrationStatus(version: one.version, name: one.name, state: Self.state(one, record), appliedAt: record?.appliedAt)
+        }
+
+        for record in records {
+            if !migrations.contains(where: { $0.version == record.version }) {
+                all.append(MigrationStatus(version: record.version, name: record.name, state: .Missing, appliedAt: record.appliedAt))
+            }
+        }
+
+        all.sort { $0.version < $1.version }
+        return all
+    }
+
+    /// Says that the migration was applied, or that it was not, and does
+    /// nothing else: for one finished or taken back by hand, one whose SQL was
+    /// changed, or a database that was there before its migrations.
+    public async fn mark(_ connection: Connection, _ version: String, isApplied: Bool) throws {
+        let migration = migrations.first { $0.version == version }
+        if isApplied && migration == none {
+            _ = try find(version)
+        }
+
+        let run = try MigrationRun(self, connection)
+        try await run.locked {
+            try await run.makeHistory()
+            try await run.dialect.transaction(on: connection) {
+                let old = try await run.records().first { $0.version == version }
+                _ = try await run.remove(version)
+                if isApplied, let migration {
+                    try await run.add(migration, isFinished: true, place: old?.place)
+                }
+            }
+        }
+    }
+
+    /// The SQL that applies those after a version, or all, to a database of the
+    /// kind: for one who is to read it or run it by hand. Nothing is asked, so
+    /// it is of those and no others, also where some were applied.
+    public fn script(for driverName: String, after first: String? = none, now: UtcDateTime = .now()) throws(DataError) -> String {
+        if let first {
+            _ = try find(first)
+        }
+
+        let dialect = try MigrationDialects.dialect(driverName)
+        var text = "\(MigrationRun.history(table, dialect));\n"
+        for migration in migrations.filter({ first == none || $0.version > first! }) {
+            guard case .Sql(let sql) = migration.step else {
+                throw DataError(.Usage, "'\(MigrationRun.title(migration))' is code, and no script does it")
+            }
+
+            let name = migration.name.replacing("\n", with: " ")
+            text += "\n-- \(migration.version) \(name)\n"
+            text += migration.isInTransaction ? "\(dialect.scriptStart)\n" : ""
+            for one in SqlScript(sql).statements {
+                text += "\(one.sql);\n"
+            }
+
+            text += "INSERT INTO \(SchemaText.quoted(table)) (version, name, checksum, place, applied_at, is_finished) "
+            text += "SELECT '\(Self.escaped(migration.version))', '\(Self.escaped(name))', '\(migration.checksum ?? "")', coalesce(max(place), 0) + 1, "
+            text += "'\(now)', TRUE FROM \(SchemaText.quoted(table));\n"
+            text += migration.isInTransaction ? "\(dialect.scriptEnd)\n" : ""
+        }
+
+        return text
+    }
+
+    // ---- Within --------------------------------------------------------------
+
+    static fn escaped(_ text: String) -> String => text.replacing("'", with: "''")
+
+    fn find(_ version: String) throws(DataError) -> Migration {
+        guard let migration = migrations.first(where: { $0.version == version }) else {
+            throw DataError(.Usage, "there is no migration '\(version)'")
+        }
+
+        return migration
+    }
+
+    // Before anything is done, that no transaction ends early.
+    fn check() throws(DataError) {
+        for migration in migrations {
+            for step in [migration.step, migration.undo ?? migration.step] {
+                if case .Sql(let sql) = step, Migration.isInTransaction(step), let one = SqlScript(sql).transactional {
+                    throw DataError(
+                        .Usage,
+                        "'\(MigrationRun.title(migration))' has '\(one.sql)' at line \(one.line), and is in a transaction already: leave it out, or begin with the line '-- no transaction'"
+                    )
+                }
+            }
+        }
+    }
+
+    static fn state(_ migration: Migration, _ record: MigrationRecord?) -> MigrationState {
+        guard let record else {
+            return .Pending
+        }
+
+        if !record.isFinished {
+            return .Unfinished
+        }
+
+        return migration.checksum == record.checksum ? .Applied : .Changed
+    }
+
+    fn verify(_ records: MigrationRecord[]) throws(DataError) {
+        for record in records {
+            if !record.isFinished {
+                throw DataError(
+                    .Usage, "'\(record.version) \(record.name)' was left halfway, or another process is at it. If none is, finish it or take it back by hand, and then mark it"
+                )
+            }
+
+            if let one = migrations.first(where: { $0.version == record.version }), Self.state(one, record) == .Changed {
+                throw DataError(
+                    .Usage, "'\(MigrationRun.title(one))' was changed after it was applied: put it back as it was, and write another. If the database has the change already, mark it"
+                )
+            }
+        }
+    }
+}

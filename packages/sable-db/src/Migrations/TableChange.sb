@@ -1,0 +1,28 @@
+module Db.Migrations
+
+import Db
+
+/// A table before and after. What was renamed has its new name in both, but the
+/// constraints before have the names they have in the database.
+@derive(Equatable, Debug)
+public struct TableChange: Sendable {
+    public let before: TableSchema
+    public let after: TableSchema
+
+    /// The columns there are in both, before and after.
+    public var kept: (before: ColumnSchema, after: ColumnSchema)[] {
+        get {
+            var all: (before: ColumnSchema, after: ColumnSchema)[] = []
+            for column in before.columns {
+                if let same = after.column(column.name) {
+                    all.append((before: column, after: same))
+                }
+            }
+
+            return all
+        }
+    }
+
+    public var added: ColumnSchema[] => after.columns.filter { before.column($0.name) == none }
+    public var dropped: ColumnSchema[] => before.columns.filter { after.column($0.name) == none }
+}

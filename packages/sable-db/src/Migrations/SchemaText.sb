@@ -1,0 +1,85 @@
+module Db.Migrations
+
+import Db
+import Sable.Text
+
+// The SQL both databases write the same.
+struct SchemaText {
+    static fn quoted(_ name: String) -> String => "\"\(name.replacing("\"", with: "\"\""))\""
+
+    static fn table(_ schema: String?, _ name: String) -> String => schema == none ? quoted(name) : "\(quoted(schema!)).\(quoted(name))"
+
+    static fn table(_ it: TableSchema) -> String => table(it.schema, it.name)
+
+    static fn names(_ all: String[]) -> String => all.map { quoted($0) }.joined(separator: ", ")
+
+    static fn title(_ it: TableSchema) -> String => it.schema == none ? it.name : "\(it.schema!).\(it.name)"
+
+    // The column in its table. What no one has said is a comment, on which the
+    // statement fails until it is replaced.
+    static fn column(_ it: ColumnSchema, counting: String = "") -> String {
+        var text = "\(quoted(it.name)) \(it.databaseType)"
+        if let computed = it.computed {
+            text += " GENERATED ALWAYS AS (\(computed.isEmpty ? unsaid : computed)) STORED"
+        }
+
+        text += it.counting == none ? "" : counting
+        if let value = it.defaultValue {
+            text += " DEFAULT \(value.isEmpty ? unsaid : "(\(value))")"
+        }
+
+        return text + (it.isOptional ? "" : " NOT NULL")
+    }
+
+    static const unsaid: String = "/* write here what makes it */"
+
+    static fn isUnsaid(_ it: ColumnSchema) -> Bool => it.computed == "" || it.defaultValue == ""
+
+    static fn unsaidWarning(_ all: ColumnSchema[], _ table: String) -> String? {
+        let names = all.filter { isUnsaid($0) }.map { "'\($0.name)'" }
+        return names.isEmpty ? none : "Write what makes \(names.joined(separator: ", ")) of '\(table)': the entity does not say, and the statement fails until then."
+    }
+
+    static fn unique(_ it: KeySchema, _ kind: String) -> String => "\(constraint(it.name))\(kind) (\(names(it.columns)))"
+
+    static fn constraint(_ name: String?) -> String => name == none ? "" : "CONSTRAINT \(quoted(name!)) "
+
+    static fn foreignKey(_ it: ForeignKeySchema) -> String {
+        var text = "\(constraint(it.name))FOREIGN KEY (\(names(it.columns))) REFERENCES \(table(it.schema, it.table)) (\(names(it.references)))"
+        text += action(" ON DELETE", it.onDelete)
+        text += action(" ON UPDATE", it.onUpdate)
+        return text
+    }
+
+    static fn action(_ when: String, _ it: ForeignKeyAction) -> String {
+        return match it {
+            case .NoAction   => ""
+            case .Restrict   => "\(when) RESTRICT"
+            case .Cascade    => "\(when) CASCADE"
+            case .SetNull    => "\(when) SET NULL"
+            case .SetDefault => "\(when) SET DEFAULT"
+        }
+    }
+
+    static fn create(_ name: String, _ lines: String[]) -> String => "CREATE TABLE \(name) (\n    \(lines.joined(separator: ",\n    "))\n)"
+
+    // What a row that is there gets in a new column that is never NULL.
+    static fn zero(_ type: ColumnType?) -> String {
+        return match type ?? .Text(length: none) {
+            case .Boolean       => "FALSE"
+            case .Integer(_)    => "0"
+            case .Float(_)      => "0"
+            case .Decimal(_, _) => "0"
+            case .Text(_)       => "''"
+            case .Bytes(_)      => "''"
+            case .Uuid          => "'00000000-0000-0000-0000-000000000000'"
+            case .Date          => "'1970-01-01'"
+            case .Time          => "'00:00:00'"
+            case .DateTime      => "'1970-01-01 00:00:00'"
+            case .Timestamp     => "'1970-01-01T00:00:00Z'"
+            case .Interval      => "'0'"
+        }
+    }
+
+    static fn zeroWarning(_ it: ColumnSchema, _ table: String) -> String => "Rows there are get \(zero(it.type)) in '\(it.name)' of '\(table)', which is never NULL."
+}

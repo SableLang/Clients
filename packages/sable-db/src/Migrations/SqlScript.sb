@@ -1,0 +1,222 @@
+module Db.Migrations
+
+import Sable.Data
+import Sable.Text
+
+/// The statements of an SQL text, each with the line it begins at.
+///
+/// A `;` ends one, but not in quotes, comments, PostgreSQL's `$$ … $$`, or the
+/// body of a trigger or a function.
+///
+/// ```sable
+/// import Db.Migrations
+///
+/// let script = SqlScript("CREATE TABLE a (b TEXT DEFAULT ';'); -- one;\nDROP TABLE a;")
+/// assert(script.statements.map { $0.line } == [1, 2])
+/// assert(script.statements[0].sql == "CREATE TABLE a (b TEXT DEFAULT ';')")
+/// ```
+public struct SqlScript {
+    public let statements: (sql: String, line: Int)[]
+
+    // The first words of each, in capitals.
+    let words: String[][]
+
+    public init(_ text: String) {
+        var reader = SqlScriptReader(text)
+        reader.read()
+        statements = reader.statements
+        words = reader.words
+    }
+
+    // The statement that would begin or end a transaction, if there is one.
+    var transactional: (sql: String, line: Int)? {
+        get {
+            for i in 0..<statements.count {
+                let first = words[i].first ?? ""
+                let isRollback = first == "ROLLBACK" && !words[i].contains("TO")
+                if ["BEGIN", "START", "COMMIT", "END", "ABORT"].contains(first) || isRollback {
+                    return statements[i]
+                }
+            }
+
+            return none
+        }
+    }
+}
+
+struct SqlScriptReader {
+    let text: U8[]
+    var statements: (sql: String, line: Int)[] = []
+    var words: String[][] = []
+    var i: Int = 0
+    var line: Int = 1
+
+    // Of the statement being read: where it begins and ends so far, its first
+    // words, and how many BEGIN and CASE are open.
+    var start: Int = -1
+    var end: Int = 0
+    var startLine: Int = 1
+    var first: String[] = []
+    var open: Int = 0
+
+    init(_ text: String) {
+        self.text = text.utf8Bytes()
+    }
+
+    mutating fn read() {
+        while i < text.count {
+            let byte = text[i]
+            if byte <= 0x20 {
+                step()
+            } else if byte == 0x2D && at(1) == 0x2D {
+                while i < text.count && text[i] != 0x0A {
+                    step()
+                }
+            } else if byte == 0x2F && at(1) == 0x2A {
+                skipComment()
+            } else if byte == 0x3B && open == 0 {
+                finish()
+                step()
+            } else {
+                begin()
+                part(byte)
+                end = i
+            }
+        }
+
+        finish()
+    }
+
+    fn at(_ offset: Int) -> U8 => i + offset < text.count ? text[i + offset] : 0
+
+    mutating fn step(_ count: Int = 1) {
+        for _ in 0..<count {
+            if i < text.count {
+                line += text[i] == 0x0A ? 1 : 0
+                i += 1
+            }
+        }
+    }
+
+    mutating fn begin() {
+        if start < 0 {
+            start = i
+            startLine = line
+        }
+    }
+
+    mutating fn finish() {
+        if start >= 0 {
+            statements.append((sql: .fromUtf8Lossy(text[start..<end]), line: startLine))
+            words.append(first)
+        }
+
+        start = -1
+        first = []
+        open = 0
+    }
+
+    // PostgreSQL's have others within; SQLite's end at the first end.
+    mutating fn skipComment() {
+        var depth = 0
+        while i < text.count {
+            if text[i] == 0x2F && at(1) == 0x2A {
+                depth += 1
+                step(2)
+            } else if text[i] == 0x2A && at(1) == 0x2F {
+                depth -= 1
+                step(2)
+                if depth == 0 {
+                    return
+                }
+            } else {
+                step()
+            }
+        }
+    }
+
+    mutating fn part(_ byte: U8) {
+        if byte == 0x22 || byte == 0x60 || byte == 0x27 {
+            quoted(byte, isEscaped: false)
+        } else if byte == 0x24 {
+            dollar()
+        } else if Self.isLetter(byte) {
+            word()
+        } else {
+            step()
+        }
+    }
+
+    mutating fn quoted(_ quote: U8, isEscaped: Bool) {
+        step()
+        while i < text.count {
+            if isEscaped && text[i] == 0x5C {
+                step(2)
+            } else if text[i] == quote {
+                step()
+                if i >= text.count || text[i] != quote {
+                    return
+                }
+
+                step()
+            } else {
+                step()
+            }
+        }
+    }
+
+    // `$$ … $$` or `$name$ … $name$`; `$1` is a parameter.
+    mutating fn dollar() {
+        var j = i + 1
+        while j < text.count && Self.isLetter(text[j]) && text[j] != 0x24 {
+            j += 1
+        }
+
+        if j >= text.count || text[j] != 0x24 || at(1) >= 0x30 && at(1) <= 0x39 {
+            step()
+            return
+        }
+
+        let tag = text[i...j].toArray()
+        step(tag.count)
+        while i < text.count {
+            if text[i] == 0x24 && i + tag.count <= text.count && text[i..<(i + tag.count)].toArray() == tag {
+                step(tag.count)
+                return
+            }
+
+            step()
+        }
+    }
+
+    mutating fn word() {
+        let from = i
+        while i < text.count && Self.isLetter(text[i]) {
+            step()
+        }
+
+        let word = String.fromUtf8Lossy(text[from..<i]).uppercased()
+        if word == "E" && i < text.count && text[i] == 0x27 {
+            quoted(0x27, isEscaped: true)
+            return
+        }
+
+        if first.count < 8 {
+            first.append(word)
+        }
+
+        // `BEGIN … END` is a trigger's body, and `BEGIN ATOMIC … END` a
+        // function's.
+        if first[0] == "CREATE" && ["TRIGGER", "FUNCTION", "PROCEDURE"].contains(where: { first.contains($0) }) {
+            if word == "BEGIN" || word == "CASE" && open > 0 {
+                open += 1
+            } else if word == "END" && open > 0 {
+                open -= 1
+            }
+        }
+    }
+
+    static fn isLetter(_ byte: U8) -> Bool {
+        return byte >= 0x80 || byte == 0x5F || byte == 0x24 || byte >= 0x30 && byte <= 0x39 || (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A
+    }
+}

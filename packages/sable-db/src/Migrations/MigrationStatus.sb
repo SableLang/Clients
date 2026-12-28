@@ -1,0 +1,12 @@
+module Db.Migrations
+
+import Sable.Time
+
+/// A migration, and what has become of it in a database.
+@derive(Equatable, Debug)
+public struct MigrationStatus: Sendable {
+    public let version: String
+    public let name: String
+    public let state: MigrationState
+    public let appliedAt: UtcDateTime?
+}

@@ -1,0 +1,178 @@
+module Db.Migrations
+
+import Db
+import Sable.Data
+import Sable.Time
+
+// Migrations being done on a connection.
+struct MigrationRun {
+    let connection: Connection
+    let dialect: any MigrationDialect
+    let sql: any SqlDialect
+    let table: String
+    let timeout: Duration
+
+    init(_ migrator: Migrator, _ connection: Connection) throws(DataError) {
+        self.connection = connection
+        dialect = try MigrationDialects.dialect(connection.driverName)
+        guard let sql = SqlDialects.named(connection.driverName) else {
+            throw DataError(.Usage, "there is no SQL dialect for the driver '\(connection.driverName)': register one with SqlDialects.register")
+        }
+
+        self.sql = sql
+        table = migrator.table
+        timeout = migrator.timeout
+    }
+
+    static fn title(_ migration: Migration) -> String => "\(migration.version) \(migration.name)"
+
+    async fn locked<R>(_ body: async () throws -> R) throws -> R {
+        try await dialect.lock(connection, for: timeout)
+        let result: R
+        do {
+            result = try await body()
+        } catch {
+            // The connection may be what failed: its lock went with it then.
+            try? await dialect.unlock(connection)
+            throw error
+        }
+
+        try await dialect.unlock(connection)
+        return result
+    }
+
+    // ---- The history ---------------------------------------------------------
+
+    static fn history(_ table: String, _ dialect: any MigrationDialect) -> String {
+        return "CREATE TABLE IF NOT EXISTS \(SchemaText.quoted(table)) (version \(dialect.typeName(.Text(length: none))) PRIMARY KEY, "
+            + "name \(dialect.typeName(.Text(length: none))) NOT NULL, checksum \(dialect.typeName(.Text(length: none))), place \(dialect.typeName(.Integer(bits: 64))) NOT NULL, "
+            + "applied_at \(dialect.typeName(.Timestamp)) NOT NULL, is_finished \(dialect.typeName(.Boolean)) NOT NULL)"
+    }
+
+    async fn makeHistory() throws {
+        // PostgreSQL says it is there already as a notice; it need not.
+        if !(try await dialect.hasTable(table, on: connection)) {
+            _ = try await connection.execute(Self.history(table, dialect))
+        }
+    }
+
+    async fn records() throws -> MigrationRecord[] {
+        return try await connection.query(
+            MigrationRecord.self,
+            "SELECT version, name, checksum, place, applied_at AS \"appliedAt\", is_finished AS \"isFinished\" FROM \(SchemaText.quoted(table)) ORDER BY place"
+        )
+    }
+
+    fn statement(_ start: String, _ values: DataValue[], _ end: String = "") -> Statement {
+        var marks: String[] = []
+        for i in 0..<values.count {
+            marks.append(sql.placeholder(i + 1, values[i], isTyped: false))
+        }
+
+        return Statement("\(start)\(marks.joined(separator: ", "))\(end)", values)
+    }
+
+    async fn add(_ migration: Migration, isFinished: Bool, place: Int? = none) throws {
+        let next = try await connection.queryFirst(Int.self, "SELECT coalesce(max(place), 0) + 1 FROM \(SchemaText.quoted(table))") ?? 1
+        let checksum: DataValue = migration.checksum == none ? .Null : .Text(migration.checksum!)
+        _ = try await connection.execute(
+            statement(
+                "INSERT INTO \(SchemaText.quoted(table)) (version, name, checksum, place, applied_at, is_finished) VALUES (",
+                [.Text(migration.version), .Text(migration.name), checksum, .Int(place ?? next), .Timestamp(.now()), .Bool(isFinished)], ")"
+            )
+        )
+    }
+
+    async fn remove(_ version: String) throws -> Int {
+        return try await connection.execute(statement("DELETE FROM \(SchemaText.quoted(table)) WHERE version = ", [.Text(version)]))
+    }
+
+    async fn setFinished(_ version: String, _ isFinished: Bool) throws {
+        _ = try await connection.execute(
+            statement("UPDATE \(SchemaText.quoted(table)) SET is_finished = \(isFinished ? "TRUE" : "FALSE") WHERE version = ", [.Text(version)])
+        )
+    }
+
+    // ---- The migrations ------------------------------------------------------
+
+    async fn all(_ migrations: Migration[], isUndo: Bool) throws -> String[] {
+        var done: String[] = []
+        for i in 0..<migrations.count {
+            let migration = migrations[i]
+            let step = isUndo ? migration.undo! : migration.step
+            let isInTransaction = Migration.isInTransaction(step)
+            var place = MigrationPlace()
+            do {
+                let isDone = isInTransaction ? try await inTransaction(migration, step, isUndo, &place) : try await without(migration, step, isUndo, &place)
+                if isDone {
+                    done.append(Self.title(migration))
+                }
+            } catch {
+                throw MigrationError(
+                    migration: Self.title(migration), isUndo: isUndo, done: done, left: migrations.dropFirst(i + 1).map { Self.title($0) }, statement: place.statement,
+                    line: place.line, kept: isInTransaction ? 0 : place.done, isInTransaction: isInTransaction, cause: error
+                )
+            }
+        }
+
+        return done
+    }
+
+    // Whether it was this process that did it: where nothing is locked, another
+    // may have since the history was read.
+    async fn inTransaction(_ migration: Migration, _ step: MigrationStep, _ isUndo: Bool, _ place: inout MigrationPlace) throws -> Bool {
+        var isDone = false
+        try await dialect.transaction(on: connection) {
+            let isThere = try await records().contains { $0.version == migration.version }
+            if isThere == isUndo {
+                try await run(step, &place)
+                if isUndo {
+                    _ = try await remove(migration.version)
+                } else {
+                    try await add(migration, isFinished: true)
+                }
+
+                isDone = true
+            }
+        }
+
+        return isDone
+    }
+
+    // What says it was begun is there before it is, so that one left halfway is
+    // known for that.
+    async fn without(_ migration: Migration, _ step: MigrationStep, _ isUndo: Bool, _ place: inout MigrationPlace) throws -> Bool {
+        if isUndo {
+            try await setFinished(migration.version, false)
+        } else {
+            try await add(migration, isFinished: false)
+        }
+
+        try await run(step, &place)
+        if isUndo {
+            _ = try await remove(migration.version)
+        } else {
+            try await setFinished(migration.version, true)
+        }
+
+        return true
+    }
+
+    async fn run(_ step: MigrationStep, _ place: inout MigrationPlace) throws {
+        match step {
+            case .Sql(let text) => {
+                let statements = SqlScript(text).statements
+                for i in 0..<statements.count {
+                    place.statement = i + 1
+                    place.line = statements[i].line
+                    _ = try await connection.execute(statements[i].sql)
+                    place.done = i + 1
+                }
+
+                place.statement = none
+                place.line = none
+            }
+            case .Code(let body) => try await body(connection)
+        }
+    }
+}

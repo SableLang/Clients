@@ -1,0 +1,63 @@
+module Db.Migrations
+
+import Sable.Crypto
+import Sable.Data
+import Sable.Text
+
+/// A step that changes a database's schema, and the one back.
+///
+/// It is done in a transaction, with what says that it was. SQL whose first
+/// line is `-- no transaction` is done without, for what a database refuses in
+/// one, such as `CREATE INDEX CONCURRENTLY`.
+///
+/// ```sable
+/// import Db.Migrations
+///
+/// let migration = Migration("20261228103000", "add bolts", sql: "CREATE TABLE bolts (size INTEGER)", undo: "DROP TABLE bolts")
+/// assert(migration.isInTransaction && migration.checksum?.count == 64)
+/// ```
+public struct Migration: Sendable {
+    /// What orders it among the others, by its characters: the time it was
+    /// written, `20261228103000`.
+    public let version: String
+
+    /// What it is for, as people read it.
+    public let name: String
+    public let step: MigrationStep
+
+    /// The way back; none where there is none.
+    public let undo: MigrationStep?
+
+    public init(_ version: String, _ name: String, _ step: MigrationStep, undo: MigrationStep? = none) {
+        self.version = version
+        self.name = name
+        self.step = step
+        self.undo = undo
+    }
+
+    public init(_ version: String, _ name: String, sql: String, undo: String? = none) {
+        self = Migration(version, name, .Sql(sql), undo: undo.map { MigrationStep.Sql($0) })
+    }
+
+    public var isInTransaction: Bool => Self.isInTransaction(step)
+
+    /// By which a change of its SQL after it was done is found: SHA-256, and
+    /// none of code. How a line ends does not count.
+    public var checksum: String? {
+        get {
+            if case .Sql(let text) = step {
+                return "\(Sha256.hash(utf8: text.replacing("\r\n", with: "\n")))"
+            }
+
+            return none
+        }
+    }
+
+    static fn isInTransaction(_ step: MigrationStep) -> Bool {
+        if case .Sql(let text) = step {
+            return !text.trimmedStart().lowercased().hasPrefix("-- no transaction")
+        }
+
+        return true
+    }
+}

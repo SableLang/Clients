@@ -11,6 +11,7 @@ import Sable.Serialize
 /// assert(ColumnType.Text(length: 40) != .Text(length: none))
 /// ```
 @derive(Serializable, Equatable, Debug)
+@frozen
 public union ColumnType: Sendable {
     Boolean
 

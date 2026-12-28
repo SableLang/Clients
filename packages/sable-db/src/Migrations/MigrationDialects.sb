@@ -1,0 +1,35 @@
+module Db.Migrations
+
+import Sable.Concurrency
+import Sable.Data
+
+/// How the databases of each driver are migrated, by the drivers' names:
+/// `sqlite` and `postgresql`, and those a program or a package adds.
+///
+/// ```sable
+/// import Db.Migrations
+///
+/// assert(MigrationDialects.named("sqlite") != none && MigrationDialects.named("other") == none)
+/// ```
+public enum MigrationDialects {
+    static let all: Mutex<Dictionary<String, any MigrationDialect>> = Mutex(
+        ["sqlite": SqliteMigrations() as any MigrationDialect, "postgresql": PostgresMigrations() as any MigrationDialect]
+    )
+
+    /// Has the driver's databases migrated so.
+    public static fn register(_ dialect: any MigrationDialect, for driverName: String) {
+        all.withLock { $0[driverName] = dialect }
+    }
+
+    public static fn named(_ driverName: String) -> (any MigrationDialect)? {
+        return all.withLock { $0[driverName] }
+    }
+
+    static fn dialect(_ driverName: String) throws(DataError) -> any MigrationDialect {
+        guard let dialect = named(driverName) else {
+            throw DataError(.Usage, "databases of the driver '\(driverName)' cannot be migrated: register how with MigrationDialects.register")
+        }
+
+        return dialect
+    }
+}

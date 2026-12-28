@@ -1,0 +1,148 @@
+module DbCommandTests
+
+import ClientTesting
+import Db
+import Db.Migrations
+import DbTool
+import Postgres
+import Sable.Concurrency
+import Sable.Data
+import Sable.IO
+import Sable.Net
+import Sable.Process
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sqlite
+
+@entity(table: "parts")
+@derive(Serializable)
+struct Part {
+    @key(.OnInsert)
+    var id: Int
+
+    var name: String
+}
+
+@entity(table: "parts")
+@derive(Serializable)
+struct RenamedPart {
+    @key(.OnInsert)
+    var id: Int
+
+    var title: String
+}
+
+async fn count(_ connection: Connection, _ sql: String) throws -> Int => try await connection.queryFirst(Int.self, sql) ?? -1
+
+@test
+async fn fromEntitiesToADatabase() throws {
+    let place = try Temp.directory()
+    let variables = ["SABLE_DB_CONNECTION": "Data Source=\(place.path)/parts.db"]
+    let dir = "--dir=\(place.path)/migrations"
+    let command = DbCommand(entities: [Part.self])
+    expect(await command.run([dir, "add", "parts"], environment: variables) == 1)
+    expect(await command.run([dir, "--driver=sqlite", "add", "parts"], environment: variables) == 0)
+    expect(await command.run([dir, "add", "again"], environment: variables) == 1)
+    expect(await command.run([dir, "--driver=postgresql", "add", "other"], environment: variables) == 1)
+    let renamed = DbCommand(entities: [RenamedPart.self])
+    expect(await renamed.run([dir, "add", "title"], environment: variables) == 1)
+    expect(await renamed.run([dir, "add", "title", "--rename=parts.name=title"], environment: variables) == 0)
+    expect(await renamed.run([dir, "add", "more", "--empty"], environment: variables) == 0)
+    expect(await renamed.run([dir, "add", "more", "--empty", "--rename=a=b"], environment: variables) == 1)
+    expect(try MigrationFolder("\(place.path)/migrations").load().count == 3)
+
+    expect(await renamed.run([dir, "migrate"]) == 1)
+    expect(await renamed.run([dir, "migrate"], environment: variables) == 0 && await renamed.run([dir, "migrate"], environment: variables) == 0)
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse(variables["SABLE_DB_CONNECTION"]!))
+    expect(try await count(connection, "SELECT count(title) FROM parts") == 0 && try await count(connection, "SELECT count(*) FROM sable_migrations") == 3)
+    expect(await renamed.run([dir, "list"], environment: variables) == 0 && await renamed.run([dir, "script"], environment: variables) == 0)
+    expect(await renamed.run([dir, "undo", "--count=0"], environment: variables) == 1)
+    expect(await renamed.run([dir, "undo", "--count=2"], environment: variables) == 0)
+    expect(try await count(connection, "SELECT count(name) FROM parts") == 0)
+    let version = try MigrationFolder("\(place.path)/migrations").load()[1].version
+    expect(await renamed.run([dir, "mark", version], environment: variables) == 0)
+    expect(try await count(connection, "SELECT count(*) FROM sable_migrations") == 2)
+    expect(await renamed.run([dir, "mark", version, "--pending"], environment: variables) == 0 && await renamed.run([dir, "mark", "7"], environment: variables) == 1)
+    await connection.close()
+}
+
+// Starts so many of the program at once, and gives what each wrote.
+async fn run(_ tool: String, _ dir: String, _ connection: String, _ count: Int) throws -> Completed[] {
+    var started: Task<Completed?>[] = []
+    for _ in 0..<count {
+        started.append(Task.spawn { try? await Command(tool).arguments(["--dir", dir, "migrate"]).environment("SABLE_DB_CONNECTION", connection).output() })
+    }
+
+    var all: Completed[] = []
+    for one in started {
+        all.append(require(await one.value))
+    }
+
+    return all
+}
+
+// Each migration fails where it is done twice.
+async fn atOnce(_ driver: String, _ connection: String, _ place: String) throws {
+    let tool = require(TestContext.executable("sable-db"))
+    let folder = MigrationFolder("\(place)/\(driver)")
+    let nothing = DatabaseSchema(driverName: driver, tables: [])
+    for i in 0..<6 {
+        let draft = try folder.add("step \(i)", for: nothing)
+        try File.write(draft.files[0], i == 0 ? "CREATE TABLE steps (id INTEGER);" : "CREATE TABLE step\(i) (id INTEGER); INSERT INTO steps VALUES (\(i));")
+    }
+
+    let all = try await run(tool, folder.path, connection, 4)
+    for one in all {
+        expect(one.succeeded, "\(one.output)\(one.errors)")
+    }
+
+    let applied = all.map { $0.output.split("\n").filter { $0.hasPrefix("applied ") }.count }
+    expect(applied.reduce(0) { $0 + $1 } == 6, "each is applied by one of them: \(applied)")
+}
+
+@test
+async fn processesAtOnceOnSqlite() throws {
+    let place = try Temp.directory()
+    let settings = "Data Source=\(place.path)/steps.db"
+    try await atOnce("sqlite", settings, "\(place.path)")
+    let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse(settings))
+    expect(try await count(connection, "SELECT count(*) FROM steps") == 5 && try await count(connection, "SELECT count(*) FROM sable_migrations") == 6)
+    await connection.close()
+}
+
+async fn takesLogins(_ address: SocketAddress) throws -> Bool {
+    let connection = try await TcpStream.connect(address)
+    // The length, the protocol's version 3.0, and the user.
+    var startup: U8[] = [0, 0, 0, 23, 0, 3, 0, 0]
+    startup.append(contentsOf: "user\0postgres\0\0".utf8Bytes())
+    try await connection.write(startup)
+    return try await connection.read(upTo: 1) == [0x52]
+}
+
+async fn postgres() throws -> TestServer {
+    var image = TestServerImage("postgres:19", port: 5432)
+    image.environment = ["POSTGRES_PASSWORD": "pencil"]
+    image.arguments = ["postgres", "-c", "fsync=off"]
+    return try await .start(image, isReady: takesLogins)
+}
+
+fn settings(_ server: TestServer) -> String => "Host=127.0.0.1;Port=\(server.address.port);Username=postgres;Password=pencil"
+
+@test
+async fn processesAtOnceOnPostgres() throws {
+    let server = try await postgres()
+    let place = try Temp.directory()
+    try await atOnce("postgresql", settings(server), "\(place.path)")
+    let connection = try await Connection.open(PostgresDriver(), try ConnectionString.parse(settings(server)))
+    expect(try await count(connection, "SELECT count(*) FROM steps") == 5 && try await count(connection, "SELECT count(*) FROM sable_migrations") == 6)
+    await connection.close()
+}
+
+/// A wrong password is told, and not shown.
+@test
+async fn aConnectionThatIsWrong() throws {
+    let tool = require(TestContext.executable("sable-db"))
+    let done = try await Command(tool).arguments(["--driver=sqlite", "migrate"]).environment("SABLE_DB_CONNECTION", "Password=secret'").output()
+    expect(!done.succeeded && !done.errors.contains("secret") && done.errors.hasPrefix("error: "))
+}

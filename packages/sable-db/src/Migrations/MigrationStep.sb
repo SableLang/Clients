@@ -1,0 +1,12 @@
+module Db.Migrations
+
+import Sable.Data
+
+/// What a migration does, one way or the other.
+public union MigrationStep: Sendable {
+    /// SQL of the one database the migrations are for.
+    Sql(String)
+
+    /// What SQL cannot do, with the connection it is to be done on.
+    Code(@Sendable async (Connection) throws -> ())
+}

@@ -1,0 +1,8 @@
+module DbTool
+
+// The command `sable db` (#37): migrations of sable-db, for PostgreSQL and
+// SQLite. DbCommand is all of it; the executable `sable-db` runs one that knows
+// no entities. A program's own, which gives its entities, has the same name and
+// comes before it in the program's workspace.
+//
+// This file is the module's index and declares nothing.
