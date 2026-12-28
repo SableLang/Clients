@@ -25,7 +25,7 @@ import Wire
 /// assert(same.description() == settings.description())
 /// assert(settings.description() == "app@localhost:5432/parts")
 /// ```
-public struct PostgresSettings: Sendable {
+public struct PostgresSettings: Sendable, Debug {
     /// The server's name or address, or the folder of its Unix socket, which
     /// begins with a `/`.
     public var host: String
@@ -98,6 +98,9 @@ public struct PostgresSettings: Sendable {
     public fn description() -> String {
         return "\(userName)@\(endpoint.description())/\(database ?? userName)"
     }
+
+    /// As `description()`: what prints or logs the settings has no password.
+    public fn debugDescription() -> String => description()
 
     /// The settings of a connection string or of a `postgresql://` address.
     /// The `DataError`, of the kind `.Usage`, quotes nothing of the text

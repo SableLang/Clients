@@ -121,3 +121,10 @@ fn certificatesAreReadFromTheirFiles() throws {
         expect("\(error)".contains("SSL Key"))
     }
 }
+
+/// Whatever prints them, also within something else.
+@test
+fn noPasswordIsPrinted() throws {
+    let settings = try PostgresSettings.parse("postgresql://app:secret@h/parts")
+    expect(!"\(settings)".contains("secret") && !settings.debugDescription().contains("secret") && !"\([settings])".contains("secret"))
+}
