@@ -42,5 +42,6 @@ fn severalAreSentTogether() {
 @test
 fn itsDescriptionHasNoArguments() {
     expect(RedisCommand("AUTH", "user", "secret").description() == "AUTH and 2 arguments")
+    expect(RedisCommand("AUTH", "secret").debugDescription() == "AUTH and 1 argument" && "\([RedisCommand("AUTH", "secret")])" == "[AUTH and 1 argument]")
     expect(RedisCommand("GET", "key").description() == "GET and 1 argument")
 }

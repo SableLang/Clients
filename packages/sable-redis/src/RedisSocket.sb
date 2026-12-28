@@ -1,0 +1,50 @@
+module Redis
+
+import Sable.IO
+import Wire
+
+/// What a connection to Redis is over: a socket in a program, and any stream
+/// in a test.
+///
+/// ```sable
+/// fn opened(_ endpoint: WireEndpoint) async throws -> RedisSocket {
+///     let socket = try await WireSocket.connect(to: endpoint)
+///     return RedisSocket(socket) { socket.close() }
+/// }
+/// ```
+@immutable
+public final class RedisSocket: AsyncReader, AsyncWriter {
+    let stream: any AsyncReader & AsyncWriter & Sendable
+    let end: @Sendable () -> ()
+    let reads: Atomic<Int> = Atomic(0)
+
+    /// Over the stream, which `close` is to end: a read or a write that waits
+    /// on it then throws.
+    public init(_ stream: any AsyncReader & AsyncWriter & Sendable, close: @escaping @Sendable () -> ()) {
+        self.stream = stream
+        end = close
+    }
+
+    /// How many reads gave something: how it is seen that the server sends.
+    var readCount: Int => reads.load()
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let bytes = try await stream.read(upTo: count)
+        reads.add(1)
+        return bytes
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let count = try await stream.read(into: &bytes)
+        reads.add(1)
+        return count
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await stream.write(bytes)
+    }
+
+    public fn close() {
+        end()
+    }
+}

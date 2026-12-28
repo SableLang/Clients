@@ -31,7 +31,10 @@ public final class WireConnection<S: AsyncReader & AsyncWriter> {
 
     /// What the server sends.
     public let reader: WireReader<WireStream<S>>
-    let stream: WireStream<S>
+
+    /// What is read and written, through TLS once it began: for a task that
+    /// writes while another reads. What the reader has buffered is not in it.
+    public let stream: WireStream<S>
 
     /// Over the stream, reading frames of at most so many bytes.
     public init(_ transport: S, maximumByteCount: Int) {
@@ -94,7 +97,8 @@ public final class WireConnection<S: AsyncReader & AsyncWriter> {
         }
 
         do {
-            stream.tls = try await .connect(transport, host: settings.serverName ?? host, options: settings.effectiveOptions)
+            let tls = try await TlsStream.connect(transport, host: settings.serverName ?? host, options: settings.effectiveOptions)
+            _ = stream.secured.getOrInit { tls }
         } catch {
             throw .Tls(error)
         }

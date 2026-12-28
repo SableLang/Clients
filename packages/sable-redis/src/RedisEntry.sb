@@ -2,7 +2,7 @@ module Redis
 
 /// A key of a map, or of an attribute, and its value. Either may be any value.
 @derive(Equatable, Debug)
-public struct RedisEntry {
+public struct RedisEntry: Sendable {
     public let key: RedisValue
     public let value: RedisValue
 

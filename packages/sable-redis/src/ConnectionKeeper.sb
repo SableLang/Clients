@@ -1,0 +1,229 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Time
+
+// Holds the shared connection, makes it again when it is lost, and has those
+// beside it.
+@immutable
+final class ConnectionKeeper {
+    let settings: RedisSettings
+    let open: @Sendable async () throws -> RedisSocket
+    let sleep: @Sendable async (Duration) throws -> ()
+    let queue: CommandQueue
+    let running: Mutex<Task<()>?> = Mutex(none)
+    let blocking: Mutex<BlockingLinks> = Mutex(BlockingLinks())
+    let permits: AsyncSemaphore
+
+    // Why there was no connection, as last seen.
+    let failure: Mutex<String> = Mutex("")
+
+    init(_ settings: RedisSettings, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ open: @escaping @Sendable async () throws -> RedisSocket) {
+        self.settings = settings
+        self.sleep = sleep
+        self.open = open
+        queue = CommandQueue(settings)
+        permits = AsyncSemaphore(permits: settings.maximumBlockingConnections)
+    }
+
+    async fn start() throws {
+        let first = try await connect()
+        running.withLock { $0 = Task.detached { await self.keep(first) } }
+    }
+
+    // ---- Connecting ----------------------------------------------------------
+
+    async fn connect() throws -> RedisLink {
+        guard let timeout = settings.timeout else {
+            return try await connectNow()
+        }
+
+        // The clock's sleep, and not 'withTimeout', which waits by its own.
+        let isLate = Atomic(false)
+        let connecting = Task.spawn { () -> Outcome<RedisLink, any Error> in
+            do {
+                return .Ok(try await self.connectNow())
+            } catch {
+                return .Err(error)
+            }
+        }
+
+        let timer = Task.spawn {
+            if (try? await self.sleep(timeout)) != none {
+                isLate.store(true)
+                connecting.cancel()
+            }
+        }
+
+        let outcome = await withTaskCancellationHandler(operation: { await connecting.value }, onCancel: { connecting.cancel() })
+        timer.cancel()
+        if !outcome.isSuccess && isLate.load() {
+            throw RedisConnectionError.TimedOut(timeout)
+        }
+
+        return try outcome.get()
+    }
+
+    async fn connectNow() throws -> RedisLink {
+        let socket = try await open()
+        do {
+            return try await .logIn(socket, settings)
+        } catch {
+            socket.close()
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    // ---- The shared connection -----------------------------------------------
+
+    async fn keep(_ first: RedisLink) {
+        var link = first
+        var tries = 0
+        while !Task.isCanceled {
+            let why = await link.run(queue, silence: settings.responseTimeout, sleep)
+            if link.answered.load() {
+                tries = 0
+            }
+
+            failure.withLock { $0 = why }
+            queue.lose(why, repeats: true)
+            let outage = Task.spawn {
+                if (try? await self.sleep(self.settings.outageTimeout)) != none {
+                    self.queue.fail(.NotConnected(why: self.failure.withLock { $0 }))
+                }
+            }
+
+            guard let next = await reconnect(&tries) else {
+                outage.cancel()
+                return
+            }
+
+            outage.cancel()
+            await outage.value
+            link = next
+            queue.resume()
+        }
+
+        link.close()
+    }
+
+    // Tries until there is one, or the task is cancelled.
+    async fn reconnect(_ tries: inout Int) -> RedisLink? {
+        while true {
+            if (try? await sleep(delay(tries, .random(in: 0...1)))) == none {
+                return none
+            }
+
+            tries += 1
+            do {
+                return try await connect()
+            } catch {
+                if Task.isCanceled {
+                    return none
+                }
+
+                failure.withLock { $0 = error.description() }
+            }
+        }
+    }
+
+    // Twice as long each time, and a quarter of it either way.
+    fn delay(_ tries: Int, _ random: F64) -> Duration {
+        var delay = settings.reconnectDelay
+        for _ in 0..<tries {
+            if delay >= settings.maximumReconnectDelay {
+                break
+            }
+
+            delay = delay * 2
+        }
+
+        delay = delay < settings.maximumReconnectDelay ? delay : settings.maximumReconnectDelay
+        return delay * (750 + Int(random * 500)) / 1000
+    }
+
+    // ---- Those beside it -----------------------------------------------------
+
+    async fn executeAlone(_ command: RedisCommand) throws -> RedisValue {
+        try await permits.acquire()
+        defer {
+            permits.release()
+        }
+
+        let own = try await idle()
+        do {
+            let value = try await own.queue.execute(command)
+            blocking.withLock { $0.idle.append(own) }
+            return value
+        } catch {
+            // Also where the caller waits no more: the server gives nothing to
+            // a connection that is gone.
+            own.close()
+            blocking.withLock { (links: inout BlockingLinks) in
+                links.all = links.all.filter { $0 !== own }
+            }
+
+            throw error
+        }
+    }
+
+    // One that waits for a command, or a new one.
+    async fn idle() throws -> BlockingLink {
+        let found = blocking.withLock { (links: inout BlockingLinks) -> BlockingLink? in
+            while let last = links.idle.popLast() {
+                if last.queue.isUp {
+                    return last
+                }
+
+                links.all = links.all.filter { $0 !== last }
+            }
+
+            return none
+        }
+
+        if let found {
+            return found
+        }
+
+        let own = BlockingLink(try await connect(), settings)
+        let isClosed = blocking.withLock { (links: inout BlockingLinks) in
+            links.all.append(own)
+            return links.isClosed
+        }
+
+        if isClosed {
+            own.close()
+            throw RedisConnectionError.Closed
+        }
+
+        return own
+    }
+
+    // ---- The end -------------------------------------------------------------
+
+    fn close() {
+        queue.fail(.Closed)
+        running.withLock { $0 }?.cancel()
+        let all = blocking.withLock { (links: inout BlockingLinks) in
+            links.isClosed = true
+            let all = links.all
+            links.all = []
+            links.idle = []
+            return all
+        }
+
+        for one in all {
+            one.close()
+        }
+    }
+}
+
+private struct BlockingLinks {
+    var all: BlockingLink[] = []
+
+    // Those of them that wait for a command.
+    var idle: BlockingLink[] = []
+    var isClosed: Bool = false
+}

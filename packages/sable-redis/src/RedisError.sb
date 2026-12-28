@@ -27,5 +27,5 @@ public struct RedisError: Error {
         message = isCode ? text.dropFirst(word.count).toString().trimmed() : text
     }
 
-    public fn description() -> String => code.isEmpty ? message : "\(code) \(message)"
+    public fn description() -> String => code.isEmpty || message.isEmpty ? code + message : "\(code) \(message)"
 }

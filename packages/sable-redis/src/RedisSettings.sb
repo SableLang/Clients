@@ -1,0 +1,274 @@
+module Redis
+
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+import Wire
+
+/// What a connection is made with: where the server is, who logs in, and how
+/// long and how much waits.
+///
+/// It is read from a string in the form of StackExchange.Redis, or from a
+/// `redis://`, `rediss://` or `unix://` address. What this client does not have
+/// is an error and not passed over.
+///
+/// ```sable
+/// let settings = try! RedisSettings.parse("localhost:6380,user=app,password=pencil,defaultDatabase=2")
+/// assert(settings.port == 6380 && settings.database == 2)
+/// let same = try! RedisSettings.parse("redis://app:pencil@localhost:6380/2")
+/// assert(same.description() == settings.description())
+/// assert(settings.description() == "app@localhost:6380/2")
+/// ```
+public struct RedisSettings: Sendable, Debug {
+    /// The server's name or address, or the path of its Unix socket, which
+    /// begins with a `/`.
+    public var host: String
+    public var port: Int
+
+    /// The user of the server's access control list; none for its default
+    /// user, whose password is the one of `requirepass`.
+    public var userName: String? = none
+    public var password: String? = none
+
+    /// The database, by its number.
+    public var database: Int = 0
+
+    /// What the server lists the connection as.
+    public var clientName: String? = none
+
+    /// TLS; none for what `TlsSettings.standard(for:)` says of the host.
+    ///
+    /// Redis has a port for TLS and one without, and no way to ask which one
+    /// is: `Preferred`, the standard for this machine, is without.
+    public var tls: TlsSettings? = none
+
+    /// How long until the connection is ready, all told; none to wait on.
+    public var timeout: Duration? = .seconds(15)
+
+    /// How long the server may send nothing while it owes an answer, before the
+    /// connection is taken for lost; none to wait on. It is seen up to half as
+    /// long again after. A script that runs longer needs more.
+    public var responseTimeout: Duration? = .seconds(15)
+
+    /// How long commands wait for a lost connection to be made again. Then
+    /// they fail, and those after them at once, until there is one.
+    public var outageTimeout: Duration = .seconds(5)
+
+    /// The pause before a lost connection is made again. It doubles with each
+    /// try that fails up to the longest, each a quarter shorter or longer by
+    /// chance, so that not all clients come back at the same time.
+    public var reconnectDelay: Duration = .milliseconds(50)
+    public var maximumReconnectDelay: Duration = .seconds(10)
+
+    /// How many commands may wait to be sent or answered, and how many bytes
+    /// they may have, and what becomes of one more. A command longer than that
+    /// waits until it is alone.
+    public var maximumWaitingCommands: Int = 100_000
+    public var maximumWaitingByteCount: Int = 64 << 20
+    public var whenFull: FullQueuePolicy = .Wait
+
+    /// How many connections there may be beside the shared one, for commands
+    /// that block theirs. One more waits.
+    public var maximumBlockingConnections: Int = 100
+
+    /// How much of an answer is taken.
+    public var limits: RespLimits = RespLimits()
+
+    public init(host: String, port: Int = 6379) {
+        self.host = host
+        self.port = port
+    }
+
+    /// Where the server listens.
+    public var endpoint: WireEndpoint => host.hasPrefix("/") ? .Unix(path: host) : .Tcp(host: host, port: port)
+
+    /// Who connects where, without the password.
+    public fn description() -> String {
+        let user = userName.map { "\($0)@" } ?? ""
+        return "\(user)\(endpoint.description())/\(database)"
+    }
+
+    /// As `description()`: what prints or logs the settings has no password.
+    public fn debugDescription() -> String => description()
+
+    /// The settings of a string or an address. The error quotes nothing of the
+    /// text that could be of a password.
+    public static fn parse(_ text: String) throws(RedisConnectionError) -> RedisSettings {
+        let parts = text.split("://", maxSplits: 1)
+        let isAddress = parts.count == 2 && !parts[0].contains("=") && !parts[0].contains(",")
+        return isAddress ? try address(text) : try options(text)
+    }
+
+    // ---- StackExchange.Redis's string ----------------------------------------
+
+    static fn options(_ text: String) throws(RedisConnectionError) -> RedisSettings {
+        var settings: RedisSettings? = none
+        var before = "the start"
+        var isEncrypted: Bool? = none
+        var serverName: String? = none
+        for part in text.split(",") {
+            let option = part.toString().trimmed()
+            if option.isEmpty {
+                continue
+            }
+
+            let pair = option.split("=", maxSplits: 1)
+            if pair.count == 1 {
+                if settings != none {
+                    throw .Settings(what: "after \(before) is neither a setting nor the only server; a password with a ',' is to be set apart from the string")
+                }
+
+                settings = try server(option)
+                before = "the server"
+                continue
+            }
+
+            guard var given = settings else {
+                throw .Settings(what: "the settings begin with the server, as in 'localhost:6379,password=…'")
+            }
+
+            let key = pair[0].toString().trimmed()
+            let value = pair[1].toString()
+            match key.lowercased() {
+                case "user"            => given.userName = value
+                case "password"        => given.password = value
+                case "name"            => given.clientName = value
+                case "defaultdatabase" => given.database = try whole(value, "defaultDatabase", 0...Int.max)
+                case "connecttimeout"  => given.timeout = .milliseconds(try whole(value, "connectTimeout", 1...86_400_000))
+                case "asynctimeout"    => given.responseTimeout = .milliseconds(try whole(value, "asyncTimeout", 1...86_400_000))
+                case "ssl" => {
+                    isEncrypted = match value.trimmed().lowercased() {
+                        case "true"  => true
+                        case "false" => false
+                        default      => throw .Settings(what: "ssl is true or false")
+                    }
+                }
+                case "sslhost" => serverName = value
+                default        => throw .Settings(what: "the setting after \(before) is none this client has")
+            }
+
+            settings = given
+            before = "'\(key)'"
+        }
+
+        guard var result = settings else {
+            throw .Settings(what: "the settings name no server")
+        }
+
+        if let serverName {
+            if isEncrypted == false {
+                throw .Settings(what: "sslHost needs ssl=true")
+            }
+
+            var tls = TlsSettings(.Verified)
+            tls.serverName = serverName
+            result.tls = tls
+        } else if let isEncrypted {
+            result.tls = TlsSettings(isEncrypted ? .Verified : .Off)
+        }
+
+        try result.check()
+        return result
+    }
+
+    // 'host', 'host:port', '[::1]:port', or the path of a socket.
+    static fn server(_ text: String) throws(RedisConnectionError) -> RedisSettings {
+        if text.hasPrefix("/") {
+            return RedisSettings(host: text)
+        }
+
+        if text.hasPrefix("[") {
+            let parts = text.dropFirst(1).toString().split("]", maxSplits: 1)
+            guard parts.count == 2, parts[1].isEmpty || parts[1].hasPrefix(":") else {
+                throw .Settings(what: "the server is not of the form '[address]:port'")
+            }
+
+            let port = parts[1].isEmpty ? 6379 : try whole(parts[1].dropFirst(1).toString(), "the port", 1...65535)
+            return RedisSettings(host: parts[0].toString(), port: port)
+        }
+
+        let parts = text.split(":")
+        if parts.count == 2 && !parts[0].isEmpty {
+            return RedisSettings(host: parts[0].toString(), port: try whole(parts[1].toString(), "the port", 1...65535))
+        }
+
+        // More colons than one are an IPv6 address.
+        if parts[0].isEmpty && parts.count == 2 {
+            throw .Settings(what: "the settings name no server")
+        }
+
+        return RedisSettings(host: text)
+    }
+
+    static fn whole(_ text: String, _ name: String, _ range: ClosedRange<Int>) throws(RedisConnectionError) -> Int {
+        guard let value = try? Int.parse(text.trimmed()), range.contains(value) else {
+            throw .Settings(what: "\(name) is a whole number from \(range.lowerBound) to \(range.upperBound)")
+        }
+
+        return value
+    }
+
+    // ---- An address ----------------------------------------------------------
+
+    static fn address(_ text: String) throws(RedisConnectionError) -> RedisSettings {
+        guard let url = try? Url.parse(text), url.fragment == none else {
+            throw .Settings(what: "the address is not of the form 'redis://user:password@host:port/database', what is special in a part of it being written as %XX")
+        }
+
+        let path = PercentEncoding.decodeText(url.path)
+        var settings: RedisSettings
+        if url.scheme == "unix" {
+            settings = RedisSettings(host: path)
+            guard url.hostname.isEmpty, path.hasPrefix("/"), path != "/" else {
+                throw .Settings(what: "the address is not of the form 'unix:///path/of/the/socket?db=0'")
+            }
+
+            settings.tls = TlsSettings(.Off)
+        } else {
+            guard url.scheme == "redis" || url.scheme == "rediss" else {
+                throw .Settings(what: "the address begins with none of redis://, rediss:// and unix://")
+            }
+
+            // An IPv6 address without its brackets.
+            let host = PercentEncoding.decodeText(url.hostname.trimmingPrefix("[").trimmingSuffix("]").toString())
+            if host.isEmpty || host.hasPrefix("/") {
+                throw .Settings(what: "the address names no server")
+            }
+
+            settings = RedisSettings(host: host, port: url.port.map { Int($0) } ?? 6379)
+            settings.tls = TlsSettings(url.scheme == "rediss" ? .Verified : .Off)
+            let database = path.dropFirst(1).toString()
+            if !database.isEmpty {
+                settings.database = try whole(database, "the database", 0...Int.max)
+            }
+        }
+
+        if !url.username.isEmpty {
+            settings.userName = PercentEncoding.decodeText(url.username)
+        }
+
+        if !url.password.isEmpty {
+            settings.password = PercentEncoding.decodeText(url.password)
+        }
+
+        // Not 'queryItems', which takes a '+' for a space.
+        for part in (url.query ?? "").split("&", omittingEmpty: true) {
+            let pair = part.split("=", maxSplits: 1)
+            let value = pair.count == 2 ? PercentEncoding.decodeText(pair[1].toString()) : ""
+            match pair[0].toString() {
+                case "db"          => settings.database = try whole(value, "db", 0...Int.max)
+                case "client_name" => settings.clientName = value
+                default            => throw .Settings(what: "the address's query has a setting this client does not have")
+            }
+        }
+
+        try settings.check()
+        return settings
+    }
+
+    fn check() throws(RedisConnectionError) {
+        if userName != none && password == none {
+            throw .Settings(what: "there is a user and no password; the password alone is written 'redis://:password@host'")
+        }
+    }
+}

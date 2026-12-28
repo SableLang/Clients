@@ -1,0 +1,93 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Time
+import Wire
+
+/// A connection to Redis or Valkey that a whole program shares: use it from any
+/// number of tasks at once.
+///
+/// What they send goes out together, without waiting for the answers before it,
+/// and each gets the answer to its own command. A task that is cancelled waits
+/// no more; a command of its not yet sent is not sent, and the answer to one
+/// that was is dropped.
+///
+/// A lost connection is made again, with growing pauses. A command that was not
+/// sent waits for it (`RedisSettings.outageTimeout`). One that was may have run,
+/// and fails with `RedisConnectionError.Lost`, unless
+/// `RedisCommand.isRepeatable` says it can be sent again.
+///
+/// A command that blocks its connection, `BLPOP` or `XREAD … BLOCK`, goes to one
+/// of its own, which is kept for the next. One that would change the connection
+/// for all, such as `SELECT` or `SUBSCRIBE`, is refused.
+///
+/// It is closed by `close()`, or as the last one lets go of it.
+///
+/// ```sable
+/// fn visits(_ page: String) async throws -> Int? {
+///     let redis = try await RedisConnection.connect(try RedisSettings.parse("redis://localhost"))
+///     return try await redis.execute(RedisCommand("INCR", "visits:\(page)")).integer
+/// }
+/// ```
+@immutable
+public final class RedisConnection {
+    let keeper: ConnectionKeeper
+
+    init(_ keeper: ConnectionKeeper) {
+        self.keeper = keeper
+    }
+
+    deinit {
+        keeper.close()
+    }
+
+    /// A connection of the settings, logged in. It throws where the first
+    /// cannot be made.
+    public static async fn connect(_ settings: RedisSettings) throws -> RedisConnection {
+        let endpoint = settings.endpoint
+        return try await connect(settings, clock: MonotonicClock()) {
+            do {
+                let socket = try await WireSocket.connect(to: endpoint)
+                return RedisSocket(socket) { socket.close() }
+            } catch {
+                throw RedisConnectionError.CannotConnect(error)
+            }
+        }
+    }
+
+    /// One over the streams 'open' gives, each time a connection is made, and
+    /// which waits by the clock: for a test, or a way to the server that is not
+    /// a socket.
+    public static async fn connect<C: Clock>(_ settings: RedisSettings, clock: C, open: @escaping @Sendable async () throws -> RedisSocket) throws -> RedisConnection {
+        let keeper = ConnectionKeeper(settings, { duration in try await clock.sleep(for: duration) }, open)
+        try await keeper.start()
+        return RedisConnection(keeper)
+    }
+
+    /// The server's answer to the command. It throws the `RedisError` where that
+    /// is one; `RedisConnectionError` where there is no answer; and
+    /// `CancellationError`. Errors within an answer are in it.
+    public async fn execute(_ command: RedisCommand) throws -> RedisValue {
+        let value = match CommandUse.of(command) {
+            case .Shared           => try await keeper.queue.execute(command)
+            case .Alone            => try await keeper.executeAlone(command)
+            case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
+        }
+
+        if let error = value.error {
+            throw error
+        }
+
+        return value
+    }
+
+    /// How many commands wait to be sent or answered, without those that wait
+    /// for room.
+    public var waitingCommandCount: Int => keeper.queue.count
+
+    /// Ends the connection at once. The commands that wait fail, as do those
+    /// that come.
+    public fn close() {
+        keeper.close()
+    }
+}

@@ -1,0 +1,564 @@
+module RedisConnectionTests
+
+import ClientTesting
+import Redis
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+// ---- Servers from a script ------------------------------------------------------
+
+/// The commands as they are sent.
+fn sent(_ commands: String[]...) -> ScriptStep {
+    var buffer = ByteBuffer()
+    for words in commands {
+        command(words).encode(into: &buffer)
+    }
+
+    return .Expect(buffer.bytes.toArray())
+}
+
+fn command(_ words: String[]) -> RedisCommand {
+    var command = RedisCommand(words[0])
+    for word in words[1...] {
+        command.add(word)
+    }
+
+    return command
+}
+
+fn answers(_ text: String) -> ScriptStep => .Send(text.utf8Bytes())
+
+let hello: ScriptStep[] = [sent(["HELLO", "3"]), answers("%1\r\n+proto\r\n:3\r\n")]
+
+/// What keeps a peer from closing the connection as its script ends.
+let staysOpen: ScriptStep[] = [.Expect([0]), .Send([0])]
+
+fn afterHello(_ steps: ScriptStep...) -> ScriptStep[] {
+    var all = hello
+    all.append(contentsOf: steps)
+    return all
+}
+
+/// A server that stays, and answers nothing more.
+fn open(_ steps: ScriptStep[]) -> ScriptedPeer {
+    var all = steps
+    all.append(contentsOf: staysOpen)
+    return ScriptedPeer(all)
+}
+
+/// A connection over the first of the peers, made again over the next; after
+/// the last there is none to be had.
+async fn connect(_ settings: RedisSettings, _ clock: TestClock<Instant>, _ peers: ScriptedPeer...) throws -> RedisConnection {
+    let left = Mutex(peers.toArray())
+    return try await .connect(settings, clock: clock) {
+        let next = left.withLock { (left: inout ScriptedPeer[]) in left.isEmpty ? none : left.remove(at: 0) }
+        if let next {
+            return RedisSocket(next) { next.close() }
+        }
+
+        throw RedisConnectionError.CannotConnect(.Io(.ConnectionRefused(address: "the test's")))
+    }
+}
+
+fn settings(_ change: (inout RedisSettings) -> () = { _ in }) -> RedisSettings {
+    var settings = RedisSettings(host: "localhost")
+    change(&settings)
+    return settings
+}
+
+/// Until it is so: what is waited for needs no time, only its turn.
+async fn until(_ isSo: () -> Bool) {
+    while !isSo() {
+        await Task.yield()
+    }
+}
+
+/// What became of a command: its text, or its error's.
+async fn outcome(_ redis: RedisConnection, _ command: RedisCommand) -> String {
+    do {
+        return try await redis.execute(command).text ?? "no text"
+    } catch let error as RedisConnectionError {
+        return error.mayHaveRun ? "lost" : "failed: \(error.description())"
+    } catch is CancellationError {
+        return "canceled"
+    } catch {
+        return error.description()
+    }
+}
+
+fn bulk(_ text: String) -> String => "$\(text.utf8Count)\r\n\(text)\r\n"
+
+/// Tasks begun one after another, each once the one before can do no more: so
+/// their commands are sent in order.
+async fn start(_ redis: RedisConnection, _ commands: RedisCommand[]) -> Task<String>[] {
+    var tasks: Task<String>[] = []
+    for command in commands {
+        tasks.append(Task.spawn { await outcome(redis, command) })
+        await Task.settle()
+    }
+
+    return tasks
+}
+
+// ---- Whose an answer is ----------------------------------------------------------
+
+/// Lost after every byte there is: each command has its own answer or an
+/// error, and all before the loss have theirs.
+@test
+async fn aLostConnectionAtAnyByte() throws {
+    let texts = ["zero", "one", "", "three"]
+    let greeting = "%1\r\n+proto\r\n:3\r\n".utf8Count
+    var ends: Int[] = []
+    var all = ""
+    for text in texts {
+        all = all + bulk(text)
+        ends.append(greeting + all.utf8Count)
+    }
+
+    for lostAfter in greeting...greeting + all.utf8Count {
+        let peer = ScriptedPeer(afterHello(sent(["ECHO", "0"], ["ECHO", "1"], ["ECHO", "2"], ["ECHO", "3"]), answers(all)), lostAfter: lostAfter)
+        let redis = try await connect(settings(), TestClock(), peer)
+        if lostAfter == greeting {
+            // Lost already: what was not sent waits for the next connection.
+            redis.close()
+            continue
+        }
+
+        let tasks = await start(redis, (0..<4).map { RedisCommand("ECHO", "\($0)") })
+        for i in 0..<4 {
+            let got = await tasks[i].value
+            expect(got == (ends[i] <= lostAfter ? texts[i] : "lost"), "\(i) of a connection lost after \(lostAfter): \(got)")
+        }
+    }
+}
+
+/// Any of them cancelled once they are sent: the others have their own.
+@test
+async fn cancelledTasksAtAnyPlace() throws {
+    for cancelled in 0..<16 {
+        let commands = (0..<4).map { ["ECHO", "\($0)"] }
+        let peer = ScriptedPeer(
+            afterHello(sent(commands[0], commands[1], commands[2], commands[3]), sent(["PING"]), answers("\(bulk("0"))\(bulk("1"))\(bulk("2"))\(bulk("3"))+PONG\r\n")), fragment: 5
+        )
+        let redis = try await connect(settings(), TestClock(), peer)
+        let before = peer.writtenByteCount
+        let tasks = await start(redis, commands.map { command($0) })
+        await until { peer.writtenByteCount == before + 4 * 21 }
+        for i in 0..<4 {
+            if (cancelled >> i) % 2 == 1 {
+                tasks[i].cancel()
+                expect(await tasks[i].value == "canceled")
+            }
+        }
+
+        // They wait for their answers still.
+        expect(redis.waitingCommandCount == 4)
+        expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+        for i in 0..<4 {
+            if (cancelled >> i) % 2 == 0 {
+                expect(await tasks[i].value == "\(i)")
+            }
+        }
+
+        expect(redis.waitingCommandCount == 0)
+        try peer.finish()
+    }
+}
+
+/// A push is nobody's answer, and an error only its own command's.
+@test
+async fn pushesAndErrors() throws {
+    let peer = ScriptedPeer(afterHello(sent(["INCR", "a"]), answers(">2\r\n+invalidate\r\n_\r\n-WRONGTYPE no number\r\n"), sent(["PING"]), answers("+PONG\r\n")))
+    let redis = try await connect(settings(), TestClock(), peer)
+    let error = await expectThrows(RedisError.self) { _ = try await redis.execute(RedisCommand("INCR", "a")) }
+    expect(error?.code == "WRONGTYPE")
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+}
+
+/// Then nobody knows whose the next is.
+@test
+async fn anAnswerToNothingEndsTheConnection() throws {
+    let peer = ScriptedPeer(afterHello(sent(["PING"]), answers("+PONG\r\n+PONG\r\n")))
+    let next = ScriptedPeer(afterHello(sent(["PING"]), answers("+AGAIN\r\n")))
+    let clock = TestClock()
+    let redis = try await connect(settings(), clock, peer, next)
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+    await clock.advance(by: .seconds(1))
+    expect(await outcome(redis, RedisCommand("PING")) == "AGAIN")
+}
+
+// ---- Logging in ---------------------------------------------------------------------
+
+@test
+async fn allTheSettingsSay() throws {
+    let peer = ScriptedPeer([
+        sent(["HELLO", "3", "AUTH", "app", "pencil"], ["CLIENT", "SETNAME", "shop"], ["SELECT", "2"]), answers("%0\r\n+OK\r\n+OK\r\n"), sent(["PING"]), answers("+PONG\r\n"),
+    ])
+    let given = settings {
+        $0.userName = "app"
+        $0.password = "pencil"
+        $0.clientName = "shop"
+        $0.database = 2
+    }
+
+    let redis = try await connect(given, TestClock(), peer)
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+}
+
+/// A server without HELLO is asked in RESP2.
+@test
+async fn olderServers() throws {
+    let unknown = "-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `default`, `pencil`,\r\n"
+    let withPassword = ScriptedPeer([
+        sent(["HELLO", "3", "AUTH", "default", "pencil"], ["SELECT", "2"]), answers("\(unknown)-NOAUTH Authentication required.\r\n"), sent(["AUTH", "pencil"], ["SELECT", "2"]), answers("+OK\r\n+OK\r\n"),
+    ])
+    let given = settings {
+        $0.password = "pencil"
+        $0.database = 2
+    }
+
+    _ = try await connect(given, TestClock(), withPassword)
+    try withPassword.finish()
+    let withDatabase = ScriptedPeer([sent(["HELLO", "3"], ["SELECT", "2"]), answers("-NOPROTO unsupported protocol version\r\n+OK\r\n"), sent(["SELECT", "2"]), answers("+OK\r\n")])
+    _ = try await connect(settings { $0.database = 2 }, TestClock(), withDatabase)
+    try withDatabase.finish()
+    let plain = ScriptedPeer([sent(["HELLO", "3"]), answers("-ERR unknown command 'HELLO'\r\n")])
+    _ = try await connect(settings(), TestClock(), plain)
+}
+
+/// Refused logins say why, and never the password, whatever the server says.
+@test
+async fn refusedLogins() throws {
+    let withPassword = settings { $0.password = "pencil" }
+    let first = sent(["HELLO", "3", "AUTH", "default", "pencil"])
+    let cases = [
+        (withPassword, [first, answers("-WRONGPASS not pencil\r\n")], "HELLO: WRONGPASS"),
+        (withPassword, [first, answers("-ERR pencil\r\n"), sent(["AUTH", "pencil"]), answers("-ERR invalid pencil\r\n")], "AUTH: ERR"),
+        (settings(), [sent(["HELLO", "3"]), answers("-NOAUTH Authentication required.\r\n")], "HELLO: NOAUTH"),
+        (settings { $0.database = 99 }, [sent(["HELLO", "3"], ["SELECT", "99"]), answers("%0\r\n-ERR DB index is out of range\r\n")], "SELECT: ERR DB index is out of range"),
+        (
+            settings { $0.database = 99 }, [sent(["HELLO", "3"], ["SELECT", "99"]), answers("-ERR no\r\n-ERR no\r\n"), sent(["SELECT", "99"]), answers("-ERR out of range\r\n")],
+            "SELECT: ERR out of range",
+        ),
+        (settings(), [sent(["HELLO", "3"]), answers("%0\r\n+more\r\n")], "more than the answers"),
+        (settings(), [sent(["HELLO", "3"]), answers("%0")], "within a message"),
+    ]
+    for (given, steps, expected) in cases {
+        let error = await expectThrows(RedisConnectionError.self) { _ = try await connect(given, TestClock(), ScriptedPeer(steps)) }
+        let text = error?.description() ?? "no error"
+        expect(text.contains(expected) && !text.contains("pencil"), "\(text)")
+    }
+}
+
+/// A server that takes the connection and says nothing.
+@test
+async fn aLoginHasATimeout() throws {
+    let clock = TestClock()
+    let silent = open([sent(["HELLO", "3"])])
+    let connecting = Task.spawn {
+        do {
+            _ = try await connect(settings(), clock, silent)
+            return "connected"
+        } catch {
+            return error.description()
+        }
+    }
+
+    await clock.advance(by: .seconds(14))
+    expect(!connecting.isFinished)
+    await clock.advance(by: .seconds(1))
+    expect((await connecting.value).contains("no connection to the server within"))
+}
+
+// ---- A connection made again ---------------------------------------------------------
+
+/// One that may have run fails, one that can be repeated is sent again, and
+/// one not sent waits.
+@test
+async fn whatIsSentAgain() throws {
+    let first = ScriptedPeer(afterHello(sent(["INCR", "a"], ["GET", "b"]), answers("+")))
+    let second = ScriptedPeer(afterHello(sent(["GET", "b"], ["GET", "c"]), answers("\(bulk("b's"))\(bulk("c's"))")))
+    let clock = TestClock()
+    let redis = try await connect(settings(), clock, first, second)
+    var get = RedisCommand("GET", "b")
+    get.isRepeatable = true
+
+    // Both in one write, and so sent both, before the peer has no more to say.
+    let tasks = await start(redis, [RedisCommand("INCR", "a"), get])
+    expect(await tasks[0].value == "lost")
+    let later = await start(redis, [RedisCommand("GET", "c")])
+    await clock.advance(by: .milliseconds(100))
+    expect(await tasks[1].value == "b's" && (await later[0].value) == "c's")
+    try second.finish()
+}
+
+/// One whose sending ends the connection each time does not go on for ever.
+@test
+async fn repeatingHasAnEnd() throws {
+    let one = afterHello(sent(["GET", "a"]), answers("+"))
+    let clock = TestClock()
+    let redis = try await connect(settings(), clock, ScriptedPeer(one), ScriptedPeer(one), ScriptedPeer(one), ScriptedPeer(one))
+    var get = RedisCommand("GET", "a")
+    get.isRepeatable = true
+    let tasks = await start(redis, [get])
+    await clock.advance(by: .seconds(4))
+    expect(await tasks[0].value == "lost")
+}
+
+/// While there is no server, commands wait for a while, then fail at once, and
+/// go on once there is one. The pauses between grow.
+@test
+async fn anOutage() throws {
+    let clock = TestClock()
+    let tries = Mutex<Duration[]>([])
+    let start = clock.now()
+    let isThere = Mutex(true)
+    let redis = try await RedisConnection.connect(settings(), clock: clock) {
+        tries.withLock { $0.append(clock.now().durationSince(start)) }
+        if !isThere.withLock({ $0 }) {
+            throw RedisConnectionError.CannotConnect(.Io(.ConnectionRefused(address: "the test's")))
+        }
+
+        // The first is lost by its first command.
+        let isFirst = tries.withLock { $0.count == 1 }
+        let peer = ScriptedPeer(isFirst ? afterHello(sent(["PING"]), answers("+")) : afterHello(sent(["PING"]), answers("+PONG\r\n"), .Expect([0]), .Send([0])))
+        return RedisSocket(peer) { peer.close() }
+    }
+
+    isThere.withLock { $0 = false }
+    expect(await outcome(redis, RedisCommand("PING")) == "lost")
+    let waiting = await RedisConnectionTests.start(redis, [RedisCommand("GET", "a")])
+    await clock.advance(by: .seconds(4))
+    expect(!waiting[0].isFinished)
+    await clock.advance(by: .seconds(1))
+    expect((await waiting[0].value).hasPrefix("failed: the command was not sent, as there is no connection"))
+    expect((await outcome(redis, RedisCommand("GET", "a"))).contains("the test's"))
+    await clock.advance(by: .seconds(60))
+    let pauses = tries.withLock { all in
+        (1..<all.count).map { all[$0] - all[$0 - 1] }
+    }
+
+    expect(pauses[0] >= .milliseconds(37) && pauses[0] <= .milliseconds(63), "\(pauses[0])")
+    expect(pauses[3] > pauses[0] * 4 && pauses.allSatisfy { $0 <= .milliseconds(12_500) } && pauses.last! >= .milliseconds(7500), "\(pauses)")
+    isThere.withLock { $0 = true }
+    await clock.advance(by: .seconds(13))
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+}
+
+/// A server that owes an answer and is silent is taken for gone; one that owes
+/// none is not.
+@test
+async fn silence() throws {
+    let clock = TestClock()
+    let peer = open(afterHello(sent(["PING"]), answers("+PONG\r\n"), sent(["GET", "a"])))
+    let redis = try await connect(settings(), clock, peer)
+
+    await clock.advance(by: .hours(1))
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+    let tasks = await start(redis, [RedisCommand("GET", "a")])
+    await clock.advance(by: .seconds(14))
+    expect(!tasks[0].isFinished)
+    await clock.advance(by: .seconds(9))
+    expect(await tasks[0].value == "lost")
+}
+
+// ---- Limits -----------------------------------------------------------------------------
+
+@test
+async fn tooManyWaiting() throws {
+    let peer = open(afterHello(sent(["ECHO", "0"], ["ECHO", "1"])))
+    let given = settings {
+        $0.maximumWaitingCommands = 2
+        $0.whenFull = .Fail
+    }
+
+    let redis = try await connect(given, TestClock(), peer)
+    let tasks = await start(redis, [RedisCommand("ECHO", "0"), RedisCommand("ECHO", "1")])
+    expect(await outcome(redis, RedisCommand("ECHO", "2")) == "failed: 2 commands wait already, the most that may")
+    redis.close()
+    for task in tasks {
+        expect(await task.value == "lost")
+    }
+
+    expect(await outcome(redis, RedisCommand("ECHO", "2")) == "failed: the connection is closed")
+}
+
+/// Held back until there is room, in their order; one cancelled meanwhile is
+/// never sent.
+@test(arguments: [true, false])
+async fn commandsWaitForRoom(_ byCount: Bool) throws {
+    let peer = ScriptedPeer(
+        afterHello(sent(["ECHO", "0"]), answers("+0\r\n"), sent(["ECHO", "1"]), answers("+1\r\n"), sent(["ECHO", "3"]), answers("+3\r\n"))
+    )
+    let given = settings {
+        if byCount {
+            $0.maximumWaitingCommands = 1
+        } else {
+            $0.maximumWaitingByteCount = 1
+        }
+    }
+
+    let gate = Promise<Bool, Never>()
+    let redis = try await RedisConnection.connect(given, clock: TestClock()) { RedisSocket(GatedStream(peer, gate)) { peer.close() } }
+    var tasks: Task<String>[] = []
+    for i in 0..<4 {
+        tasks.append(Task.spawn { await outcome(redis, RedisCommand("ECHO", "\(i)")) })
+        await Task.settle()
+    }
+
+    expect(redis.waitingCommandCount == 1)
+    tasks[2].cancel()
+    expect(await tasks[2].value == "canceled")
+    gate.succeed(true)
+    for i in [0, 1, 3] {
+        expect(await tasks[i].value == "\(i)")
+    }
+
+    try peer.finish()
+}
+
+/// Writes nothing after the login until the gate is open.
+@immutable
+final class GatedStream: AsyncReader, AsyncWriter {
+    let peer: ScriptedPeer
+    let gate: Promise<Bool, Never>
+
+    init(_ peer: ScriptedPeer, _ gate: Promise<Bool, Never>) {
+        self.peer = peer
+        self.gate = gate
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return try await peer.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if peer.writtenByteCount > 0 {
+            _ = await gate.value()
+        }
+
+        try await peer.write(bytes)
+    }
+}
+
+// ---- Commands that block, and those refused ------------------------------------------------
+
+@test
+async fn blockingCommandsHaveTheirOwnConnection() throws {
+    let shared = open(afterHello(sent(["PING"]), answers("+PONG\r\n"), sent(["XREAD", "STREAMS", "BLOCK", "0"]), answers("_\r\n")))
+    let blocked = open(afterHello(sent(["BLPOP", "a", "0"])))
+    let next = open(afterHello(sent(["xread", "count", "1", "block", "0", "streams", "s", "0"]), answers("+first\r\n"), sent(["BRPOP", "a", "0"]), answers("+second\r\n")))
+    let redis = try await connect(settings(), TestClock(), shared, blocked, next)
+    let waiting = Task.spawn { await outcome(redis, RedisCommand("BLPOP", "a", "0")) }
+    await until { blocked.writtenByteCount > 50 }
+
+    // The others go on meanwhile, and a key named so blocks nothing.
+    expect(await outcome(redis, RedisCommand("PING")) == "PONG")
+    expect(await outcome(redis, RedisCommand("XREAD", "STREAMS", "BLOCK", "0")) == "no text")
+    waiting.cancel()
+    expect(await waiting.value == "canceled")
+
+    // One that ended well is used again.
+    expect(await outcome(redis, command(["xread", "count", "1", "block", "0", "streams", "s", "0"])) == "first")
+    expect(await outcome(redis, RedisCommand("BRPOP", "a", "0")) == "second")
+    redis.close()
+    expect(await outcome(redis, RedisCommand("BRPOP", "a", "0")).hasPrefix("failed"))
+}
+
+@test(arguments: [
+    "MULTI", "exec", "DISCARD", "WATCH", "UNWATCH", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "SYNC", "PSYNC", "SELECT", "AUTH",
+    "HELLO", "RESET", "QUIT", "WAIT", "WAITAOF", "CLIENT",
+])
+async fn whatIsNotForAll(_ name: String) throws {
+    let redis = try await connect(settings(), TestClock(), open(hello))
+    let error = await expectThrows(RedisConnectionError.self) { _ = try await redis.execute(RedisCommand(name, "reply", "secret")) }
+    let text = error?.description() ?? ""
+    expect(text.contains("\(name) is not for a connection that is shared") && !text.contains("secret"), "\(text)")
+}
+
+// ---- A real socket ----------------------------------------------------------------------------
+
+/// A server on loopback that answers ECHO, a byte or many at a time, and
+/// drops now and then a connection: whoever is answered is so by its own.
+@test
+async fn manyTasksAndAServerThatComesAndGoes() throws {
+    let listener = try TcpListener.bind(try SocketAddress.parse("127.0.0.1:0"))
+    let address = listener.localAddress
+    let serving = Task.detached {
+        var served = 0
+        while let stream = try? await listener.accept() {
+            served += 1
+            let dropAfter = served > 5 ? .max : 3000 + served * 777
+            _ = Task.detached { try? await serve(stream, dropAfter: dropAfter) }
+        }
+    }
+
+    var given = settings()
+    given.reconnectDelay = .milliseconds(1)
+    let redis = try await RedisConnection.connect(given, clock: MonotonicClock()) {
+        let stream = try await TcpStream.connect(address)
+        return RedisSocket(stream) { stream.close() }
+    }
+
+    let tasks = (0..<1000).map { i in
+        Task.spawn {
+            var wrong = 0
+            var answered = 0
+            for turn in 0..<3 {
+                var echo = RedisCommand("ECHO", "\(i)-\(turn)")
+                echo.isRepeatable = i % 2 == 0
+                let got = await outcome(redis, echo)
+                if got == "\(i)-\(turn)" {
+                    answered += 1
+                } else if got != "lost" {
+                    wrong += 1
+                }
+            }
+
+            return (wrong, answered)
+        }
+    }
+
+    var answered = 0
+    for task in tasks {
+        let (wrong, right) = await task.value
+        expect(wrong == 0)
+        answered += right
+    }
+
+    expect(answered > 1000, "\(answered) of 3000 were answered")
+    redis.close()
+    listener.close()
+    serving.cancel()
+}
+
+async fn serve(_ stream: TcpStream, dropAfter: Int) throws {
+    var limits = RespLimits()
+    limits.maximumByteCount = 1 << 20
+    let requests = RespReader(WireReader(stream, maximumByteCount: 1 << 20), limits)
+    var written = 0
+    while true {
+        let words = (try await requests.next()).elements ?? []
+        let answer = words[0].text == "HELLO" ? "%0\r\n" : bulk(words[1].text ?? "")
+        let bytes = answer.utf8Bytes()
+        if written + bytes.count > dropAfter {
+            try await stream.write(bytes[0..<dropAfter - written])
+            // Read to the end, and not closed at once: macOS may lose the reset
+            // of a loopback connection closed with bytes unread, and the client
+            // then hears nothing until 'responseTimeout'.
+            stream.finishWriting()
+            while !(try await stream.read(upTo: 4096)).isEmpty { }
+
+            stream.close()
+            return
+        }
+
+        try await stream.write(bytes)
+        written += bytes.count
+    }
+}

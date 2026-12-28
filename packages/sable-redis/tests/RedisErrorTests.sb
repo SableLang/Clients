@@ -7,7 +7,7 @@ import Sable.Testing
 fn theCodeIsTheFirstWord() {
     let moved = RedisError("MOVED 3999 127.0.0.1:6381")
     expect(moved.code == "MOVED" && moved.message == "3999 127.0.0.1:6381" && moved.description() == "MOVED 3999 127.0.0.1:6381")
-    expect(RedisError("NOAUTH").code == "NOAUTH" && RedisError("NOAUTH").message == "")
+    expect(RedisError("NOAUTH").code == "NOAUTH" && RedisError("NOAUTH").description() == "NOAUTH")
     for text in ["", "Unknown thing", "it went wrong"] {
         expect(RedisError(text).code == "" && RedisError(text).description() == text)
     }

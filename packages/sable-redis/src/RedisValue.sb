@@ -20,7 +20,7 @@ import Sable.Text
 /// ```
 @frozen
 @derive(Equatable, Debug)
-public union RedisValue {
+public union RedisValue: Sendable {
     /// Nothing: no such key, or RESP2's null string and null array.
     Null
 

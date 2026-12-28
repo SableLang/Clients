@@ -1,0 +1,16 @@
+module Redis
+
+import Sable.Concurrency
+
+// A command between its caller and its answer.
+struct WaitingCommand: Sendable {
+    // Counted up as they come: what waits is always in this order.
+    let id: Int
+    let command: RedisCommand
+
+    // What the caller waits on; closed once the caller waits no more.
+    let answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>
+
+    // How often it was sent.
+    var sends: Int = 0
+}

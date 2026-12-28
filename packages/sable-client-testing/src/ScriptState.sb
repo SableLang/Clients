@@ -21,6 +21,9 @@ struct ScriptState {
     var readCount = 0
     var failure: ScriptError? = none
 
+    /// Whether the client closed it.
+    var isClosed = false
+
     /// The reads waiting for the client to write.
     var waiting: Oneshot<Bool>[] = []
 
@@ -54,14 +57,14 @@ struct ScriptState {
         }
     }
 
-    /// Whether the connection was lost, by the script.
+    /// Whether the connection was lost, by the script, or closed.
     var isLost: Bool {
         get {
             if let event = ready {
                 return event.bytes == none
             }
 
-            return false
+            return isClosed
         }
     }
 }

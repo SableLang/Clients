@@ -123,3 +123,16 @@ async fn losesTheConnectionWhereTheScriptSays() throws {
     await expectThrows(IoError.self) { try await peer.write([2]) }
     try peer.finish()
 }
+
+/// As a socket: what waits is woken, and nothing goes on after.
+@test
+async fn closing() throws {
+    let peer = ScriptedPeer([.Expect([1]), .Send([2])])
+    let reading = Task.spawn { (try? await peer.read(upTo: 1)) == none }
+    await Task.settle()
+    expect(!reading.isFinished)
+    peer.close()
+    expect(await reading.value)
+    await expectThrows(IoError.self) { try await peer.write([1]) }
+    await expectThrows(IoError.self) { _ = try await peer.read(upTo: 1) }
+}

@@ -1,0 +1,71 @@
+module Redis
+
+import Sable.Time
+import Wire
+
+/// Why a command has no answer of the server's, or why there is no connection.
+/// An answer that is an error is a `RedisError`.
+///
+/// None holds a password, nor what a server said of a command that had one.
+///
+/// ```sable
+/// let error = RedisConnectionError.Lost(why: "the server closed the connection within a message")
+/// assert(error.mayHaveRun)
+/// assert(!RedisConnectionError.Closed.mayHaveRun)
+/// ```
+public union RedisConnectionError: Error {
+    /// The settings are not in their form.
+    Settings(what: String)
+
+    /// No connection could be made.
+    CannotConnect(WireError)
+
+    /// The server did not take a command of the login. The error of one that
+    /// had the password is its code alone.
+    LoginRefused(command: String, RedisError)
+
+    /// Connecting and logging in took longer than the settings allow.
+    TimedOut(Duration)
+
+    /// There is no connection, and none could be made in the time commands
+    /// wait for one. The command was not sent.
+    NotConnected(why: String)
+
+    /// The connection was lost after the command was sent, and before its
+    /// answer came.
+    Lost(why: String)
+
+    /// As many commands wait as may. The command was not sent.
+    TooManyWaiting(maximum: Int)
+
+    /// The command would change the connection for all who share it.
+    NotShared(command: String, why: String)
+
+    /// The connection was closed by the program.
+    Closed
+
+    /// Whether the server may have run the command.
+    public var mayHaveRun: Bool {
+        get {
+            if case .Lost(_) = self {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    public fn description() -> String {
+        return match self {
+            case .Settings(let what)                   => what
+            case .CannotConnect(let error)             => "no connection to the server: \(error.description())"
+            case .LoginRefused(let command, let error) => "the server refused \(command): \(error.description())"
+            case .TimedOut(let duration)               => "no connection to the server within \(duration)"
+            case .NotConnected(let why)                => "the command was not sent, as there is no connection: \(why)"
+            case .Lost(let why)                        => "the connection was lost before the answer came, and the command may have run: \(why)"
+            case .TooManyWaiting(let maximum)          => "\(maximum) commands wait already, the most that may"
+            case .NotShared(let command, let why)      => "\(command) is not for a connection that is shared: \(why)"
+            case .Closed                               => "the connection is closed"
+        }
+    }
+}

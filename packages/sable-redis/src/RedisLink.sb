@@ -1,0 +1,233 @@
+module Redis
+
+import Sable.Text
+import Sable.Time
+import Wire
+
+// One connection to the server, logged in, until it is lost.
+@immutable
+final class RedisLink {
+    let socket: RedisSocket
+    let stream: WireStream<RedisSocket>
+    let limits: RespLimits
+
+    // Whether a command was answered: the server is there, and not only
+    // whoever takes its connections.
+    let answered: Atomic<Bool> = Atomic(false)
+
+    // The longest answer of a login, which none is near.
+    static const loginByteCount: Int = 64 * 1024
+
+    init(_ socket: RedisSocket, _ stream: WireStream<RedisSocket>, _ limits: RespLimits) {
+        self.socket = socket
+        self.stream = stream
+        self.limits = limits
+    }
+
+    fn close() {
+        socket.close()
+    }
+
+    // ---- Logging in ----------------------------------------------------------
+
+    // The link over the socket, which is not closed if this throws.
+    static async fn logIn(_ socket: RedisSocket, _ settings: RedisSettings) throws(RedisConnectionError) -> RedisLink {
+        let connection = WireConnection(socket, maximumByteCount: RedisLink.loginByteCount)
+        let tls = settings.tls ?? TlsSettings.standard(for: settings.endpoint)
+        do {
+            if tls.mode != .Off && tls.mode != .Preferred {
+                try await connection.startTls(host: settings.host, tls)
+            }
+        } catch {
+            throw .CannotConnect(error)
+        }
+
+        var limits = RespLimits()
+        limits.maximumByteCount = RedisLink.loginByteCount
+        let replies = RespReader(connection.reader, limits)
+        var hello = RedisCommand("HELLO", "3")
+        if let password = settings.password {
+            hello.add("AUTH")
+            hello.add(settings.userName ?? "default")
+            hello.add(password)
+        }
+
+        var others: RedisCommand[] = []
+        if let name = settings.clientName {
+            others.append(RedisCommand("CLIENT", "SETNAME", name))
+        }
+
+        if settings.database != 0 {
+            others.append(RedisCommand("SELECT", "\(settings.database)"))
+        }
+
+        let (refusal, error) = try await ask(connection, hello, others, replies)
+        if let refusal {
+            // Before Redis 6 there is no HELLO: the server is asked again in
+            // the older protocol, which it answers in already.
+            if refusal.code != "ERR" && refusal.code != "NOPROTO" {
+                throw .LoginRefused(command: "HELLO", RedisError(refusal.code))
+            }
+
+            if let password = settings.password {
+                var auth = RedisCommand("AUTH")
+                if let userName = settings.userName {
+                    auth.add(userName)
+                }
+
+                auth.add(password)
+                let older = try await ask(connection, auth, others, replies)
+                if let refusal = older.0 {
+                    // What it says may have the password in it.
+                    throw .LoginRefused(command: "AUTH", RedisError(refusal.code))
+                }
+
+                if let error = older.1 {
+                    throw error
+                }
+            } else if !others.isEmpty {
+                let older = try await ask(connection, others[0], others[1...].toArray(), replies)
+                if let refusal = older.0 {
+                    throw .LoginRefused(command: others[0].name, refusal)
+                }
+
+                if let error = older.1 {
+                    throw error
+                }
+            }
+        } else if let error {
+            throw error
+        }
+
+        // It owes nothing more, and the next reader begins with nothing.
+        if connection.reader.bufferedByteCount > 0 {
+            throw .CannotConnect(.Malformed(what: "more than the answers to the login"))
+        }
+
+        return RedisLink(socket, connection.stream, settings.limits)
+    }
+
+    // The commands sent together: the first one's error, and that of the first
+    // of the others that has one.
+    static async fn ask(_ connection: WireConnection<RedisSocket>, _ first: RedisCommand, _ others: RedisCommand[], _ replies: RespReader<WireStream<RedisSocket>>) throws(RedisConnectionError) -> (RedisError?, RedisConnectionError?) {
+        var output = ByteBuffer()
+        first.encode(into: &output)
+        for other in others {
+            other.encode(into: &output)
+        }
+
+        do {
+            try await connection.write(draining: &output)
+            let refusal = (try await replies.next()).error
+            var failure: RedisConnectionError? = none
+            for other in others {
+                if let error = (try await replies.next()).error, failure == none {
+                    failure = .LoginRefused(command: other.name, error)
+                }
+            }
+
+            return (refusal, failure)
+        } catch {
+            throw .CannotConnect(error)
+        }
+    }
+
+    // ---- Answering -----------------------------------------------------------
+
+    // Sends what comes into the queue, and gives each its answer, until the
+    // connection is lost or the task cancelled: why. Nothing of it runs any
+    // more once this returns.
+    async fn run(_ queue: CommandQueue, silence: Duration?, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> String {
+        let writer = Task.spawn { await self.write(queue) }
+        let watch = silence.map { silence in
+            Task.spawn { await self.watch(queue, silence, sleep) }
+        }
+
+        let why = await read(queue)
+        socket.close()
+        writer.cancel()
+        watch?.cancel()
+        let failure = await writer.value
+        if let watch, await watch.value {
+            return "the server sent nothing for \(silence!) while it owed an answer"
+        }
+
+        return failure ?? why
+    }
+
+    async fn read(_ queue: CommandQueue) -> String {
+        let replies = RespReader(WireReader(stream, maximumByteCount: limits.maximumByteCount), limits)
+        while true {
+            do {
+                let value = try await replies.next()
+
+                // What no command asked for is nobody's answer.
+                if case .Push(_) = value.bare {
+                    continue
+                }
+
+                // Its own bytes: it goes to another task, and the buffer is
+                // read into again.
+                if !queue.answer(value.copied()) {
+                    return "the server sent an answer to no command"
+                }
+
+                answered.store(true)
+            } catch {
+                return error.description()
+            }
+        }
+    }
+
+    // Why it could not write, if it was that.
+    async fn write(_ queue: CommandQueue) -> String? {
+        var output = ByteBuffer()
+        while true {
+            let batch = await queue.take()
+            if batch.isEmpty {
+                return none
+            }
+
+            for one in batch {
+                one.command.encode(into: &output)
+            }
+
+            do {
+                try await stream.write(output.bytes)
+                if output.count > 1 << 20 {
+                    // The room of a long one is not kept.
+                    output = ByteBuffer()
+                } else {
+                    output.clear()
+                }
+            } catch {
+                // The reader ends by it.
+                socket.close()
+                return Task.isCanceled ? none : error.description()
+            }
+        }
+    }
+
+    // Closes the connection once the server owed the same answer for as long
+    // as it may, and sent nothing: whether it did.
+    async fn watch(_ queue: CommandQueue, _ silence: Duration, _ sleep: @Sendable async (Duration) throws -> ()) -> Bool {
+        var owed: Int? = none
+        var reads = 0
+        var halves = 0
+        while true {
+            if (try? await sleep(silence / 2)) == none {
+                return false
+            }
+
+            let owedNow = queue.owed
+            let readsNow = socket.readCount
+            halves = owedNow != none && owedNow == owed && readsNow == reads ? halves + 1 : 0
+            owed = owedNow
+            reads = readsNow
+            if halves == 2 {
+                socket.close()
+                return true
+            }
+        }
+    }
+}

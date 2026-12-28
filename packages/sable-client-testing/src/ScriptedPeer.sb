@@ -142,6 +142,28 @@ public final class ScriptedPeer: AsyncReader, AsyncWriter {
         }
     }
 
+    /// Closed by the client, as a socket is: a read that waits, and all that
+    /// comes after, fails.
+    ///
+    /// ```sable
+    /// let peer = ScriptedPeer([.Expect([1]), .Send([2])])
+    /// let reading = Task.spawn { (try? await peer.read(upTo: 1)) == none }
+    /// peer.close()
+    /// assert(await reading.value)
+    /// ```
+    public fn close() {
+        let waiting = state.withLock { (state: inout ScriptState) in
+            state.isClosed = true
+            let waiting = state.waiting
+            state.waiting = []
+            return waiting
+        }
+
+        for turn in waiting {
+            turn.send(true)
+        }
+    }
+
     /// Whether the client wrote all the script expects and read all it
     /// sends: throws how not. What was not to be read, as the connection
     /// was to be lost before it, is not asked for.

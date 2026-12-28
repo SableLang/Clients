@@ -1,0 +1,83 @@
+module Redis
+
+import Sable.Text
+
+// Which connection a command is for. Told by its name, so that nobody has to
+// say it, and nobody else's answers wait or go astray for one who did not.
+union CommandUse {
+    // The one all share.
+    Shared
+
+    // One of its own, as the server answers nothing else on it meanwhile.
+    Alone
+
+    // None that is shared, for the reason.
+    Refused(why: String)
+
+    static fn of(_ command: RedisCommand) -> CommandUse {
+        return match command.name.uppercased() {
+            case "BLPOP"        => .Alone
+            case "BRPOP"        => .Alone
+            case "BRPOPLPUSH"   => .Alone
+            case "BLMOVE"       => .Alone
+            case "BLMPOP"       => .Alone
+            case "BZPOPMIN"     => .Alone
+            case "BZPOPMAX"     => .Alone
+            case "BZMPOP"       => .Alone
+            case "XREAD"        => blocks(command, from: 0) ? .Alone : .Shared
+            case "XREADGROUP"   => blocks(command, from: 3) ? .Alone : .Shared
+            case "WAIT"         => .Refused(why: ofOwnWrites)
+            case "WAITAOF"      => .Refused(why: ofOwnWrites)
+            case "MULTI"        => .Refused(why: transaction)
+            case "EXEC"         => .Refused(why: transaction)
+            case "DISCARD"      => .Refused(why: transaction)
+            case "WATCH"        => .Refused(why: transaction)
+            case "UNWATCH"      => .Refused(why: transaction)
+            case "SUBSCRIBE"    => .Refused(why: noAnswer)
+            case "PSUBSCRIBE"   => .Refused(why: noAnswer)
+            case "SSUBSCRIBE"   => .Refused(why: noAnswer)
+            case "UNSUBSCRIBE"  => .Refused(why: noAnswer)
+            case "PUNSUBSCRIBE" => .Refused(why: noAnswer)
+            case "SUNSUBSCRIBE" => .Refused(why: noAnswer)
+            case "MONITOR"      => .Refused(why: noAnswer)
+            case "SYNC"         => .Refused(why: noAnswer)
+            case "PSYNC"        => .Refused(why: noAnswer)
+            case "SELECT"       => .Refused(why: ofSettings)
+            case "AUTH"         => .Refused(why: ofSettings)
+            case "HELLO"        => .Refused(why: ofSettings)
+            case "RESET"        => .Refused(why: ofSettings)
+            case "QUIT"         => .Refused(why: "close() ends it")
+            case "CLIENT"       => isWord(command.arguments.first, "REPLY") ? .Refused(why: noAnswer) : .Shared
+            default             => .Shared
+        }
+    }
+
+    static const transaction: String = "what other tasks send would come into the transaction"
+    static const noAnswer: String = "it is not answered as others are, and theirs would go astray"
+    static const ofSettings: String = "the settings say it for all"
+    static const ofOwnWrites: String = "it holds up the others, and is about what they wrote too"
+
+    // Whether a stream is waited on: 'BLOCK' among the options, which end where
+    // 'STREAMS' begins the names.
+    static fn blocks(_ command: RedisCommand, from start: Int) -> Bool {
+        for argument in command.arguments.dropFirst(start) {
+            if isWord(argument, "STREAMS") {
+                return false
+            }
+
+            if isWord(argument, "BLOCK") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn isWord(_ argument: U8[:]?, _ word: String) -> Bool {
+        guard let argument, argument.count == word.utf8Count, let text = try? String.fromUtf8(argument) else {
+            return false
+        }
+
+        return text.uppercased() == word
+    }
+}

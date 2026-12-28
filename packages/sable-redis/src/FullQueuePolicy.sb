@@ -1,0 +1,17 @@
+module Redis
+
+/// What becomes of a command where as many wait as may.
+///
+/// ```sable
+/// var settings = RedisSettings(host: "localhost")
+/// assert(settings.whenFull == .Wait)
+/// settings.whenFull = .Fail
+/// ```
+@derive(Equatable, Debug)
+public enum FullQueuePolicy: Sendable {
+    /// Its task waits until there is room, those that came first going first.
+    Wait
+
+    /// It fails with `RedisConnectionError.TooManyWaiting`.
+    Fail
+}

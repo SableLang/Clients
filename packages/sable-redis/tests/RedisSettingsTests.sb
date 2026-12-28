@@ -1,0 +1,52 @@
+module RedisSettingsTests
+
+import Redis
+import Sable.Testing
+import Sable.Time
+import Wire
+
+@test
+fn stackExchangesString() throws {
+    let settings = try RedisSettings.parse("cache.example:6380, user=app,password=p=ss word,defaultDatabase=3,name=shop,ssl=true,connectTimeout=5000,asyncTimeout=2500")
+    expect(settings.host == "cache.example" && settings.port == 6380 && settings.userName == "app" && settings.password == "p=ss word")
+    expect(settings.database == 3 && settings.clientName == "shop" && settings.tls?.mode == .Verified)
+    expect(settings.timeout == .seconds(5) && settings.responseTimeout == .milliseconds(2500))
+    expect(settings.description() == "app@cache.example:6380/3")
+    expect((try RedisSettings.parse("a,ssl=false")).tls?.mode == .Off && (try RedisSettings.parse("a,sslHost=b")).tls?.serverName == "b")
+    expect((try RedisSettings.parse("a")).tls == none)
+}
+
+@test(arguments: [
+    ("localhost", "localhost:6379/0"), ("localhost:1", "localhost:1/0"), ("[::1]:2", "[::1]:2/0"), ("[::1]", "[::1]:6379/0"), ("::1", "[::1]:6379/0"), ("/run/redis.sock", "/run/redis.sock/0"),
+    ("redis://localhost", "localhost:6379/0"), ("redis://:p%40ss@h:5/2", "h:5/2"), ("rediss://u:p@[::1]", "u@[::1]:6379/0"), ("redis://h?db=4&client_name=x", "h:6379/4"),
+    ("unix:///run/redis.sock?db=1", "/run/redis.sock/1"),
+])
+fn servers(_ text: String, _ expected: String) throws {
+    expect(try RedisSettings.parse(text).description() == expected)
+}
+
+@test
+fn whatAnAddressSaysOfTlsAndPasswords() throws {
+    expect((try RedisSettings.parse("rediss://h")).tls?.mode == .Verified && (try RedisSettings.parse("redis://h")).tls?.mode == .Off)
+    let settings = try RedisSettings.parse("redis://us%3Aer:p%40s+s%2F@h")
+    expect(settings.userName == "us:er" && settings.password == "p@s+s/")
+    expect((try RedisSettings.parse("redis://:only@h")).userName == none)
+}
+
+/// None is passed over, and none quotes what may be of a password.
+@test(arguments: [
+    "", "password=secret", "h,password=a,secret", "h,secret=1", "h,password=x,secret=1", "h:0", "h:secret", ":1", "[::1", "[::1]secret", "h,ssl=secret", "h,defaultDatabase=-1", "h,ssl=false,sslHost=secret",
+    "h,user=secret", "redis://", "redis://secret@h", "redis://h/secret", "redis://h?secret=1", "redis://h#secret", "http://secret", "unix://secret/a", "unix:///", "redis://:secret@h:99999",
+])
+fn whatIsWrongIsRefused(_ text: String) {
+    let error = expectThrows(RedisConnectionError.self) { _ = try RedisSettings.parse(text) }
+    expect(error?.description().contains("secret") == false, "\(error?.description() ?? "no error")")
+    expect(error?.mayHaveRun == false)
+}
+
+/// Whatever prints them, also within something else.
+@test
+fn noPasswordIsPrinted() throws {
+    let settings = try RedisSettings.parse("redis://app:secret@h")
+    expect(!"\(settings)".contains("secret") && !settings.debugDescription().contains("secret") && !"\([settings])".contains("secret"))
+}

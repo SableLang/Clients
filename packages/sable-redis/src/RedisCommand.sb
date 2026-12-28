@@ -18,8 +18,13 @@ import Sable.Text
 /// RedisCommand("GET", "key").encode(into: &buffer)
 /// assert(buffer.bytes == "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n".utf8Bytes())
 /// ```
-public struct RedisCommand: Sendable {
+public struct RedisCommand: Sendable, Debug {
     public let name: String
+
+    /// Whether it may be sent again where the connection was lost before its
+    /// answer came, though it may have run: true for one that reads, or that
+    /// does the same when it is run twice, as `SET` does and `INCR` does not.
+    public var isRepeatable: Bool = false
 
     /// How many arguments it has after its name.
     public var argumentCount: Int => count
@@ -28,6 +33,31 @@ public struct RedisCommand: Sendable {
 
     // The name and the arguments, as they are sent.
     var parts: ByteBuffer = ByteBuffer()
+
+    /// How long it is as it is sent, without the count it begins with.
+    var byteCount: Int => parts.count
+
+    /// Its arguments.
+    var arguments: U8[:][] {
+        get {
+            let bytes = parts.bytes
+            var all: U8[:][] = []
+            var at = 0
+            while at < bytes.count {
+                var count = 0
+                at += 1
+                while bytes[at] != 13 {
+                    count = count * 10 + Int(bytes[at] - 0x30)
+                    at += 1
+                }
+
+                all.append(bytes[at + 2..<at + 2 + count])
+                at += count + 4
+            }
+
+            return all.dropFirst(1).toArray()
+        }
+    }
 
     public init(_ name: String, _ arguments: String...) {
         self.name = name
@@ -65,6 +95,9 @@ public struct RedisCommand: Sendable {
     }
 
     public fn description() -> String => "\(name) and \(count) argument\(count == 1 ? "" : "s")"
+
+    /// As `description()`: what prints or logs the command has no arguments.
+    public fn debugDescription() -> String => description()
 
     static fn write(_ argument: U8[:], into buffer: inout ByteBuffer) {
         buffer.writeU8(RespKind.bulk)

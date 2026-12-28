@@ -9,10 +9,16 @@ module Redis
 // The RESP3 types no server sends yet, strings in pieces and arrays without a
 // count, are read as well.
 //
-// Planned in #40 to #45 and #47: the connection, commands, transactions and the
-// rest. The DistributedCache for Sable.Caching (#46) does not belong here: it is
-// a package of its own, so that this one does not need Sable.Caching.
-// StackExchange.Redis is the .NET counterpart.
+// The connection a program shares is here (#40): `RedisConnection`, made with
+// `RedisSettings`. Under it `CommandQueue` has the commands that wait, in the
+// order of their answers; `RedisLink` is one connection to the server, logged
+// in; and `ConnectionKeeper` makes another when it is lost, and has those of
+// commands that block (`CommandUse` tells which do).
+//
+// Planned in #41 to #45 and #47: commands as methods, transactions, messages
+// and the rest. The DistributedCache for Sable.Caching (#46) does not belong
+// here: it is a package of its own, so that this one does not need
+// Sable.Caching. StackExchange.Redis is the .NET counterpart.
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

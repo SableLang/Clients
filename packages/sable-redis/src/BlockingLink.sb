@@ -1,0 +1,29 @@
+module Redis
+
+// A connection for one command at a time, beside the shared one.
+@immutable
+final class BlockingLink {
+    let queue: CommandQueue
+    let link: RedisLink
+    let running: Task<()>
+
+    init(_ link: RedisLink, _ settings: RedisSettings) {
+        let queue = CommandQueue(settings)
+        self.queue = queue
+        self.link = link
+
+        // How long the server is to be silent the command says, and not the
+        // settings.
+        running = Task.detached {
+            let why = await link.run(queue, silence: none) { _ in }
+            queue.lose(why, repeats: false)
+            queue.fail(.NotConnected(why: why))
+        }
+    }
+
+    fn close() {
+        queue.fail(.Closed)
+        link.close()
+        running.cancel()
+    }
+}
