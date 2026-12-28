@@ -1,0 +1,331 @@
+module RedisTransactionTests
+
+import ClientTesting
+import Redis
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+// ---- A real server ---------------------------------------------------------------
+
+async fn start() throws -> (TestServer, RedisConnection) {
+    let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+        let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(address.port)))
+        return (try await redis.execute(RedisCommand("PING"))).text == "PONG"
+    }
+
+    return (server, try await .connect(RedisSettings(host: "127.0.0.1", port: Int(server.address.port))))
+}
+
+@test
+async fn aTransactionOnTheSharedConnection() throws {
+    let (_server, redis) = try await start()
+
+    // 200 at once, and other commands between: each sees its own two alone.
+    let tasks = (0..<200).map { i in
+        Task.spawn {
+            do {
+                let transaction = redis.transaction()
+                let first = transaction.incr("n")
+                transaction.execute(RedisCommand("ECHO", "\(i)"))
+                let second = transaction.incr("n")
+                async let other = redis.incr("m")
+                try await transaction.send()
+                _ = try await other
+                return (try second.get()) == (try first.get()) + 1
+            } catch {
+                return false
+            }
+        }
+    }
+
+    var right = 0
+    for task in tasks {
+        right += await task.value ? 1 : 0
+    }
+
+    expect(right == 200 && (try await redis.get("n", as: Int.self)) == 400 && (try await redis.get("m", as: Int.self)) == 200)
+}
+
+@test
+async fn whatFailsInATransaction() throws {
+    let (_server, redis) = try await start()
+    try await redis.set("text", "x")
+
+    // As it is run: the others are done, before and after.
+    let transaction = redis.transaction()
+    let before = transaction.incr("a")
+    let wrong = transaction.incr("text")
+    let after = transaction.incr("b")
+    expect(transaction.count == 3)
+    await expectThrows(RedisError.self) { try await transaction.send() }
+    expect(transaction.count == 0 && (try before.get()) == 1 && (try after.get()) == 1)
+    expectThrows(RedisError.self) { _ = try wrong.get() }
+    expect((try await redis.get("a", as: Int.self)) == 1)
+
+    // As it comes: none is, and the error is the one that says why.
+    let first = transaction.incr("a")
+    transaction.execute(RedisCommand("NOTHING"))
+    let error = await expectThrows(RedisUnknownCommandError.self) { try await transaction.send() }
+    expect(error?.command == "NOTHING")
+    expectThrows(RedisUnknownCommandError.self) { _ = try first.get() }
+    expect((try await redis.get("a", as: Int.self)) == 1)
+
+    // Not sent at all; and empty.
+    transaction.incr("a")
+    transaction.execute(RedisCommand("SUBSCRIBE", "news"))
+    await expectThrows(RedisConnectionError.self) { try await transaction.send() }
+    try await transaction.send()
+    expect((try await redis.get("a", as: Int.self)) == 1)
+
+    // One that blocks does not.
+    let popped = transaction.execute(RedisCommand("BLPOP", "none", "0"))
+    try await transaction.send()
+    expect((try popped.get()).isNull)
+}
+
+@test
+async fn oneOfTwoWritersIsTold() throws {
+    let (_server, redis) = try await start()
+    try await redis.set("stock", 1)
+
+    // Both have read before either writes.
+    let haveRead = Atomic(0)
+    let go = AsyncSemaphore(permits: 0)
+    let writers = (0..<2).map { _ in
+        Task.spawn {
+            do {
+                try await redis.watch(["stock"]) { stock in
+                    let left = (try await stock.get("stock", as: Int.self)) ?? 0
+                    if haveRead.add(1) == 1 {
+                        go.release()
+                        go.release()
+                    }
+
+                    try await go.acquire()
+                    let transaction = stock.transaction()
+                    transaction.set("stock", left - 1)
+                    transaction.incr("sold")
+                    try await transaction.send()
+                }
+
+                return "sold"
+            } catch is RedisConflictError {
+                return "told"
+            } catch {
+                return error.description()
+            }
+        }
+    }
+
+    let ends = [await writers[0].value, await writers[1].value]
+    expect(ends.sorted() == ["sold", "told"], "\(ends)")
+    expect((try await redis.get("stock")) == "0" && (try await redis.get("sold")) == "1")
+}
+
+@test
+async fn aWatchTriesAgain() throws {
+    let (_server, redis) = try await start()
+    var runs = 0
+    let value = try await redis.watch(["n"], attempts: 3) { n in
+        runs += 1
+        let value = (try await n.get("n", as: Int.self)) ?? 0
+        if runs < 3 {
+            try await redis.incrby("n", 10)
+        }
+
+        let transaction = n.transaction()
+        let sum = transaction.incr("n")
+        try await transaction.send()
+        return (value, try sum.get())
+    }
+
+    expect(runs == 3 && value.0 == 20 && value.1 == 21)
+
+    // And no more often.
+    await expectThrows(RedisConflictError.self) {
+        try await redis.watch(["n"], attempts: 2) { n in
+            try await redis.incr("n")
+            let transaction = n.transaction()
+            transaction.set("n", 0)
+            try await transaction.send()
+        }
+    }
+
+    expect((try await redis.get("n")) == "23")
+}
+
+@test
+async fn aWatchLeavesNothingBehind() throws {
+    let (_server, redis) = try await start()
+    let kept = Mutex<RedisWatch?>(none)
+
+    // Without a transaction, and with an error of the function: the next one on
+    // the connection does not have its keys.
+    let id = try await redis.watch(["a"]) { watch in
+        kept.withLock { $0 = watch }
+        return (try await watch.execute(RedisCommand("CLIENT", "ID"))).integer
+    }
+
+    await expectThrows(RedisAnswerError.self) { try await redis.watch(["a"]) { _ in
+        throw RedisAnswerError(command: "mine")
+    } }
+
+    // Nor after a transaction that was not sent.
+    await expectThrows(RedisConnectionError.self) {
+        try await redis.watch(["a"]) { watch in
+            let transaction = watch.transaction()
+            transaction.execute(RedisCommand("MONITOR"))
+            try await transaction.send()
+        }
+    }
+
+    try await redis.set("a", "changed")
+    let same = try await redis.watch(["b"]) { watch in
+        try await redis.set("a", "again")
+        let transaction = watch.transaction()
+        let own = transaction.execute(RedisCommand("CLIENT", "ID"))
+        try await transaction.send()
+        return (try own.get()).integer
+    }
+
+    expect(same == id && id != none)
+
+    // It is over when the function is.
+    let old = require(kept.withLock { $0 })
+    await expectThrows(RedisConnectionError.self) { _ = try await old.get("a") }
+    await expectThrows(RedisConnectionError.self) { try await old.batch().sendOne() }
+
+    // Its other commands: batches, and those that wait, elsewhere.
+    try await redis.watch(["a"]) { watch in
+        let batch = watch.batch()
+        let a = batch.get("a")
+        try await batch.send()
+        expect((try a.get()) == "again")
+        expect((try await watch.blpop(["none"], timeout: .milliseconds(1))) == none)
+        await expectThrows(RedisConnectionError.self) { _ = try await watch.execute(RedisCommand("MULTI")) }
+    }
+}
+
+extension RedisBatch {
+    async fn sendOne() throws {
+        incr("a")
+        try await send()
+    }
+}
+
+// ---- A scripted one --------------------------------------------------------------
+
+fn bytes(_ commands: String[][]) -> U8[] {
+    var buffer = ByteBuffer()
+    for words in commands {
+        var command = RedisCommand(words[0])
+        for word in words[1...] {
+            command.add(word)
+        }
+
+        command.encode(into: &buffer)
+    }
+
+    return buffer.bytes.toArray()
+}
+
+fn peer(_ steps: ScriptStep[], staysOpen: Bool = true) -> ScriptedPeer {
+    var all: ScriptStep[] = [.Expect(bytes([["HELLO", "3"]])), .Send("%1\r\n+proto\r\n:3\r\n".utf8Bytes())]
+    all.append(contentsOf: steps)
+    if staysOpen {
+        all.append(.Expect([0]))
+        all.append(.Send([0]))
+    }
+
+    return ScriptedPeer(all)
+}
+
+/// One peer for each connection made.
+async fn connect(_ settings: RedisSettings, _ peers: ScriptedPeer[]) throws -> RedisConnection {
+    let left = Mutex(peers)
+    return try await .connect(settings, clock: MonotonicClock()) {
+        let next = left.withLock { (left: inout ScriptedPeer[]) in left.remove(at: 0) }
+        return RedisSocket(next) { next.close() }
+    }
+}
+
+var fast: RedisSettings {
+    get {
+        var settings = RedisSettings(host: "localhost")
+        settings.reconnectDelay = .milliseconds(1)
+        return settings
+    }
+}
+
+// The connection is lost within it: nothing of it goes on the next one, not even
+// what only reads, which would there be alone.
+@test
+async fn aLostTransactionIsLostWhole() throws {
+    let lost = peer([.Expect(bytes([["MULTI"], ["GET", "a"], ["INCR", "a"], ["EXEC"]])), .Send("+OK\r\n+QUEUED\r\n".utf8Bytes())], staysOpen: false)
+    let next = peer([.Expect(bytes([["GET", "b"]])), .Send("$1\r\nb\r\n".utf8Bytes())])
+    let redis = try await connect(fast, [lost, next])
+    let transaction = redis.transaction()
+    transaction.get("a")
+    let incremented = transaction.incr("a")
+    let error = await expectThrows(RedisConnectionError.self) { try await transaction.send() }
+    expect(error?.mayHaveRun == true)
+    expectThrows(RedisConnectionError.self) { _ = try incremented.get() }
+
+    // The answers it had are not those of the next.
+    expect((try await redis.get("b")) == "b")
+}
+
+@test(arguments: [
+    // MULTI refused, no list, and one too short.
+    ("-NOPERM no\r\n:1\r\n-ERR EXEC without MULTI\r\n", "NOPERM no"), ("+OK\r\n+QUEUED\r\n:1\r\n", "the answer to EXEC is not of the type asked for"),
+    ("+OK\r\n+QUEUED\r\n*0\r\n", "the answer to EXEC is not of the type asked for"), ("+OK\r\n+QUEUED\r\n*-1\r\n", "a watched key was changed, and the transaction was not run"),
+    ("+OK\r\n+QUEUED\r\n-EXECABORT no\r\n", "EXECABORT no"),
+])
+async fn whatExecSays(_ answer: String, _ says: String) throws {
+    let redis = try await connect(fast, [peer([.Expect(bytes([["MULTI"], ["INCR", "a"], ["EXEC"]])), .Send(answer.utf8Bytes())])])
+    let transaction = redis.transaction()
+    transaction.incr("a")
+    do {
+        try await transaction.send()
+        fail("it was not run")
+    } catch {
+        expect(error.description().contains(says), error.description())
+    }
+}
+
+// A watch waits no longer for the server than others do, though one that blocks
+// does.
+@test
+async fn aWatchOnASilentServerEnds() throws {
+    var settings = fast
+    settings.responseTimeout = .milliseconds(40)
+    let redis = try await connect(settings, [peer([]), peer([.Expect(bytes([["WATCH", "a"]]))])])
+    let error = await expectThrows(RedisConnectionError.self) { try await redis.watch(["a"]) { _ in fail("it is not watched") } }
+    expect(error?.mayHaveRun == true)
+}
+
+@test
+async fn whoIsCanceledInAWatchLosesItsConnectionAlone() throws {
+    let redis = try await connect(fast, [
+        peer([]), peer([.Expect(bytes([["WATCH", "a"]])), .Send("+OK\r\n".utf8Bytes()), .Expect(bytes([["GET", "a"]]))]),
+        peer([.Expect(bytes([["WATCH", "b"]])), .Send("+OK\r\n".utf8Bytes()), .Expect(bytes([["UNWATCH"]])), .Send("+OK\r\n".utf8Bytes())]),
+    ])
+    let watching = Task.spawn {
+        do {
+            try await redis.watch(["a"]) { a in try await a.get("a") }
+            return false
+        } catch is CancellationError {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    await Task.settle()
+    watching.cancel()
+    expect(await watching.value)
+    expect((try await redis.watch(["b"]) { _ in 7 }) == 7)
+}

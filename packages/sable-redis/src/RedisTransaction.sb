@@ -1,0 +1,53 @@
+module Redis
+
+/// Commands the server runs one after another with no other's between, or not
+/// at all: `MULTI`, the commands and `EXEC`, sent as one piece. It has every
+/// command as a method, as `RedisBatch` has.
+///
+/// None is run where the server refuses one as it comes, such as one it does
+/// not know. But Redis takes nothing back: where one fails as it is run, such as
+/// `INCR` of a text, those before it and after it are done.
+///
+/// ```sable
+/// fn pay(_ redis: RedisConnection, _ amount: Int) async throws -> Int {
+///     let transaction = redis.transaction()
+///     transaction.decrby("account:1", amount)
+///     let balance = transaction.incrby("account:2", amount)
+///     try await transaction.send()
+///     return try balance.get()
+/// }
+/// ```
+///
+/// `RedisConnection.watch` makes it depend on what was read before.
+public final class RedisTransaction: RedisRequests {
+    let commands: any RedisCommands
+    var requests: RequestList = RequestList()
+
+    init(_ commands: any RedisCommands) {
+        self.commands = commands
+    }
+
+    /// How many commands are to be sent.
+    public var count: Int => requests.commands.count
+
+    @discardable
+    public fn request<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T> => requests.add(command, read)
+
+    /// Any command, which may be one that has no method. One that waits for
+    /// something to come does not wait in a transaction.
+    @discardable
+    public fn execute(_ command: RedisCommand) -> RedisRequest<RedisValue> => request(command) { $0 }
+
+    /// Sends the commands and waits for their answers; without any it sends
+    /// nothing. The transaction is empty after, and may be used again.
+    ///
+    /// It throws `RedisConflictError` where a watched key was changed, and what
+    /// the server refused a command with: then none was run. Otherwise all were,
+    /// and it throws the first error among their answers, if there is one; the
+    /// answers of the others are there all the same.
+    public async fn send() throws {
+        let sent = requests
+        requests = RequestList()
+        try await sent.send { try await self.commands.executeTransaction($0) }
+    }
+}

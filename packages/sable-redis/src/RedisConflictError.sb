@@ -1,0 +1,14 @@
+module Redis
+
+/// A watched key was changed by another before the transaction, of which nothing
+/// was run.
+///
+/// ```sable
+/// assert(RedisConflictError().description() == "a watched key was changed, and the transaction was not run")
+/// ```
+@derive(Equatable, Debug)
+public struct RedisConflictError: Error {
+    public init() { }
+
+    public fn description() -> String => "a watched key was changed, and the transaction was not run"
+}

@@ -1,0 +1,45 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Scripting.sb: change that, and run it.
+extension RedisCommands {
+    /// The names of the functions of each library.
+    public async fn functionList() throws -> [String: String[]] => try await run(SingleRequests().functionList())
+
+    /// Deletes a library and its functions.
+    public async fn functionDelete(_ library: String) throws {
+        try await run(SingleRequests().functionDelete(library))
+    }
+
+    /// All libraries, in a form `functionRestore` takes.
+    public async fn functionDump() throws -> U8[] => try await run(SingleRequests().functionDump())
+
+    /// Deletes all libraries.
+    public async fn functionFlush() throws {
+        try await run(SingleRequests().functionFlush())
+    }
+
+    /// Adds a library, whose source begins as `#!lua name=shop`: its name. The
+    /// server keeps it as it keeps data. One of the name is an error, unless
+    /// this `replaces` it.
+    @discardable
+    public async fn functionLoad(_ source: String, replaces: Bool = false) throws -> String => try await run(SingleRequests().functionLoad(source, replaces: replaces))
+
+    /// Adds the libraries `functionDump` gave. One of the same name is an error,
+    /// unless they `replace` it.
+    public async fn functionRestore(_ dump: U8[], replaces: Bool = false) throws {
+        try await run(SingleRequests().functionRestore(dump, replaces: replaces))
+    }
+
+    /// Whether the server knows each of the scripts.
+    public async fn scriptExists(_ scripts: RedisScript[]) throws -> Bool[] => try await run(SingleRequests().scriptExists(scripts))
+
+    /// Has the server forget all scripts, which `eval` then sends again.
+    public async fn scriptFlush() throws {
+        try await run(SingleRequests().scriptFlush())
+    }
+
+    /// Has the server know the script without running it.
+    public async fn scriptLoad(_ script: RedisScript) throws {
+        try await run(SingleRequests().scriptLoad(script))
+    }
+}

@@ -69,7 +69,7 @@ async fn whatCannotBeSharedKeepsAllFromBeingSent() throws {
     for (command, why) in [(RedisCommand("BLPOP", "a", "0"), "hold up"), (RedisCommand("MULTI"), "transaction")] {
         let batch = redis.batch()
         let value = batch.get("a")
-        _ = batch.execute(command)
+        batch.execute(command)
         let error = await expectThrows(RedisConnectionError.self) { try await batch.send() }
         expect((error?.description() ?? "").contains(why))
         expectThrows(RedisConnectionError.self) { _ = try value.get() }

@@ -189,7 +189,7 @@ final class RedisLink {
             }
 
             for one in batch {
-                one.command.encode(into: &output)
+                one.encode(into: &output)
             }
 
             do {

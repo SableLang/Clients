@@ -224,6 +224,21 @@ struct Answer {
         return all
     }
 
+    static fn libraries(_ value: RedisValue) throws(AnswerMismatch) -> [String: String[]] {
+        var all: [String: String[]] = [:]
+        for one in try values(value) {
+            let library = try named(one)
+            var functions: String[] = []
+            for function in try values(try required(library["functions"])) {
+                functions.append(try text(try required((try named(function))["name"])))
+            }
+
+            all[try text(try required(library["library_name"]))] = functions
+        }
+
+        return all
+    }
+
     static fn position(_ value: RedisValue) throws(AnswerMismatch) -> GeoPosition {
         let both = try values(value)
         if both.count != 2 {

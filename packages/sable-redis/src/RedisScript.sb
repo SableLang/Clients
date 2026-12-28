@@ -1,0 +1,48 @@
+module Redis
+
+import Sable.Crypto
+import Sable.Text
+
+/// A script in Lua, which the server runs with nothing else between: make it
+/// once, and give it to `eval`.
+///
+/// ```sable
+/// let takeOne: RedisScript = RedisScript("""
+///     local left = tonumber(redis.call('GET', KEYS[1]) or '0')
+///     if left < 1 then return 0 end
+///     redis.call('DECR', KEYS[1])
+///     return 1
+///     """)
+///
+/// fn take(_ redis: RedisConnection) async throws -> Bool {
+///     return try await redis.eval(takeOne, keys: ["stock"], as: Int.self) == 1
+/// }
+/// ```
+public struct RedisScript: Sendable {
+    public let source: String
+
+    /// Whether it writes nothing. It is then run by `EVAL_RO`, from Redis 7.0
+    /// on, on a replica too, and is sent again where the connection was lost.
+    public let isReadOnly: Bool
+
+    /// The SHA-1 of the source, in hexadecimal: the name the server has for it.
+    public let hash: String
+
+    public init(_ source: String, isReadOnly: Bool = false) {
+        self.source = source
+        self.isReadOnly = isReadOnly
+        hash = "\(Insecure.Sha1.hash(utf8: source))"
+    }
+
+    // By its source, or by its name, which the server may not know.
+    fn command(_ keys: String[], _ arguments: (any RedisArgument)[], byHash: Bool) -> RedisCommand {
+        let name = (byHash ? "EVALSHA" : "EVAL") + (isReadOnly ? "_RO" : "")
+        var command = RedisCommand(name, byHash ? hash : source).with(counted: keys)
+        for argument in arguments {
+            argument.add(to: &command)
+        }
+
+        command.isRepeatable = isReadOnly
+        return command
+    }
+}

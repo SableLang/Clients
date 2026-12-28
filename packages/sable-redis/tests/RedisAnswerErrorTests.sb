@@ -13,6 +13,8 @@ struct Parrot: RedisCommands {
     async fn execute(_ _command: RedisCommand) throws -> RedisValue => answer
 
     async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => commands.map { _ in .Ok(self.answer) }
+
+    async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => try await execute(commands)
 }
 
 fn bulk(_ text: String) -> RedisValue => .Bulk(text.utf8Bytes())
@@ -100,6 +102,8 @@ final class Recorder: RedisCommands {
     }
 
     async fn execute(_ _commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => []
+
+    async fn executeTransaction(_ _commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => []
 }
 
 @test

@@ -2,8 +2,8 @@ module Redis
 
 import Sable.Concurrency
 
-/// A command, and how its answer is read. `RedisBatch` gives them, and has
-/// their answers once it was sent.
+/// A command, and how its answer is read. `RedisBatch` and
+/// `RedisTransaction` give them, and they have their answers once that was sent.
 ///
 /// ```sable
 /// fn both(_ redis: RedisConnection) async throws -> (String?, Int) {
@@ -27,10 +27,10 @@ public final class RedisRequest<T> {
     }
 
     /// The answer. It throws what the command failed with, and is not to be
-    /// asked for before the batch was sent.
+    /// asked for before what it is of was sent.
     public fn get() throws -> T {
         guard let answer else {
-            preconditionFailure("the answer to \(command.name) was asked for before its batch was sent")
+            preconditionFailure("the answer to \(command.name) was asked for before it was sent")
         }
 
         return try decode(try answer.get())

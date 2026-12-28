@@ -24,7 +24,13 @@ module Redis
 // repository, whose licenses since Redis 8 do not fit this one's. A `RedisScan` goes through what is large
 // a part at a time. `CommandVersions` says which Redis brought a command.
 //
-// Planned in #42 to #45 and #47: transactions, messages and the rest. The
+// Transactions and scripts are here (#42). A `RedisTransaction` goes into the
+// shared connection's queue as one piece (`TransactionPiece`), so that nothing
+// comes between and nothing of it is left out. `RedisConnection.watch` gives a
+// `RedisWatch`, on one of the connections beside it. A `RedisScript` is run by
+// its hash.
+//
+// Planned in #43 to #45 and #47: messages, clusters and the rest. The
 // DistributedCache for Sable.Caching (#46) does not belong
 // here: it is a package of its own, so that this one does not need
 // Sable.Caching. StackExchange.Redis is the .NET counterpart.

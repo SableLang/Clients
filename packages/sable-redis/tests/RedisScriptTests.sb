@@ -1,0 +1,110 @@
+module RedisScriptTests
+
+import ClientTesting
+import Redis
+import Sable.Testing
+import Sable.Text
+
+let add: RedisScript = RedisScript("return redis.call('INCRBY', KEYS[1], ARGV[1])")
+let words: RedisScript = RedisScript("return {KEYS[1], ARGV[1], ARGV[2]}", isReadOnly: true)
+
+async fn start() throws -> (TestServer, RedisConnection) {
+    let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+        let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(address.port)))
+        return (try await redis.execute(RedisCommand("PING"))).text == "PONG"
+    }
+
+    return (server, try await .connect(RedisSettings(host: "127.0.0.1", port: Int(server.address.port))))
+}
+
+/// How often the server ran the command.
+async fn calls(_ redis: RedisConnection, _ command: String) throws -> Int {
+    let stats = (try await redis.execute(RedisCommand("INFO", "commandstats"))).text ?? ""
+    for line in stats.lines() {
+        if line.hasPrefix("cmdstat_\(command):calls=") {
+            return try Int.parse(line.split(separator: '=')[1].split(separator: ',')[0])
+        }
+    }
+
+    return 0
+}
+
+@test
+async fn aScriptWorksAgainOnceItIsForgotten() throws {
+    let (_server, redis) = try await start()
+    expect((try await redis.eval(add, keys: ["n"], arguments: [2], as: Int.self)) == 2)
+    expect((try await redis.eval(add, keys: ["n"], arguments: [2], as: Int.self)) == 4)
+    expect((try await redis.scriptExists([add, words])) == [true, false])
+    expect((try await calls(redis, "eval")) == 1)
+    try await redis.scriptFlush()
+    expect((try await redis.scriptExists([add])) == [false])
+    expect((try await redis.eval(add, keys: ["n"], arguments: [2], as: Int.self)) == 6)
+
+    // Each time it was not known, its source once.
+    expect((try await calls(redis, "eval")) == 2)
+    try await redis.scriptLoad(words)
+    let all = (try await redis.eval(words, keys: ["k"], arguments: ["a", 1])).elements ?? []
+    expect(all.map { $0.text ?? "" }.toArray() == ["k", "a", "1"] && (try await calls(redis, "eval_ro")) == 0)
+    expect((try await redis.eval(RedisScript("return nil"), as: String.self)) == none)
+
+    // Its own errors are not taken for that, and one that only reads may not write.
+    await expectThrows(RedisError.self) { try await redis.eval(RedisScript("return redis.error_reply('MINE no')")) }
+    await expectThrows(RedisError.self) { try await redis.eval(RedisScript("return redis.call('INCR', 'n')", isReadOnly: true)) }
+    await expectThrows(RedisAnswerError.self) { try await redis.eval(RedisScript("return 'x'"), as: Int.self) }
+}
+
+@test
+async fn scriptsInABatchATransactionAndAWatch() throws {
+    let (_server, redis) = try await start()
+    let batch = redis.batch()
+    let first = batch.eval(add, keys: ["n"], arguments: [1], as: Int.self)
+    batch.scriptFlush()
+    let second = batch.eval(add, keys: ["n"], arguments: [1])
+    try await batch.send()
+    expect((try first.get()) == 1 && (try second.get()) == .Integer(2))
+    let sum = try await redis.watch(["n"]) { n in
+        try await redis.scriptFlush()
+        let value = (try await n.eval(RedisScript("return tonumber(redis.call('GET', KEYS[1]))", isReadOnly: true), keys: ["n"], as: Int.self)) ?? 0
+        let transaction = n.transaction()
+        let sum = transaction.eval(add, keys: ["n"], arguments: [value], as: Int.self)
+        try await transaction.send()
+        return try sum.get()
+    }
+
+    expect(sum == 4)
+}
+
+@test
+async fn functions() throws {
+    let (_server, redis) = try await start()
+    let library = """
+        #!lua name=shop
+        redis.register_function('add', function(keys, args) return redis.call('INCRBY', keys[1], args[1]) end)
+        redis.register_function{function_name='say', callback=function(keys, args) return args[1] end, flags={'no-writes'}}
+        """
+    expect((try await redis.functionLoad(library)) == "shop")
+    await expectThrows(RedisError.self) { try await redis.functionLoad(library) }
+    expect((try await redis.functionLoad(library, replaces: true)) == "shop")
+    expect((try await redis.functionList())["shop"]?.sorted() == ["add", "say"])
+    expect((try await redis.fcall("add", keys: ["n"], arguments: [3])) == .Integer(3) && (try await redis.fcall("say", arguments: ["hi"], isReadOnly: true, as: String.self)) == "hi")
+    await expectThrows(RedisError.self) { try await redis.fcall("add", keys: ["n"], arguments: [3], isReadOnly: true) }
+    let batch = redis.batch()
+    let said = batch.fcall("say", arguments: [5], as: Int.self)
+    let added = batch.fcall("add", keys: ["n"], arguments: [1])
+    try await batch.send()
+    expect((try said.get()) == 5 && (try added.get()) == .Integer(4))
+
+    let dump = try await redis.functionDump()
+    try await redis.functionDelete("shop")
+    expect((try await redis.functionList()).isEmpty)
+    try await redis.functionRestore(dump)
+    try await redis.functionRestore(dump, replaces: true)
+    expect((try await redis.functionList()).count == 1)
+    try await redis.functionFlush()
+    expect((try await redis.functionList()).isEmpty)
+}
+
+@test
+fn itsNameIsItsHash() {
+    expect(RedisScript("return 1").hash == "e0e1f9fabfc9d4800c877a703b823ac0578ff8db")
+}

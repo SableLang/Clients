@@ -1,0 +1,81 @@
+module Redis
+
+// Scripts and functions, which answer with whatever they return: a RedisValue,
+// or what 'as:' says. The rest of theirs is in RedisRequests+Scripting.sb.
+
+extension RedisRequests {
+    /// Runs the script. In a batch or a transaction its source is sent each
+    /// time, as nothing can be sent again there once the server has forgotten
+    /// it.
+    @discardable
+    public fn eval(_ script: RedisScript, keys: String[] = [], arguments: (any RedisArgument)[] = []) -> RedisRequest<RedisValue> {
+        return request(script.command(keys, arguments, byHash: false)) { $0 }
+    }
+
+    /// As the other, with the answer as the type; none where it is nil.
+    @discardable
+    public fn eval<V: RedisReadable>(_ script: RedisScript, keys: String[] = [], arguments: (any RedisArgument)[] = [], as type: V.Type) -> RedisRequest<V?> {
+        return request(script.command(keys, arguments, byHash: false)) { try Answer.optional($0) }
+    }
+
+    /// Runs a function of a library the server has. One that writes nothing can
+    /// be run where it `isReadOnly`, on a replica too.
+    @discardable
+    public fn fcall(_ function: String, keys: String[] = [], arguments: (any RedisArgument)[] = [], isReadOnly: Bool = false) -> RedisRequest<RedisValue> {
+        return request(Self.call(function, keys, arguments, isReadOnly)) { $0 }
+    }
+
+    /// As the other, with the answer as the type; none where it is nil.
+    @discardable
+    public fn fcall<V: RedisReadable>(_ function: String, keys: String[] = [], arguments: (any RedisArgument)[] = [], isReadOnly: Bool = false, as type: V.Type) -> RedisRequest<V?> {
+        return request(Self.call(function, keys, arguments, isReadOnly)) { try Answer.optional($0) }
+    }
+
+    static fn call(_ function: String, _ keys: String[], _ arguments: (any RedisArgument)[], _ isReadOnly: Bool) -> RedisCommand {
+        var command = RedisCommand(isReadOnly ? "FCALL_RO" : "FCALL", function).with(counted: keys)
+        for argument in arguments {
+            argument.add(to: &command)
+        }
+
+        command.isRepeatable = isReadOnly
+        return command
+    }
+}
+
+extension RedisCommands {
+    /// Runs the script by its name, and sends its source where the server does
+    /// not know it: the first time, and once it has forgotten it.
+    @discardable
+    public async fn eval(_ script: RedisScript, keys: String[] = [], arguments: (any RedisArgument)[] = []) throws -> RedisValue {
+        do {
+            return try await execute(script.command(keys, arguments, byHash: true))
+        } catch let error as RedisError {
+            // It ran nothing then.
+            if error.code != "NOSCRIPT" {
+                throw error
+            }
+        }
+
+        return try await execute(script.command(keys, arguments, byHash: false))
+    }
+
+    /// As the other, with the answer as the type; none where it is nil.
+    @discardable
+    public async fn eval<V: RedisReadable>(_ script: RedisScript, keys: String[] = [], arguments: (any RedisArgument)[] = [], as type: V.Type) throws -> V? {
+        let value = try await eval(script, keys: keys, arguments: arguments)
+        return try SingleRequests().eval(script, as: type).decode(value)
+    }
+
+    /// Runs a function of a library the server has. One that writes nothing can
+    /// be run where it `isReadOnly`, on a replica too.
+    @discardable
+    public async fn fcall(_ function: String, keys: String[] = [], arguments: (any RedisArgument)[] = [], isReadOnly: Bool = false) throws -> RedisValue {
+        return try await run(SingleRequests().fcall(function, keys: keys, arguments: arguments, isReadOnly: isReadOnly))
+    }
+
+    /// As the other, with the answer as the type; none where it is nil.
+    @discardable
+    public async fn fcall<V: RedisReadable>(_ function: String, keys: String[] = [], arguments: (any RedisArgument)[] = [], isReadOnly: Bool = false, as type: V.Type) throws -> V? {
+        return try await run(SingleRequests().fcall(function, keys: keys, arguments: arguments, isReadOnly: isReadOnly, as: type))
+    }
+}

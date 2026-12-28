@@ -147,6 +147,13 @@ final class ConnectionKeeper {
     // ---- Those beside it -----------------------------------------------------
 
     async fn executeAlone(_ command: RedisCommand) throws -> RedisValue {
+        return try await withLink { own in try await own.queue.execute(command) }
+    }
+
+    // One of them for what 'use' does. It is kept for the next, unless that
+    // throws: also where the caller waits no more, as the server gives nothing
+    // to a connection that is gone.
+    async fn withLink<T>(_ use: async (BlockingLink) throws -> T) throws -> T {
         try await permits.acquire()
         defer {
             permits.release()
@@ -154,12 +161,10 @@ final class ConnectionKeeper {
 
         let own = try await idle()
         do {
-            let value = try await own.queue.execute(command)
+            let result = try await use(own)
             blocking.withLock { $0.idle.append(own) }
-            return value
+            return result
         } catch {
-            // Also where the caller waits no more: the server gives nothing to
-            // a connection that is gone.
             own.close()
             blocking.withLock { (links: inout BlockingLinks) in
                 links.all = links.all.filter { $0 !== own }
@@ -167,6 +172,92 @@ final class ConnectionKeeper {
 
             throw error
         }
+    }
+
+    // The body with a connection that watches the keys, and again on the same
+    // one while there was a conflict and there are attempts left.
+    async fn watch<T>(_ keys: String[], attempts: Int, _ body: async (RedisWatch) throws -> T) throws -> T {
+        // What the body throws does not cost the connection.
+        let outcome = try await withLink { own in
+            var left = attempts
+            while true {
+                left -= 1
+                _ = try await self.execute(RedisCommand("WATCH").with(all: keys), on: own.queue, isWatch: true)
+                let watch = RedisWatch(self, own.queue)
+                let outcome: Outcome<T, any Error>
+                do {
+                    outcome = .Ok(try await body(watch))
+                } catch {
+                    outcome = .Err(error)
+                }
+
+                watch.isOver.store(true)
+                if left > 0 && outcome.error is RedisConflictError {
+                    continue
+                }
+
+                if watch.isWatching.load() {
+                    // Where the connection is lost, or the task cancelled, it
+                    // is of no more use.
+                    do {
+                        _ = try await own.queue.execute(RedisCommand("UNWATCH"))
+                    } catch {
+                        own.close()
+                    }
+                }
+
+                return outcome
+            }
+        }
+
+        return try outcome.get()
+    }
+
+    // ---- What is run on one of them ------------------------------------------
+
+    async fn execute(_ command: RedisCommand, on queue: CommandQueue, isWatch: Bool = false) throws -> RedisValue {
+        let value = match isWatch ? .Shared : CommandUse.of(command) {
+            case .Shared           => try await queue.execute(command)
+            case .Alone            => try await executeAlone(command)
+            case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
+        }
+
+        return try RedisConnection.outcome(value, of: command).get()
+    }
+
+    // Refused as a whole, before any is sent, where one cannot be on a shared
+    // connection.
+    async fn execute(_ commands: RedisCommand[], on queue: CommandQueue) throws -> Outcome<RedisValue, any Error>[] {
+        for command in commands {
+            match CommandUse.of(command) {
+                case .Shared           => { }
+                case .Alone            => throw RedisConnectionError.NotShared(command: command.name, why: "it would hold up the others it is sent with")
+                case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
+            }
+        }
+
+        var all: Outcome<RedisValue, any Error>[] = []
+        for outcome in try await queue.execute(commands) {
+            if let value = outcome.ok {
+                all.append(RedisConnection.outcome(value, of: commands[all.count]))
+            } else {
+                all.append(.Err(outcome.error!))
+            }
+        }
+
+        return all
+    }
+
+    // The answers to all of a transaction's piece.
+    async fn executePiece(_ commands: RedisCommand[], on queue: CommandQueue) throws -> RedisValue[] {
+        for command in commands {
+            // One that blocks does not, within a transaction.
+            if case .Refused(let why) = CommandUse.of(command) {
+                throw RedisConnectionError.NotShared(command: command.name, why: why)
+            }
+        }
+
+        return try await queue.execute(piece: TransactionPiece.commands(commands))
     }
 
     // One that waits for a command, or a new one.
@@ -187,7 +278,7 @@ final class ConnectionKeeper {
             return found
         }
 
-        let own = BlockingLink(try await connect(), settings)
+        let own = BlockingLink(try await connect(), settings, sleep)
         let isClosed = blocking.withLock { (links: inout BlockingLinks) in
             links.all.append(own)
             return links.isClosed

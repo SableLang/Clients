@@ -39,9 +39,17 @@ final class CommandQueue {
     // ---- The callers' side ---------------------------------------------------
 
     // The command's answer, which may be an error.
-    async fn execute(_ command: RedisCommand) throws -> RedisValue {
+    async fn execute(_ command: RedisCommand) throws -> RedisValue => try await execute(command, followers: [])
+
+    // The answers to the commands, which are one piece: they go over one
+    // connection with nothing between, all of them or none.
+    async fn execute(piece commands: RedisCommand[]) throws -> RedisValue[] {
+        return (try await execute(commands[0], followers: commands[1...].toArray())).elements ?? []
+    }
+
+    async fn execute(_ command: RedisCommand, followers: RedisCommand[]) throws -> RedisValue {
         let answer = Oneshot<Outcome<RedisValue, RedisConnectionError>>()
-        let id = try add(command, answer)
+        let id = try add(command, followers, answer)
         guard let outcome = await answer.receive() else {
             cancel(id, answer)
             throw CancellationError()
@@ -87,7 +95,7 @@ final class CommandQueue {
             let first = state.lastId + 1
             for i in 0..<commands.count {
                 state.lastId += 1
-                state.held.append(WaitingCommand { id: state.lastId, command: commands[i], answer: answers[i] })
+                state.held.append(WaitingCommand { id: state.lastId, command: commands[i], followers: [], answer: answers[i] })
             }
 
             self.admit(&state)
@@ -102,19 +110,19 @@ final class CommandQueue {
         return first
     }
 
-    fn add(_ command: RedisCommand, _ answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>) throws(RedisConnectionError) -> Int {
+    fn add(_ command: RedisCommand, _ followers: RedisCommand[], _ answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>) throws(RedisConnectionError) -> Int {
         let (id, failure) = state.withLock { (state: inout CommandQueueState) -> (Int, RedisConnectionError?) in
             if let failure = state.failure {
                 return (0, failure)
             }
 
-            let hasRoom = state.held.isEmpty && self.hasRoom(state, command)
+            let waiting = WaitingCommand { id: state.lastId + 1, command: command, followers: followers, answer: answer }
+            let hasRoom = state.held.isEmpty && self.hasRoom(state, waiting)
             if !hasRoom && self.whenFull == .Fail {
                 return (0, .TooManyWaiting(maximum: self.maximumCount))
             }
 
             state.lastId += 1
-            let waiting = WaitingCommand { id: state.lastId, command: command, answer: answer }
             if hasRoom {
                 state.enter(waiting)
             } else {
@@ -132,8 +140,8 @@ final class CommandQueue {
         return id
     }
 
-    fn hasRoom(_ state: CommandQueueState, _ command: RedisCommand) -> Bool {
-        return state.count == 0 || state.count < maximumCount && state.byteCount + command.byteCount <= maximumByteCount
+    fn hasRoom(_ state: CommandQueueState, _ waiting: WaitingCommand) -> Bool {
+        return state.count == 0 || state.count + waiting.count <= maximumCount && state.byteCount + waiting.byteCount <= maximumByteCount
     }
 
     // The caller waits no more: a command not sent yet is not sent.
@@ -171,7 +179,7 @@ final class CommandQueue {
 
     // Those held back let in, as far as there is room.
     fn admit(_ state: inout CommandQueueState) {
-        while let next = state.held.first, hasRoom(state, next.command) {
+        while let next = state.held.first, hasRoom(state, next) {
             state.held.removeFirst()
             state.enter(next)
         }
@@ -189,7 +197,7 @@ final class CommandQueue {
                 var byteCount = 0
                 while byteCount < CommandQueue.batchByteCount, var next = state.unsent.removeFirst() {
                     next.sends += 1
-                    byteCount += next.command.byteCount
+                    byteCount += next.byteCount
                     state.sent.append(next)
                     batch.append(next)
                 }
@@ -205,38 +213,61 @@ final class CommandQueue {
         }
     }
 
-    // The answer to the first of those sent: false where there is none.
+    // The answer to the first of those sent, or one of its answers: false where
+    // there is none.
     fn answer(_ value: RedisValue) -> Bool {
-        let (first, hasNew) = state.withLock { (state: inout CommandQueueState) -> (WaitingCommand?, Bool) in
-            guard let first = state.sent.removeFirst() else {
-                return (none, false)
+        let (isOwed, done, whole, hasNew) = state.withLock { (state: inout CommandQueueState) -> (Bool, WaitingCommand?, RedisValue, Bool) in
+            guard let first = state.sent.first else {
+                return (false, none, value, false)
             }
 
+            var whole = value
+            if first.count > 1 {
+                state.replies.append(value)
+                if state.replies.count < first.count {
+                    return (true, none, value, false)
+                }
+
+                whole = .Array(state.replies)
+                state.replies = []
+            }
+
+            state.sent.removeFirst()
             state.leave(first)
             let before = state.unsent.count
             self.admit(&state)
-            return (first, state.unsent.count > before)
+            return (true, first, whole, state.unsent.count > before)
         }
 
-        guard let waiting = first else {
-            return false
-        }
-
-        waiting.answer.send(.Ok(value))
+        done?.answer.send(.Ok(whole))
         if hasNew {
             work.wakeAll()
         }
 
-        return true
+        return isOwed
     }
 
-    // Which command the server owes an answer.
-    var owed: Int? => state.withLock { $0.sent.first?.id }
+    // Which command the server owes an answer now: none for one that blocks, as
+    // that says itself how long the server may be silent.
+    var owed: Int? {
+        get {
+            guard let first = state.withLock({ $0.sent.first }) else {
+                return none
+            }
+
+            if case .Alone = CommandUse.of(first.command) {
+                return none
+            }
+
+            return first.id
+        }
+    }
 
     // The connection is lost. What was sent on it is not answered any more: it
     // fails, or goes first on the next, where its caller said it can.
     fn lose(_ why: String, repeats: Bool) {
         let failed = state.withLock { (state: inout CommandQueueState) in
+            state.replies = []
             var failed: WaitingCommand[] = []
             while let last = state.sent.removeLast() {
                 if repeats && state.failure == none && last.command.isRepeatable && last.sends < CommandQueue.maximumSends && !last.answer.isCompleted {
@@ -298,6 +329,9 @@ final class CommandQueue {
 private struct CommandQueueState {
     // Sent and not answered.
     var sent: Deque<WaitingCommand> = Deque()
+
+    // The answers to the first of them so far, where it has several.
+    var replies: RedisValue[] = []
     var unsent: Deque<WaitingCommand> = Deque()
 
     // Beyond the limit: their tasks wait for room.
@@ -312,13 +346,13 @@ private struct CommandQueueState {
     var failure: RedisConnectionError? = none
 
     mutating fn enter(_ waiting: WaitingCommand) {
-        count += 1
-        byteCount += waiting.command.byteCount
+        count += waiting.count
+        byteCount += waiting.byteCount
         unsent.append(waiting)
     }
 
     mutating fn leave(_ waiting: WaitingCommand) {
-        count -= 1
-        byteCount -= waiting.command.byteCount
+        count -= waiting.count
+        byteCount -= waiting.byteCount
     }
 }

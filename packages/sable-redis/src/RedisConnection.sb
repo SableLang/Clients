@@ -71,37 +71,43 @@ public final class RedisConnection: RedisCommands {
     /// is one, or `RedisUnknownCommandError`; `RedisConnectionError` where there
     /// is no answer; and `CancellationError`. Errors within an answer are in it.
     public async fn execute(_ command: RedisCommand) throws -> RedisValue {
-        let value = match CommandUse.of(command) {
-            case .Shared           => try await keeper.queue.execute(command)
-            case .Alone            => try await keeper.executeAlone(command)
-            case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
-        }
-
-        return try Self.outcome(value, of: command).get()
+        return try await keeper.execute(command, on: keeper.queue)
     }
 
     /// The answers to the commands, which are sent together: each its own, or
     /// what `execute` would throw for it. It throws where none was sent: for one
     /// that cannot be on a shared connection, or without room for all.
     public async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
-        for command in commands {
-            match CommandUse.of(command) {
-                case .Shared           => { }
-                case .Alone            => throw RedisConnectionError.NotShared(command: command.name, why: "it would hold up the others it is sent with")
-                case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
-            }
-        }
+        return try await keeper.execute(commands, on: keeper.queue)
+    }
 
-        var all: Outcome<RedisValue, any Error>[] = []
-        for outcome in try await keeper.queue.execute(commands) {
-            if let value = outcome.ok {
-                all.append(Self.outcome(value, of: commands[all.count]))
-            } else {
-                all.append(.Err(outcome.error!))
-            }
-        }
+    /// The answers to the commands, run as a transaction: see
+    /// `RedisTransaction`, which `transaction()` gives.
+    public async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        return try TransactionPiece.outcomes(try await keeper.executePiece(commands, on: keeper.queue), of: commands)
+    }
 
-        return all
+    /// Runs the function with a connection of its own, on which the keys are
+    /// watched: its transaction is run only if none of them was changed since.
+    /// So what it writes can depend on what it read.
+    ///
+    /// Where one was changed, the transaction throws `RedisConflictError`. That
+    /// comes out of here, or, as long as there are attempts left, the function
+    /// is run again: whatever else it does it then does again too.
+    ///
+    /// ```sable
+    /// fn double(_ redis: RedisConnection) async throws {
+    ///     try await redis.watch(["n"], attempts: 10) { n in
+    ///         let value = (try await n.get("n", as: Int.self)) ?? 0
+    ///         let transaction = n.transaction()
+    ///         transaction.set("n", value * 2)
+    ///         try await transaction.send()
+    ///     }
+    /// }
+    /// ```
+    @discardable
+    public async fn watch<T>(_ keys: String[], attempts: Int = 1, _ body: async (RedisWatch) throws -> T) throws -> T {
+        return try await keeper.watch(keys, attempts: attempts, body)
     }
 
     static fn outcome(_ value: RedisValue, of command: RedisCommand) -> Outcome<RedisValue, any Error> {

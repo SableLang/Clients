@@ -1,0 +1,62 @@
+module Redis
+
+// What the server knows of scripts, and libraries of functions. Running them is
+// in RedisScript+Running.sb.
+extension RedisRequests {
+    /// The names of the functions of each library.
+    @discardable
+    public fn functionList() -> RedisRequest<[String: String[]]> {
+        return reading(RedisCommand("FUNCTION", "LIST")) { try Answer.libraries($0) }
+    }
+
+    /// Deletes a library and its functions.
+    @discardable
+    public fn functionDelete(_ library: String) -> RedisRequest<()> {
+        return request(RedisCommand("FUNCTION", "DELETE", library)) { Answer.done($0) }
+    }
+
+    /// All libraries, in a form `functionRestore` takes.
+    @discardable
+    public fn functionDump() -> RedisRequest<U8[]> {
+        return reading(RedisCommand("FUNCTION", "DUMP")) { try Answer.one($0) }
+    }
+
+    /// Deletes all libraries.
+    @discardable
+    public fn functionFlush() -> RedisRequest<()> {
+        return request(RedisCommand("FUNCTION", "FLUSH")) { Answer.done($0) }
+    }
+
+    /// Adds a library, whose source begins as `#!lua name=shop`: its name. The
+    /// server keeps it as it keeps data. One of the name is an error, unless
+    /// this `replaces` it.
+    @discardable
+    public fn functionLoad(_ source: String, replaces: Bool = false) -> RedisRequest<String> {
+        return request(RedisCommand("FUNCTION", "LOAD").with("REPLACE", if: replaces).with(source)) { try Answer.text($0) }
+    }
+
+    /// Adds the libraries `functionDump` gave. One of the same name is an error,
+    /// unless they `replace` it.
+    @discardable
+    public fn functionRestore(_ dump: U8[], replaces: Bool = false) -> RedisRequest<()> {
+        return request(RedisCommand("FUNCTION", "RESTORE").with(dump).with("REPLACE", if: replaces)) { Answer.done($0) }
+    }
+
+    /// Whether the server knows each of the scripts.
+    @discardable
+    public fn scriptExists(_ scripts: RedisScript[]) -> RedisRequest<Bool[]> {
+        return reading(RedisCommand("SCRIPT", "EXISTS").with(all: scripts.map { $0.hash })) { try Answer.each($0) { (one) throws(AnswerMismatch) in try Answer.isDone(one) } }
+    }
+
+    /// Has the server forget all scripts, which `eval` then sends again.
+    @discardable
+    public fn scriptFlush() -> RedisRequest<()> {
+        return request(RedisCommand("SCRIPT", "FLUSH")) { Answer.done($0) }
+    }
+
+    /// Has the server know the script without running it.
+    @discardable
+    public fn scriptLoad(_ script: RedisScript) -> RedisRequest<()> {
+        return request(RedisCommand("SCRIPT", "LOAD", script.source)) { Answer.done($0) }
+    }
+}

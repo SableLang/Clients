@@ -8,9 +8,25 @@ struct WaitingCommand: Sendable {
     let id: Int
     let command: RedisCommand
 
+    // What is sent with it as one piece, or not at all: its answer is then the
+    // answers of all, in an array.
+    let followers: RedisCommand[]
+
     // What the caller waits on; closed once the caller waits no more.
     let answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>
 
     // How often it was sent.
     var sends: Int = 0
+
+    // How many commands it is, each with its answer.
+    var count: Int => 1 + followers.count
+
+    var byteCount: Int => followers.reduce(command.byteCount) { $0 + $1.byteCount }
+
+    fn encode(into buffer: inout ByteBuffer) {
+        command.encode(into: &buffer)
+        for one in followers {
+            one.encode(into: &buffer)
+        }
+    }
 }

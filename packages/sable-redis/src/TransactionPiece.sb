@@ -1,0 +1,36 @@
+module Redis
+
+// A transaction as it is sent, and its answers as they come: one for MULTI, one
+// for each command, and that of EXEC, which has what the commands gave.
+struct TransactionPiece {
+    // In one piece, of which nothing may be left out.
+    static fn commands(_ commands: RedisCommand[]) -> RedisCommand[] {
+        var all = [RedisCommand("MULTI")]
+        all.append(contentsOf: commands)
+        all.append(RedisCommand("EXEC"))
+        return all
+    }
+
+    // The answer to each of the commands; throws where none was run.
+    static fn outcomes(_ replies: RedisValue[], of commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        // The first that was refused, and not EXEC, which says no more than
+        // that one was.
+        let all = TransactionPiece.commands(commands)
+        for i in 0..<replies.count {
+            if replies[i].error != none {
+                _ = try RedisConnection.outcome(replies[i], of: all[i]).get()
+            }
+        }
+
+        let last = replies[replies.count - 1]
+        if last.isNull {
+            throw RedisConflictError()
+        }
+
+        guard let answers = last.elements, answers.count == commands.count else {
+            throw RedisAnswerError(command: "EXEC")
+        }
+
+        return answers.enumerated().map { RedisConnection.outcome($0.1, of: commands[$0.0]) }.toArray()
+    }
+}

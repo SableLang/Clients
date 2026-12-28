@@ -1,0 +1,46 @@
+module Redis
+
+// Requests on their way to being sent together, and where their answers go:
+// what a batch and a transaction are made of.
+struct RequestList {
+    var commands: RedisCommand[] = []
+    var takers: ((Outcome<RedisValue, any Error>) -> ())[] = []
+
+    mutating fn add<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T> {
+        let request = RedisRequest(command, read)
+        commands.append(command)
+        takers.append { request.answer = $0 }
+        return request
+    }
+
+    // Has them run, and gives each its answer; an error of the whole is that of
+    // each. Throws that, or else the first error among the answers.
+    async fn send(_ run: async (RedisCommand[]) throws -> Outcome<RedisValue, any Error>[]) throws {
+        if commands.isEmpty {
+            return
+        }
+
+        let outcomes: Outcome<RedisValue, any Error>[]
+        do {
+            outcomes = try await run(commands)
+        } catch {
+            for taker in takers {
+                taker(.Err(error))
+            }
+
+            throw error
+        }
+
+        var failure: (any Error)? = none
+        for i in 0..<takers.count {
+            takers[i](outcomes[i])
+            if failure == none {
+                failure = outcomes[i].error
+            }
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+}

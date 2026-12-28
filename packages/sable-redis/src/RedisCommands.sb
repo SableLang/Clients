@@ -15,11 +15,18 @@ public protocol RedisCommands: Sendable {
 
     /// The answers to the commands, sent together: each its own, or its error.
     async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[]
+
+    /// The answers to the commands, run as a transaction; throws where none was
+    /// run, as `RedisTransaction.send` says.
+    async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[]
 }
 
 extension RedisCommands {
     /// Commands to be sent together.
     public fn batch() -> RedisBatch => RedisBatch(self)
+
+    /// Commands to be run together, with no other's between.
+    public fn transaction() -> RedisTransaction => RedisTransaction(self)
 
     async fn run<T>(_ request: RedisRequest<T>) throws -> T => try request.decode(try await execute(request.command))
 }

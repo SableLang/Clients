@@ -54,7 +54,7 @@ union CommandUse {
         }
     }
 
-    static const transaction: String = "what other tasks send would come into the transaction"
+    static const transaction: String = "what other tasks send would come into it; transaction() and watch() are for this"
     static const noAnswer: String = "it is not answered as others are, and theirs would go astray"
     static const ofSettings: String = "the settings say it for all"
     static const ofOwnWrites: String = "it holds up the others, and is about what they wrote too"

@@ -1,0 +1,69 @@
+module Redis
+
+/// The connection `RedisConnection.watch` gives: what is read on it can be made
+/// a condition of its transaction.
+///
+/// It runs commands as the shared connection does. It is of use until the
+/// function it was given to returns, and fails with
+/// `RedisConnectionError.Closed` after.
+///
+/// ```sable
+/// fn take(_ redis: RedisConnection) async throws -> Bool {
+///     return try await redis.watch(["stock"]) { stock in
+///         guard let left = try await stock.get("stock", as: Int.self), left > 0 else {
+///             return false
+///         }
+///
+///         let transaction = stock.transaction()
+///         transaction.decr("stock")
+///         transaction.rpush("orders", ["one"])
+///         try await transaction.send()
+///         return true
+///     }
+/// }
+/// ```
+@immutable
+public final class RedisWatch: RedisCommands {
+    let keeper: ConnectionKeeper
+    let queue: CommandQueue
+
+    // Whether the server still watches: an EXEC it answered ends it, whatever
+    // came of it.
+    let isWatching: Atomic<Bool> = Atomic(true)
+    let hasTransaction: Atomic<Bool> = Atomic(false)
+    let isOver: Atomic<Bool> = Atomic(false)
+
+    init(_ keeper: ConnectionKeeper, _ queue: CommandQueue) {
+        self.keeper = keeper
+        self.queue = queue
+    }
+
+    public async fn execute(_ command: RedisCommand) throws -> RedisValue {
+        try check()
+        return try await keeper.execute(command, on: queue)
+    }
+
+    public async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        try check()
+        return try await keeper.execute(commands, on: queue)
+    }
+
+    /// Runs them if no watched key was changed, and throws `RedisConflictError`
+    /// if one was. There can be one transaction: the keys are not watched after.
+    public async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        try check()
+        precondition(!hasTransaction.exchange(true), "a watch has one transaction, as its keys are not watched after it")
+        let replies = try await keeper.executePiece(commands, on: queue)
+        if replies[0].error == none {
+            isWatching.store(false)
+        }
+
+        return try TransactionPiece.outcomes(replies, of: commands)
+    }
+
+    fn check() throws(RedisConnectionError) {
+        if isOver.load() {
+            throw .Closed
+        }
+    }
+}
