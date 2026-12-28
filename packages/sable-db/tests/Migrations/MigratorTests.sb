@@ -195,6 +195,17 @@ async fn newColumns(_ connection: Connection) throws {
     _ = try await migrator.undo(connection)
 }
 
+/// A clock that counts nanoseconds, as Linux's does and that of macOS does not.
+async fn fineClock(_ connection: Connection) throws {
+    var migrator = try Migrator([Migration("1", "fine", sql: "SELECT 1", undo: "SELECT 1")])
+    migrator.now = { UtcDateTime.unixEpoch.adding(.nanoseconds(1_500_000_123_456_789)) }
+    expect(try await migrator.migrate(connection) == ["1 fine"])
+    expect(try await migrator.status(connection)[0].appliedAt == UtcDateTime.unixEpoch.adding(.nanoseconds(1_500_000_123_456_000)))
+    let script = try migrator.script(for: connection.driverName)
+    expect(script.contains(".123456") && !script.contains(".123456789"))
+    expect(try await migrator.undo(connection) == ["1 fine"])
+}
+
 async fn failing(_ connection: Connection) throws {
     let good = Migration("1", "good", sql: "CREATE TABLE good (id INTEGER)", undo: "DROP TABLE good")
     let bad = Migration("2", "bad", sql: "CREATE TABLE half (id INTEGER);\n\nINSERT INTO nowhere VALUES (1);\nCREATE TABLE never (id INTEGER)")
@@ -271,6 +282,7 @@ async fn onSqlite() throws {
     let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
     try await thereAndBack(connection)
     try await newColumns(connection)
+    try await fineClock(connection)
     try await failing(connection)
     try await byCode(connection)
     expect(try await count(connection, "PRAGMA foreign_keys") == 1)
@@ -315,6 +327,7 @@ async fn onPostgres() throws {
     let connection = try await Connection.open(PostgresDriver(), try ConnectionString.parse(settings(server)))
     try await thereAndBack(connection)
     try await newColumns(connection)
+    try await fineClock(connection)
     try await failing(connection)
     try await byCode(connection)
     try await byScript(connection)

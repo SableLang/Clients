@@ -11,6 +11,7 @@ struct MigrationRun {
     let sql: any SqlDialect
     let table: String
     let timeout: Duration
+    let now: @Sendable () -> UtcDateTime
 
     init(_ migrator: Migrator, _ connection: Connection) throws(DataError) {
         self.connection = connection
@@ -22,6 +23,7 @@ struct MigrationRun {
         self.sql = sql
         table = migrator.table
         timeout = migrator.timeout
+        now = migrator.now
     }
 
     static fn title(_ migration: Migration) -> String => "\(migration.version) \(migration.name)"
@@ -78,9 +80,15 @@ struct MigrationRun {
         _ = try await connection.execute(
             statement(
                 "INSERT INTO \(SchemaText.quoted(table)) (version, name, checksum, place, applied_at, is_finished) VALUES (",
-                [.Text(migration.version), .Text(migration.name), checksum, .Int(place ?? next), .Timestamp(.now()), .Bool(isFinished)], ")"
+                [.Text(migration.version), .Text(migration.name), checksum, .Int(place ?? next), .Timestamp(Self.kept(now())), .Bool(isFinished)], ")"
             )
         )
+    }
+
+    // To the microsecond: a clock may count nanoseconds, as Linux's does, and
+    // PostgreSQL does not keep them.
+    static fn kept(_ moment: UtcDateTime) -> UtcDateTime {
+        return moment.adding(.nanoseconds(-(moment.nanosecond % 1000)))
     }
 
     async fn remove(_ version: String) throws -> Int {

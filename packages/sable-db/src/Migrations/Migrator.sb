@@ -30,6 +30,9 @@ public struct Migrator: Sendable {
     /// How long to wait for another process that migrates.
     public var timeout: Duration = .seconds(60)
 
+    /// What says when a migration was applied, kept to the microsecond.
+    public var now: @Sendable () -> UtcDateTime = { UtcDateTime.now() }
+
     /// An error where two have the same version.
     public init(_ migrations: Migration[]) throws(DataError) {
         var all = migrations
@@ -148,7 +151,7 @@ public struct Migrator: Sendable {
     /// The SQL that applies those after a version, or all, to a database of the
     /// kind: for one who is to read it or run it by hand. Nothing is asked, so
     /// it is of those and no others, also where some were applied.
-    public fn script(for driverName: String, after first: String? = none, now: UtcDateTime = .now()) throws(DataError) -> String {
+    public fn script(for driverName: String, after first: String? = none) throws(DataError) -> String {
         if let first {
             _ = try find(first)
         }
@@ -169,7 +172,7 @@ public struct Migrator: Sendable {
 
             text += "INSERT INTO \(SchemaText.quoted(table)) (version, name, checksum, place, applied_at, is_finished) "
             text += "SELECT '\(Self.escaped(migration.version))', '\(Self.escaped(name))', '\(migration.checksum ?? "")', coalesce(max(place), 0) + 1, "
-            text += "'\(now)', TRUE FROM \(SchemaText.quoted(table));\n"
+            text += "'\(MigrationRun.kept(now()))', TRUE FROM \(SchemaText.quoted(table));\n"
             text += migration.isInTransaction ? "\(dialect.scriptEnd)\n" : ""
         }
 
