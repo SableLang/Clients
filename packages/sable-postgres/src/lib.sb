@@ -15,9 +15,5 @@ module Postgres
 // two databases have the same ones, and SQL's casts and functions reach all
 // that a text does not.
 //
-// Waiting on Sable: the derived '==' of a private type in its own file
-// (#91), and a statement stopped when its task is cancelled between two rows
-// (#92).
-//
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

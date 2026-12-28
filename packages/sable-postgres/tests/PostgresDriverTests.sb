@@ -278,13 +278,13 @@ async fn cancellingAndLosing() throws {
     expect(try await source.query(Int.self, backend) == first)
 
     // Cancelled among the rows, in a transaction, which is rolled back in
-    // the cancelled task. Not more rows, as all are read if the cancel falls
-    // between two reads (#92, a workaround).
+    // the cancelled task. The statement is stopped wherever the cancel falls,
+    // as reading so many rows to their end would take minutes.
     let begun = Oneshot<Bool>()
     let reading = Task.spawn {
         do {
             try await source.transaction { transaction in
-                let rows = try await transaction.connection.query("SELECT generate_series(1, 3000000)")
+                let rows = try await transaction.connection.query("SELECT generate_series(1, 2000000000)")
                 _ = try await rows.next()
                 begun.send(true)
                 while (try await rows.next()) != none { }
