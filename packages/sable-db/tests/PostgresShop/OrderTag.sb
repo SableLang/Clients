@@ -13,11 +13,9 @@ public struct OrderTag {
     public var tagId: I32
 
     @belongsTo("orderId")
-    @expressionOnly("load it beside the row")
     public var order: Order => inQuery()
 
     @belongsTo("tagId")
-    @expressionOnly("load it beside the row")
     public var tag: Tag => inQuery()
 
     public init(

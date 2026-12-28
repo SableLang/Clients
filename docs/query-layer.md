@@ -126,11 +126,9 @@ struct Order {
     var isPaid: Bool
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     var lines: Many<Line> => inQuery()
 }
 ```
@@ -159,9 +157,10 @@ value has its columns only, and what was loaded with it is beside it in the
 result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
 `decodeGroups` give too. "Loading relationships" says how.
 
-**`order.customer` on a value is a compile error,** with the text that
-`@expressionOnly` has. A relationship without the attribute is an error too, as
-`inQuery()` may be used in no other.
+**What it costs.** `order.customer` on a value compiles, and traps with a
+message, until Sable lets `@belongsTo` say that it is for a query alone
+([#100](https://github.com/SableLang/Clients/issues/100)). What a `Many` has, such
+as `order.lines.count()`, is a compile error already.
 
 A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 `JOIN`. A relationship named twice in a query is joined once.

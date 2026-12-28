@@ -33,7 +33,6 @@ struct Part {
     var size: Size
 
     @belongsTo("boxId")
-    @expressionOnly("load it beside the row")
     var box: Box => inQuery()
 
     var isFirst: Bool => id == 1
@@ -46,7 +45,6 @@ struct Box {
     var id: Int
 
     @hasMany("boxId")
-    @expressionOnly("load it beside the row")
     var parts: Many<Part> => inQuery()
 }
 

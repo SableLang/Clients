@@ -229,7 +229,7 @@ fn namesAreFree() {
     expect(text.contains("@column(name: \"ID\")\n    public var id2: Int"))
     expect(text.contains("@column(name: \"region\")\n    public var regionValue: Int"))
     expect(text.contains("@column(name: \"x_y_z\")") && text.contains("@column(name: \"fullName\")") && !text.contains("@column(name: \"bin_id\")"))
-    expect(text.contains("@belongsTo(\"binId\")\n    @expressionOnly(\"load it beside the row\")\n    public var bin2: Bin => inQuery()"))
+    expect(text.contains("@belongsTo(\"binId\")\n    public var bin2: Bin => inQuery()"))
 }
 
 /// What no relationship can say stays a plain column.

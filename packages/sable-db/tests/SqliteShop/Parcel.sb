@@ -21,7 +21,6 @@ public struct Parcel {
     public var took: Duration?
 
     @belongsTo("linePlace", "lineOrder")
-    @expressionOnly("load it beside the row")
     public var orderLine: OrderLine? => inQuery()
 
     public init(

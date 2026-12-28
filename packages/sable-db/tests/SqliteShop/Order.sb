@@ -26,27 +26,21 @@ public struct Order {
     public var isPaid: Bool
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     public var customer: Customer? => inQuery()
 
     @belongsTo("payerId")
-    @expressionOnly("load it beside the row")
     public var payer: Customer => inQuery()
 
     @hasOne("orderId")
-    @expressionOnly("load it beside the row")
     public var invoice: Invoice? => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     public var orderLines: Many<OrderLine> => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     public var orderTags: Many<OrderTag> => inQuery()
 
     @hasMany(through: OrderTag.self, "orderId", "tagId")
-    @expressionOnly("load it beside the row")
     public var tags: Many<Tag> => inQuery()
 
     public init(

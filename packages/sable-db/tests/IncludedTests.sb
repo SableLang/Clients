@@ -32,11 +32,9 @@ struct Customer {
     var regionCode: String?
 
     @belongsTo("regionCode")
-    @expressionOnly("load it beside the row")
     var area: Region? => inQuery()
 
     @hasMany("customerId")
-    @expressionOnly("load it beside the row")
     var orders: Many<Order> => inQuery()
 }
 
@@ -50,19 +48,15 @@ struct Order {
     var total: Int
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 
     @hasOne("orderId")
-    @expressionOnly("load it beside the row")
     var invoice: Invoice? => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     var lines: Many<Line> => inQuery()
 
     @hasMany(through: OrderTag.self, "orderId", "tagId")
-    @expressionOnly("load it beside the row")
     var tags: Many<Tag> => inQuery()
 }
 
@@ -87,11 +81,9 @@ struct Line {
     var part: String
 
     @belongsTo("orderId")
-    @expressionOnly("load it beside the row")
     var order: Order => inQuery()
 
     @hasMany("orderId", "place")
-    @expressionOnly("load it beside the row")
     var parcels: Many<Parcel> => inQuery()
 }
 
@@ -105,7 +97,6 @@ struct Parcel {
     var place: Int
 
     @belongsTo("orderId", "place")
-    @expressionOnly("load it beside the row")
     var line: Line => inQuery()
 }
 

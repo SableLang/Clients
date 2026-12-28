@@ -12,11 +12,9 @@ public struct Category {
     public var parentId: I32?
 
     @belongsTo("parentId")
-    @expressionOnly("load it beside the row")
     public var parent: Category? => inQuery()
 
     @hasMany("parentId")
-    @expressionOnly("load it beside the row")
     public var categories: Many<Category> => inQuery()
 
     public init(

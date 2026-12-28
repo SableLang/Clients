@@ -29,7 +29,6 @@ struct Customer {
     var areaId: Int
 
     @belongsTo("areaId")
-    @expressionOnly("load it beside the row")
     var area: Area => inQuery()
 }
 
@@ -55,15 +54,12 @@ struct Order {
     var placedAt: UtcDateTime
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     var lines: Many<Line> => inQuery()
 
     @hasMany(through: OrderTag.self, "orderId", "tagId")
-    @expressionOnly("load it beside the row")
     var tags: Many<Tag> => inQuery()
 }
 
@@ -79,7 +75,6 @@ struct Line {
     var count: Int?
 
     @belongsTo("areaId")
-    @expressionOnly("load it beside the row")
     var area: Area => inQuery()
 }
 

@@ -18,7 +18,6 @@ public struct Customer {
     var home: Address?
 
     @hasMany("customerId")
-    @expressionOnly("load it beside the row")
     var orders: Many<Order> => inQuery()
 }
 
@@ -31,6 +30,5 @@ struct Order {
     var customerId: Int
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer => inQuery()
 }

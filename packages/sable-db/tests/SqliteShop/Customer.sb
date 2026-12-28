@@ -19,11 +19,9 @@ public struct Customer {
     public var credit: Decimal
 
     @hasMany("customerId")
-    @expressionOnly("load it beside the row")
     public var ordersOfCustomer: Many<Order> => inQuery()
 
     @hasMany("payerId")
-    @expressionOnly("load it beside the row")
     public var ordersOfPayer: Many<Order> => inQuery()
 
     public init(

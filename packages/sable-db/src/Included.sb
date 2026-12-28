@@ -19,7 +19,6 @@ import Sable.Serialize
 ///     var name: String
 ///
 ///     @hasMany("customerId")
-///     @expressionOnly("load it beside the row")
 ///     var orders: Many<Order> => inQuery()
 /// }
 ///
@@ -31,7 +30,6 @@ import Sable.Serialize
 ///     var customerId: Int
 ///
 ///     @belongsTo("customerId")
-///     @expressionOnly("load it beside the row")
 ///     var customer: Customer => inQuery()
 /// }
 ///

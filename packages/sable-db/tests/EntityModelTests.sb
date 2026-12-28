@@ -63,11 +63,9 @@ struct Customer {
     var office: Address?
 
     @hasMany("customerId")
-    @expressionOnly("load it beside the row")
     var orders: Many<Order> => inQuery()
 
     @hasOne("customerId")
-    @expressionOnly("load it beside the row")
     var profile: Profile? => inQuery()
 }
 
@@ -81,7 +79,6 @@ struct Profile {
     var about: String
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer => inQuery()
 }
 
@@ -114,19 +111,15 @@ struct Order {
     var isLarge: Bool => total > Decimal(100)
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 
     @belongsTo("parentId")
-    @expressionOnly("load it beside the row")
     var parent: Order? => inQuery()
 
     @hasMany(through: OrderTag.self, "orderId", "tagId")
-    @expressionOnly("load it beside the row")
     var tags: Many<Tag> => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     var parts: Many<Part> => inQuery()
 }
 
@@ -159,7 +152,6 @@ struct Part {
     var line: I16
 
     @hasMany("orderId", "partLine")
-    @expressionOnly("load it beside the row")
     var serials: Many<Serial> => inQuery()
 }
 
@@ -173,7 +165,6 @@ struct Serial {
     var partLine: I16
 
     @belongsTo("orderId", "partLine")
-    @expressionOnly("load it beside the row")
     var part: Part => inQuery()
 }
 

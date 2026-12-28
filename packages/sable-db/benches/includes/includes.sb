@@ -29,11 +29,9 @@ struct Order {
     var note: String
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: Customer => inQuery()
 
     @hasMany("orderId")
-    @expressionOnly("load it beside the row")
     var lines: Many<Line> => inQuery()
 }
 
@@ -47,7 +45,6 @@ struct Line {
     var part: String
 
     @belongsTo("orderId")
-    @expressionOnly("load it beside the row")
     var order: Order => inQuery()
 }
 

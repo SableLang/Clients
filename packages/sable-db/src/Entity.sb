@@ -26,8 +26,7 @@ import Sable.Serialize
 /// of its case.
 ///
 /// Its relationships are computed properties, which a query's closures use.
-/// They are no part of a value, and `@expressionOnly`, with a text of your own,
-/// makes their use elsewhere an error:
+/// They are no part of a value:
 ///
 /// - `@belongsTo("customerId")`: this struct's field has the other's key.
 /// - `@hasOne("orderId")` and `@hasMany("orderId")`: the other's field has
@@ -56,7 +55,6 @@ import Sable.Serialize
 ///     var customerId: Int?
 ///
 ///     @belongsTo("customerId")
-///     @expressionOnly("load it beside the row")
 ///     var customer: Customer? => inQuery()
 /// }
 ///

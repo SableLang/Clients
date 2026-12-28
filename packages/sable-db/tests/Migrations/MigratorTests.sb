@@ -39,7 +39,6 @@ struct SecondCustomer {
     var isActive: Bool
 
     @hasOne("customerId")
-    @expressionOnly("load it beside the row")
     var card: Card? => inQuery()
 }
 
@@ -52,7 +51,6 @@ struct Card {
     var customerId: Int
 
     @belongsTo("customerId")
-    @expressionOnly("load it beside the row")
     var customer: SecondCustomer => inQuery()
 }
 
@@ -70,7 +68,6 @@ struct Client {
     var cardId: UUID?
 
     @belongsTo("cardId")
-    @expressionOnly("load it beside the row")
     var card: LooseCard? => inQuery()
 }
 
