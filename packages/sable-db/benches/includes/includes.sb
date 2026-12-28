@@ -50,10 +50,10 @@ struct Line {
 
 const orders: Query<Order> = from(Order.self)
 
-const customersJoined: Included<Order, Customer> = orders.orderBy { $0.id }.include { $0.customer }
-const customersAfter: Included<Order, Customer> = orders.orderBy { $0.id }.include({ $0.customer }, by: .Query)
-const linesJoined: Included<Order, Line[]> = orders.orderBy { $0.id }.includeMany({ $0.lines }, by: .Join)
-const linesAfter: Included<Order, Line[]> = orders.orderBy { $0.id }.includeMany { $0.lines }
+const customersJoined: Included<Order, (Order, Customer)> = orders.orderBy { $0.id }.include { $0.customer }
+const customersAfter: Included<Order, (Order, Customer)> = orders.orderBy { $0.id }.include({ $0.customer }, by: .Query)
+const linesJoined: Included<Order, (Order, Line[])> = orders.orderBy { $0.id }.includeMany({ $0.lines }, by: .Join)
+const linesAfter: Included<Order, (Order, Line[])> = orders.orderBy { $0.id }.includeMany { $0.lines }
 
 async fn shop() throws -> Connection {
     let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))

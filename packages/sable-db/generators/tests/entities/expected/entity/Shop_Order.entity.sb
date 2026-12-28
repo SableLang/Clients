@@ -14,9 +14,7 @@ extension Order: Db.Entity {
         relations.append(Db.EntityRelation("customer", .BelongsTo, Customer.self, fields: ["customerId"], isOptional: false))
         return Db.EntityModel(table: "order", schema: none, columns: columns, relations: relations)
     }
-}
 
-extension Order: Db.EntityValues {
     public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
         var values: Sable.Data.DataValue[] = []
         values.append(Db.ColumnValue.of(self.id))

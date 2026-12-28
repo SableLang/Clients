@@ -14,9 +14,7 @@ extension Customer: Db.Entity {
         relations.append(Db.EntityRelation("orders", .HasMany, Order.self, fields: ["customerId"]))
         return Db.EntityModel(table: "customers", schema: "sales", columns: columns, relations: relations)
     }
-}
 
-extension Customer: Db.EntityValues {
     public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
         var values: Sable.Data.DataValue[] = []
         values.append(Db.ColumnValue.of(self.id))

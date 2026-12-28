@@ -3,8 +3,6 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// Writes collected, and done in one transaction: all of them, or none.
 ///
 /// It writes what it was told to, and nothing else: values that were read are
@@ -21,32 +19,32 @@ import Sable.Serialize
 /// import Sable.Data
 /// import Sable.Serialize
 ///
-/// @entity(table: "authors")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Author {
+/// struct Customer {
 ///     @key(.OnInsert)
 ///     var id: Int
 ///     var name: String
 /// }
 ///
-/// @entity(table: "poems")
+/// @entity(table: "orders")
 /// @derive(Serializable)
-/// struct Poem {
+/// struct Order {
 ///     @key(.OnInsert)
 ///     var id: Int
-///     var authorId: Int
-///     var title: String
+///     var customerId: Int
+///     var product: String
 ///
-///     @belongsTo("authorId")
-///     var author: Author => inQuery()
+///     @belongsTo("customerId")
+///     var customer: Customer => inQuery()
 /// }
 ///
-/// async fn save(_ source: DataSource) throws -> Poem {
+/// async fn save(_ source: DataSource) throws -> Order {
 ///     let work = UnitOfWork()
-///     let ada = work.insert(Author(id: 0, name: "Ada"))
-///     let poem = work.insert(Poem(id: 0, authorId: 0, title: "Numbers"), of: { $0.author }, ada)
+///     let ada = work.insert(Customer(id: 0, name: "Ada"))
+///     let order = work.insert(Order(id: 0, customerId: 0, product: "bolts"), of: { $0.customer }, ada)
 ///     try await work.commit(on: source)
-///     return poem.value
+///     return order.value
 /// }
 /// ```
 ///
@@ -61,7 +59,7 @@ public final class UnitOfWork {
     /// How many rows there are to write.
     public var count: Int => rows.count
 
-    fn add<T: EntityValues & Serializable>(_ kind: WriteKind, _ value: T, _ parents: (relation: EntityRelation, row: any PendingWrite)[] = []) -> PendingRow<T> {
+    fn add<T: Entity>(_ kind: WriteKind, _ value: T, _ parents: (relation: EntityRelation, row: any PendingWrite)[] = []) -> PendingRow<T> {
         let row = PendingRow(kind, value, parents)
         rows.append(row)
         return row
@@ -69,27 +67,27 @@ public final class UnitOfWork {
 
     /// A new row for the value.
     @discardable
-    public fn insert<T: EntityValues & Serializable>(_ value: T) -> PendingRow<T> => add(.Insert, value)
+    public fn insert<T: Entity>(_ value: T) -> PendingRow<T> => add(.Insert, value)
 
     /// A new row for the value, which belongs to the other row here: the fields
     /// of its relationship take that one's key.
     @discardable
-    public fn insert<T: EntityValues & Serializable, P: EntityValues & Serializable>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
+    public fn insert<T: Entity, P: Entity>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
         return add(.Insert, value, [(relation: parent.relation, row: row as any PendingWrite)])
     }
 
     /// The value's row with the value's fields, as `update` writes it.
     @discardable
-    public fn update<T: EntityValues & Serializable>(_ value: T) -> PendingRow<T> => add(.Update, value)
+    public fn update<T: Entity>(_ value: T) -> PendingRow<T> => add(.Update, value)
 
     /// As `update`, and the row belongs to the other row here from then on.
     @discardable
-    public fn update<T: EntityValues & Serializable, P: EntityValues & Serializable>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
+    public fn update<T: Entity, P: Entity>(_ value: T, of parent: ParentTerm<T, P>, _ row: PendingRow<P>) -> PendingRow<T> {
         return add(.Update, value, [(relation: parent.relation, row: row as any PendingWrite)])
     }
 
     /// The value's row deleted, as `delete` does it.
-    public fn delete<T: EntityValues & Serializable>(_ value: T) {
+    public fn delete<T: Entity>(_ value: T) {
         _ = add(.Delete, value)
     }
 

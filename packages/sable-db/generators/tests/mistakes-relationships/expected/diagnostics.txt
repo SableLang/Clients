@@ -1,17 +1,17 @@
-error S3232 model.sb:26:9: entity: @hasMany is of a 'Many<Order>'
-error S3232 model.sb:29:9: entity: there may be no 'Order' with this key, so 'notOptional' is a 'Order?'
-error S3232 model.sb:32:9: entity: 'many' is of many: @hasMany says so
-error S3232 model.sb:41:9: entity: @hasMany(through:) needs the fields that have this key, and then as many with that of 'Order'
-error S3232 model.sb:89:9: entity: a relationship is no part of the value: write 'stored' as a computed property, '=> inQuery()'
-error S3232 model.sb:65:9: entity: the key may be none, so 'notOptional' is a 'Customer?'
-error S3232 model.sb:68:9: entity: the key is always there, so 'optional' is a 'Customer'
-error S3232 model.sb:71:9: entity: 'Order' has no field 'missing'
-error S3232 model.sb:74:9: entity: @belongsTo needs the field that has the key: @belongsTo("…")
-error S3232 model.sb:77:9: entity: @belongsTo takes the names of the fields that have the key, as string literals
-error S3232 model.sb:86:9: entity: a relationship leads to an @entity, and 'Plain' is none
-error S3232 model.sb:20:9: entityChecks: 'Order' has no field 'customer'
-error S3232 model.sb:23:9: entityChecks: 'Order.name' is of type 'String', and the key 'Customer.id' of type 'Int'
-error S3232 model.sb:35:9: entityChecks: 'through:' is an @entity with both keys, and 'Plain' is none
-error S3232 model.sb:38:9: entityChecks: 'Between' has no field 'orderId'
-error S3232 model.sb:80:9: entityChecks: 'Order.name' is of type 'String', and the key 'Customer.id' of type 'Int'
-error S3232 model.sb:83:9: entityChecks: the key of 'Between' is 'customerId', 'number', and the fields named for it are 'otherId'
+error S3232 model.sb:23:9: entity: @hasMany is of a 'Many<Order>'
+error S3232 model.sb:26:9: entity: there may be no 'Order' with this key, so 'notOptional' is a 'Order?'
+error S3232 model.sb:29:9: entity: 'many' is of many: @hasMany says so
+error S3232 model.sb:38:9: entity: @hasMany(through:) needs the fields that have this key, and then as many with that of 'Order'
+error S3232 model.sb:86:9: entity: a relationship is no part of the value: write 'stored' as a computed property, '=> inQuery()'
+error S3232 model.sb:62:9: entity: the key may be none, so 'notOptional' is a 'Customer?'
+error S3232 model.sb:65:9: entity: the key is always there, so 'optional' is a 'Customer'
+error S3232 model.sb:68:9: entity: 'Order' has no field 'missing'
+error S3232 model.sb:71:9: entity: @belongsTo needs the field that has the key: @belongsTo("…")
+error S3232 model.sb:74:9: entity: @belongsTo takes the names of the fields that have the key, as string literals
+error S3232 model.sb:83:9: entity: a relationship leads to an @entity, and 'Plain' is none
+error S3232 model.sb:17:9: entityChecks: 'Order' has no field 'customer'
+error S3232 model.sb:20:9: entityChecks: 'Order.name' is of type 'String', and the key 'Customer.id' of type 'Int'
+error S3232 model.sb:32:9: entityChecks: 'through:' is an @entity with both keys, and 'Plain' is none
+error S3232 model.sb:35:9: entityChecks: 'Between' has no field 'orderId'
+error S3232 model.sb:77:9: entityChecks: 'Order.name' is of type 'String', and the key 'Customer.id' of type 'Int'
+error S3232 model.sb:80:9: entityChecks: the key of 'Between' is 'customerId', 'number', and the fields named for it are 'otherId'

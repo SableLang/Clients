@@ -13,19 +13,19 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "counters")
+/// @entity(table: "lines")
 /// @derive(Serializable)
-/// struct Counter {
+/// struct Line {
 ///     @key
 ///     var id: Int
 ///     var count: Int
 /// }
 ///
-/// let update = from(Counter.self).filter { $0.id == 5 }.set({ $0.count }, by: { $0.count + 1 })
+/// let update = from(Line.self).filter { $0.id == 5 }.set({ $0.count }, by: { $0.count + 1 })
 /// let sql = (try! update.statement(PostgresDialect())).sql
-/// assert(sql.hasPrefix("UPDATE \"counters\" AS \"t\" SET \"count\" = (\"t\".\"count\" + "))
+/// assert(sql.hasPrefix("UPDATE \"lines\" AS \"t\" SET \"count\" = (\"t\".\"count\" + "))
 /// ```
-public struct QueryUpdate<T: Entity & Serializable> {
+public struct QueryUpdate<T: Entity> {
     let plan: QueryPlan
     let changes: ColumnSetting[]
 

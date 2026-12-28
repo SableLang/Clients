@@ -1,10 +1,7 @@
 module Db
 
-// The example's types have names no other example has (#96, Rikarin/Sable#6508).
-
-// `Entity` does not refine Serializable, which what reads rows asks for beside
-// it: `sable check` fails on constants that use an entity's type where it does
-// (#93, Rikarin/Sable#6503).
+import Sable.Data
+import Sable.Serialize
 
 /// A struct that is a row of a table, a field for each column. `@entity`
 /// conforms a struct to it, and says at the field what it cannot be.
@@ -39,33 +36,38 @@ module Db
 ///
 /// ```sable
 /// import Db
+/// import Sable.Data
 /// import Sable.Serialize
 ///
-/// @entity(table: "payers")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Payer {
+/// struct Customer {
 ///     @key(.OnInsert)
 ///     var id: Int
 ///     var fullName: String
 /// }
 ///
-/// @entity(table: "invoices")
+/// @entity(table: "orders")
 /// @derive(Serializable)
-/// struct Invoice {
+/// struct Order {
 ///     @key(.OnInsert)
 ///     var id: Int
-///     var payerId: Int?
+///     var customerId: Int?
 ///
-///     @belongsTo("payerId")
-///     var payer: Payer? => inQuery()
+///     @belongsTo("customerId")
+///     var customer: Customer? => inQuery()
 /// }
 ///
-/// const model: EntityModel = Invoice.entityModel()
-/// assert(model.table == "invoices" && model.column("payerId")?.name == "payer_id")
-/// assert(model.relation("payer")?.isOptional == true)
+/// const model: EntityModel = Order.entityModel()
+/// assert(model.table == "orders" && model.column("customerId")?.name == "customer_id")
+/// assert(model.relation("customer")?.isOptional == true)
+/// assert((try! Order(id: 1, customerId: none).columnValues()) == [.Int(1), .Null])
 /// ```
-public protocol Entity {
+public protocol Entity: Serializable {
     /// Its table, columns and relationships, which can be asked for while
     /// compiling.
     static const fn entityModel() -> EntityModel
+
+    /// What each of its columns holds, in their order: what a write sends.
+    fn columnValues() throws(DataError) -> DataValue[]
 }

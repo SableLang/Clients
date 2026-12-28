@@ -16,9 +16,7 @@ extension Customer: Db.Entity {
         relations.append(Db.EntityRelation("throughWrong", .ManyToMany, Order.self, fields: ["customerId"], through: Between.self, throughFields: ["orderId"]))
         return Db.EntityModel(table: "customer", schema: none, columns: columns, relations: relations)
     }
-}
 
-extension Customer: Db.EntityValues {
     public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
         var values: Sable.Data.DataValue[] = []
         values.append(Db.ColumnValue.of(self.id))

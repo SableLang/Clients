@@ -2,8 +2,6 @@ module Db
 
 import Sable.Data
 
-// The example's types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// A struct that is several columns of the tables it is in, as an address is.
 /// `@embeddable` conforms a struct to it.
 ///
@@ -18,15 +16,15 @@ import Sable.Data
 ///     var postalCode: String?
 /// }
 ///
-/// @entity(table: "residents")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Resident {
+/// struct Customer {
 ///     @key
 ///     var id: Int
 ///     var address: Address
 /// }
 ///
-/// assert(Resident.entityModel().column("address.postalCode")?.name == "address_postal_code")
+/// assert(Customer.entityModel().column("address.postalCode")?.name == "address_postal_code")
 /// ```
 public protocol Embeddable {
     /// Its columns, named after its fields alone.

@@ -3,27 +3,25 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// A row in a `UnitOfWork`, and its value once that is committed.
 ///
 /// ```sable
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "notes")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Note {
+/// struct Customer {
 ///     @key(.OnInsert)
 ///     var id: Int
-///     var text: String
+///     var name: String
 /// }
 ///
 /// let work = UnitOfWork()
-/// let note = work.insert(Note(id: 0, text: "x"))
-/// assert(!note.isWritten && note.value.text == "x")
+/// let customer = work.insert(Customer(id: 0, name: "Ada"))
+/// assert(!customer.isWritten && customer.value.name == "Ada")
 /// ```
-public final class PendingRow<T: EntityValues & Serializable>: PendingWrite {
+public final class PendingRow<T: Entity>: PendingWrite {
     /// The value: as it was given, and as the row is after the commit.
     public private(set) var value: T
 

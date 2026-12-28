@@ -126,7 +126,7 @@ const tags: Query<Tag> = from(Tag.self)
 const parcels: Query<Parcel> = from(Parcel.self)
 
 /// A query of a fixed shape is a constant, with what it loads too.
-const full: Included2<Order, Customer?, (Line, Parcel[])[]> = orders
+const full: Included<Order, (Order, Customer?, (Line, Parcel[])[])> = orders
     .orderBy { $0.id }
     .include { $0.customer }
     .includeMany({ $0.lines }, lines.orderBy { $0.place }.includeMany({ $0.parcels }, parcels.orderBy { $0.id }))

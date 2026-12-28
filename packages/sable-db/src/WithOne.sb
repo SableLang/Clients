@@ -1,0 +1,11 @@
+module Db
+
+import Sable.Data
+
+// Reads a row and what is beside it.
+struct WithOne<T, A>: RowPart<(T, A)> {
+    let first: any RowPart<T>
+    let last: any RowPart<A>
+
+    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A) => (try first.read(view, place), try last.read(view, place))
+}

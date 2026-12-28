@@ -3,9 +3,6 @@ module Shop
 import Db
 import Sable.Serialize
 
-// Db's own is not resolved here (#95).
-struct Many<T> { }
-
 struct Plain {
     var id: Int
 }

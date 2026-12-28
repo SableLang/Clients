@@ -3,8 +3,6 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The example's types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// A query with its result chosen: rows read as `R`, to be run.
 ///
 /// One of a fixed shape can be a constant of the program:
@@ -19,16 +17,16 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "tickets")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Ticket {
+/// struct Customer {
 ///     @key
 ///     var id: Int
-///     var seat: String
+///     var name: String
 /// }
 ///
-/// const seats: Selection<String> = from(Ticket.self).select { $0.seat }.distinct().orderBy { $0 }
-/// assert(try! seats.statement(SqliteDialect()).sql == "SELECT DISTINCT \"t\".\"seat\" FROM \"tickets\" \"t\" ORDER BY 1")
+/// const names: Selection<String> = from(Customer.self).select { $0.name }.distinct().orderBy { $0 }
+/// assert(try! names.statement(SqliteDialect()).sql == "SELECT DISTINCT \"t\".\"name\" FROM \"customers\" \"t\" ORDER BY 1")
 /// ```
 public struct Selection<R: Serializable>: PlannedQuery {
     var plan: QueryPlan
@@ -90,6 +88,7 @@ public struct Selection<R: Serializable>: PlannedQuery {
 
     /// Whether the value is one of these, for another query's closure alone:
     /// `orders.filter { large.contains($0.id) }`. A none is in no query.
+    @expressionOnly("it is there in a query's closures alone")
     public fn contains(_ _value: R) -> Bool => inQuery()
 
     // ---- Running it ----------------------------------------------------------

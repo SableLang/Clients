@@ -9,18 +9,18 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "drafts")
+/// @entity(table: "orders")
 /// @derive(Serializable)
-/// struct Draft {
+/// struct Order {
 ///     @key
 ///     var id: Int
 ///     var isEmpty: Bool
 /// }
 ///
-/// let deletion = from(Draft.self).filter { $0.isEmpty }.delete()
-/// assert((try! deletion.statement(SqliteDialect())).sql == "DELETE FROM \"drafts\" AS \"t\" WHERE \"t\".\"is_empty\"")
+/// let deletion = from(Order.self).filter { $0.isEmpty }.delete()
+/// assert((try! deletion.statement(SqliteDialect())).sql == "DELETE FROM \"orders\" AS \"t\" WHERE \"t\".\"is_empty\"")
 /// ```
-public struct QueryDeletion<T: Entity & Serializable> {
+public struct QueryDeletion<T: Entity> {
     let plan: QueryPlan
 
     const init(_ plan: QueryPlan) {

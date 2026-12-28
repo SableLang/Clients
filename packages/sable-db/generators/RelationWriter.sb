@@ -50,10 +50,9 @@ struct RelationWriter {
         return fields
     }
 
-    /// Whether it is a `Many<…>`: of any module, as a generator's cases do not
-    /// resolve Db's own (#95, Rikarin/Sable#6506).
+    /// Whether it is a `Many<…>` of Db.
     static fn isMany(_ type: TypeRef) -> Bool {
-        return type.name == "Many" && type.arguments.count == 1
+        return type.name == "Many" && type.moduleName == "Db" && type.arguments.count == 1
     }
 
     /// What a property leads to: `Customer` of `Customer?` and `Many<Customer>`.

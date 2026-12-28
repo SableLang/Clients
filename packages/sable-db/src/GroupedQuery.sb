@@ -2,8 +2,6 @@ module Db
 
 import Sable.Serialize
 
-// The example's types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// The rows of a query in groups, from `Query.group`. Its closures are of a
 /// group: its key, and what is made of all its rows. A column that is neither
 /// cannot be written.
@@ -12,19 +10,19 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "visits")
+/// @entity(table: "lines")
 /// @derive(Serializable)
-/// struct Visit {
+/// struct Line {
 ///     @key
 ///     var id: Int
-///     var page: String
+///     var product: String
 /// }
 ///
-/// let popular = from(Visit.self).group(by: { $0.page }).filter { $0.count() > 100 }.select { $0.key }
+/// let popular = from(Line.self).group(by: { $0.product }).filter { $0.count() > 100 }.select { $0.key }
 /// let sql = try! popular.statement(PostgresDialect()).sql
-/// assert(sql == "SELECT \"t\".\"page\" FROM \"visits\" \"t\" GROUP BY \"t\".\"page\" HAVING (count(*) > $1)")
+/// assert(sql == "SELECT \"t\".\"product\" FROM \"lines\" \"t\" GROUP BY \"t\".\"product\" HAVING (count(*) > $1)")
 /// ```
-public struct GroupedQuery<K, T: Entity & Serializable> {
+public struct GroupedQuery<K, T: Entity> {
     let plan: QueryPlan
 
     const init(_ plan: QueryPlan) {

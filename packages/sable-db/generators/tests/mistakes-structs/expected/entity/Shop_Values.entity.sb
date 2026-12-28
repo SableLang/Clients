@@ -12,9 +12,7 @@ extension Values: Db.Entity {
         var relations: Db.EntityRelation[] = []
         return Db.EntityModel(table: "values", schema: none, columns: columns, relations: relations)
     }
-}
 
-extension Values: Db.EntityValues {
     public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
         var values: Sable.Data.DataValue[] = []
         values.append(Db.ColumnValue.of(self.id))

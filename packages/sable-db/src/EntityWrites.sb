@@ -3,8 +3,6 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// Rows of an entity to be written, all or none: what `insert`, `update`,
 /// `delete` and `upsert` give for several values.
 ///
@@ -12,17 +10,17 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "towns")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Town {
+/// struct Customer {
 ///     @key
 ///     var name: String
 /// }
 ///
-/// let statements = try! delete([Town(name: "Brno"), Town(name: "Olomouc")]).statements(SqliteDialect())
-/// assert(statements.count == 2 && statements[0].sql == "DELETE FROM \"towns\" WHERE \"name\" = ?1")
+/// let statements = try! delete([Customer(name: "Ada"), Customer(name: "Bob")]).statements(SqliteDialect())
+/// assert(statements.count == 2 && statements[0].sql == "DELETE FROM \"customers\" WHERE \"name\" = ?1")
 /// ```
-public struct EntityWrites<T: EntityValues & Serializable> {
+public struct EntityWrites<T: Entity> {
     let kind: WriteKind
     let values: T[]
 
@@ -61,16 +59,16 @@ public struct EntityWrites<T: EntityValues & Serializable> {
 }
 
 /// A new row for each value, as `insert` makes one.
-public fn insert<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Insert, values)
+public fn insert<T: Entity>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Insert, values)
 
 /// Each value's row with the value's fields.
-public fn update<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Update, values)
+public fn update<T: Entity>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Update, values)
 
 /// Each value's row deleted.
-public fn delete<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Delete, values)
+public fn delete<T: Entity>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Delete, values)
 
 /// A new row for each value, or the one there is of its key updated.
-public fn upsert<T: EntityValues & Serializable>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Upsert(T.entityModel().keyNames()), values)
+public fn upsert<T: Entity>(_ values: T[]) -> EntityWrites<T> => EntityWrites(.Upsert(T.entityModel().keyNames()), values)
 
 /// As `upsert`, with the rows found by other columns, unique together.
-public fn upsert<T: EntityValues & Serializable, V>(_ values: T[], by columns: ColumnNames<T, V>) -> EntityWrites<T> => EntityWrites(.Upsert(columns.names), values)
+public fn upsert<T: Entity, V>(_ values: T[], by columns: ColumnNames<T, V>) -> EntityWrites<T> => EntityWrites(.Upsert(columns.names), values)

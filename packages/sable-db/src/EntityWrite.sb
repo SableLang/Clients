@@ -3,8 +3,6 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The examples' types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// An entity's row to be written: what `insert`, `update`, `delete` and
 /// `upsert` give for one value. Nothing is written before it is run.
 ///
@@ -12,18 +10,18 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "books")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct Book {
+/// struct Customer {
 ///     @key(.OnInsert)
 ///     var id: Int
-///     var title: String
+///     var name: String
 /// }
 ///
-/// let statements = try! insert(Book(id: 0, title: "Emma")).statements(PostgresDialect())
-/// assert(statements[0].sql == "INSERT INTO \"books\" (\"title\") VALUES ($1) RETURNING \"id\"")
+/// let statements = try! insert(Customer(id: 0, name: "Ada")).statements(PostgresDialect())
+/// assert(statements[0].sql == "INSERT INTO \"customers\" (\"name\") VALUES ($1) RETURNING \"id\"")
 /// ```
-public struct EntityWrite<T: EntityValues & Serializable> {
+public struct EntityWrite<T: Entity> {
     let several: EntityWrites<T>
 
     init(_ kind: WriteKind, _ value: T) {
@@ -42,19 +40,19 @@ public struct EntityWrite<T: EntityValues & Serializable> {
 
 /// A new row for the value. What the database makes, such as a key marked
 /// `@key(.OnInsert)`, is not taken from it, and is in what running it gives.
-public fn insert<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Insert, value)
+public fn insert<T: Entity>(_ value: T) -> EntityWrite<T> => EntityWrite(.Insert, value)
 
 /// The value's row, found by its key, with the value's fields. Where it has a
 /// `@version`, only as it was read: the version is one more then.
-public fn update<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Update, value)
+public fn update<T: Entity>(_ value: T) -> EntityWrite<T> => EntityWrite(.Update, value)
 
 /// The value's row deleted, found as by `update`.
-public fn delete<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Delete, value)
+public fn delete<T: Entity>(_ value: T) -> EntityWrite<T> => EntityWrite(.Delete, value)
 
 /// A new row for the value, or, where there is one of the same key, that one
 /// updated, whatever its version.
-public fn upsert<T: EntityValues & Serializable>(_ value: T) -> EntityWrite<T> => EntityWrite(.Upsert(T.entityModel().keyNames()), value)
+public fn upsert<T: Entity>(_ value: T) -> EntityWrite<T> => EntityWrite(.Upsert(T.entityModel().keyNames()), value)
 
 /// As `upsert`, with the row found by other columns, which have to be unique
 /// together: `upsert(customer, by: { $0.email })`. It keeps its key.
-public fn upsert<T: EntityValues & Serializable, V>(_ value: T, by columns: ColumnNames<T, V>) -> EntityWrite<T> => EntityWrite(.Upsert(columns.names), value)
+public fn upsert<T: Entity, V>(_ value: T, by columns: ColumnNames<T, V>) -> EntityWrite<T> => EntityWrite(.Upsert(columns.names), value)

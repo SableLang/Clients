@@ -3,8 +3,6 @@ module Db
 import Sable.Data
 import Sable.Serialize
 
-// The example's types have names no other example has (#96, Rikarin/Sable#6508).
-
 /// The rows of two tables that belong together, from `Query.join` or
 /// `Query.leftJoin`: its closures have a parameter for each. `W` is `B`, or
 /// `B?` where there may be no second row.
@@ -13,19 +11,19 @@ import Sable.Serialize
 /// import Db
 /// import Sable.Serialize
 ///
-/// @entity(table: "cities")
+/// @entity(table: "customers")
 /// @derive(Serializable)
-/// struct City {
+/// struct Customer {
 ///     @key
 ///     var id: Int
 ///     var name: String
 /// }
 ///
-/// let same = from(City.self).join(City.self, on: { $0.name == $1.name }).filter { $0.id < $1.id }.count()
+/// let same = from(Customer.self).join(Customer.self, on: { $0.name == $1.name }).filter { $0.id < $1.id }.count()
 /// let sql = try! same.statement(PostgresDialect()).sql
-/// assert(sql.hasSuffix("JOIN \"cities\" \"u\" ON (\"t\".\"name\" = \"u\".\"name\") WHERE (\"t\".\"id\" < \"u\".\"id\")"))
+/// assert(sql.hasSuffix("JOIN \"customers\" \"u\" ON (\"t\".\"name\" = \"u\".\"name\") WHERE (\"t\".\"id\" < \"u\".\"id\")"))
 /// ```
-public struct JoinedQuery<A: Entity & Serializable, B: Entity & Serializable, W> {
+public struct JoinedQuery<A: Entity, B: Entity, W> {
     let plan: QueryPlan
 
     const init(_ plan: QueryPlan) {

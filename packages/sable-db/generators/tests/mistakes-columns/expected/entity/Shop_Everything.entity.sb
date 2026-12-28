@@ -24,9 +24,7 @@ extension Everything: Db.Entity {
         var relations: Db.EntityRelation[] = []
         return Db.EntityModel(table: "everything", schema: none, columns: columns, relations: relations)
     }
-}
 
-extension Everything: Db.EntityValues {
     public fn columnValues() throws(Sable.Data.DataError) -> Sable.Data.DataValue[] {
         var values: Sable.Data.DataValue[] = []
         values.append(Db.ColumnValue.of(self.id))

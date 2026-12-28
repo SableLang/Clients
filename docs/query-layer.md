@@ -62,20 +62,18 @@ memory, one row by its key and 1,000 rows:
 
 | | One row | 1,000 rows |
 |---|---|---|
-| `Sable.Data`, the SQL given | 2.4 µs | 510 µs |
-| this query layer | 3.3 µs | 385 µs |
+| `Sable.Data`, the SQL given | 2.1 µs | 380 µs |
+| this query layer | 3.0 µs | 361 µs |
 | ADO.NET (`Microsoft.Data.Sqlite`), the SQL given | 2.9 µs | 390 µs |
 | EF Core 11.0.1, a compiled query, not tracked | 5.5 µs | 530 µs |
 
 One row is for the most part the way to SQLite and back, so `sable-sqlite`
 runs a query that was quick the last time where it is asked for, and not on
-another thread. Making the text is 0.8 µs of this layer's 3.3 µs. Of 1,000 rows,
-this layer decodes with a decoder that knows its columns' order; what is left
-is largely what `Sable.Data` does for each row
-([Rikarin/Sable#6513](https://github.com/Rikarin/Sable/issues/6513)).
+another thread. Making the text is 0.7 µs of this layer's 3.0 µs. Of 1,000 rows,
+this layer decodes with a decoder that knows its columns' order.
 
 These are medians on an Apple silicon Mac busy with other work, of runs that
-alternated. This layer and ADO.NET are level for 1,000 rows: the difference is
+alternated; Sable's were measured again with 0.28.0, and .NET's were not. This layer and ADO.NET are level for 1,000 rows: the difference is
 less than that between two runs.
 Sable's are `sable bench -p sable-db --counters`; EF Core's program is in
 [#33](https://github.com/SableLang/Clients/issues/33).
@@ -160,8 +158,9 @@ result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
 `decodeGroups` give too. "Loading relationships" says how.
 
 **What it costs.** `order.customer` on a value compiles, and traps with a
-message, as Sable has no way to say that a member is for expressions alone
-(Rikarin/Sable#6507).
+message. `@expressionOnly("load it beside the order")` on the property makes
+that an error while compiling. What a `Many` has, such as `order.lines.count()`,
+is one always.
 
 A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 `JOIN`. A relationship named twice in a query is joined once.
@@ -242,16 +241,17 @@ the database, which is how a program comes to ask once for each row.
 
 | | This layer | ADO.NET, the SQL given | EF Core, compiled |
 |---|---|---|---|
-| one order, its customer and lines | 10.3 µs | 8.9 µs | 20 µs |
-| all, with the customers joined | 0.48 ms | 0.53 ms | 1.2 ms |
+| one order, its customer and lines | 10.4 µs | 8.9 µs | 20 µs |
+| all, with the customers joined | 0.47 ms | 0.53 ms | 1.2 ms |
 | all, with the lines by a query (the default) | 2.3 ms | 5.2 ms | 5.1 ms |
-| all, with the lines joined | 2.3 ms | 2.0 ms | 6.7 ms |
+| all, with the lines joined | 2.2 ms | 2.0 ms | 6.7 ms |
 
 Two are behind SQL and reading written by hand for ADO.NET: its join reads an
 order's columns once where they are sent three times, and a statement for few
-rows is as long in `Sable.Data` as in the database (Rikarin/Sable#6513). These
+rows is as long in `Sable.Data` as in the database. These
 are `sable bench -p sable-db IncludesBench`, and the program in
-[#34](https://github.com/SableLang/Clients/issues/34), in runs that alternated.
+[#34](https://github.com/SableLang/Clients/issues/34), in runs that alternated;
+Sable's were measured again with 0.28.0, and .NET's were not.
 
 ## Writing
 
@@ -520,10 +520,6 @@ second set of names for the columns.
 
 ## Gaps in Sable
 
-- Rikarin/Sable#6503: a constant that uses an entity's type fails `sable check`
-  where `Entity` refines `Serializable`. Worked around
-  ([#93](https://github.com/SableLang/Clients/issues/93)).
-- Rikarin/Sable#6507: a member for expressions alone, as above.
-- Rikarin/Sable#6506: a generator's cases do not resolve the types of its own
-  library. Worked around
-  ([#95](https://github.com/SableLang/Clients/issues/95)).
+- Rikarin/Sable#6550: a constant query that holds a closure is built when it
+  runs. Worked around with values of a protocol
+  ([#99](https://github.com/SableLang/Clients/issues/99)).
