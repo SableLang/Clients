@@ -53,21 +53,22 @@ async fn aRealServerIsGoneThroughWhole() throws {
 
     expect(scores.count == 1000 && scores["m7"] == 7)
 
-    // As texts, of a pattern; and of nothing.
-    var texts = 0
+    // As texts, of a pattern, each counted once, as a server may give one more
+    // often while its table grows; and of nothing.
+    var texts: [String: Bool] = [:]
     for try await field in redis.hscan("hash", matching: "f99*") {
-        texts += field.value.hasPrefix("99") ? 1 : 0
+        texts["field \(field.name)"] = field.value.hasPrefix("99")
     }
 
     for try await member in redis.sscan("set", matching: "99*") {
-        texts += member.hasPrefix("99") ? 1 : 0
+        texts["member \(member)"] = member.hasPrefix("99")
     }
 
     for try await one in redis.zscan("sorted", matching: "m99*") {
-        texts += one.score >= 99 ? 1 : 0
+        texts["scored \(one.member)"] = one.score >= 99
     }
 
-    expect(texts == 33)
+    expect(texts.count == 33 && texts.values.allSatisfy { $0 })
     var iterator = redis.sscan("none").makeAsyncIterator()
     expect((try await iterator.next()) == none && (try await iterator.next()) == none)
 }
