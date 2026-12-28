@@ -30,7 +30,14 @@ module Redis
 // `RedisWatch`, on one of the connections beside it. A `RedisScript` is run by
 // its hash.
 //
-// Planned in #43 to #45 and #47: messages, clusters and the rest. The
+// Messages are here (#43). `RedisConnection.subscribe` gives a
+// `RedisSubscription`, whose events wait in a `SubscriptionMailbox`. The
+// `SubscriptionHub` has who is subscribed to what, and asks the server once for
+// each channel, again after a lost connection. `RedisLink` tells its frames
+// (`SubscriptionFrame`) from answers. Client-side caching, whose frames are
+// pushes too, is not here yet.
+//
+// Planned in #44, #45 and #47: clusters, Sentinel and benchmarks. The
 // DistributedCache for Sable.Caching (#46) does not belong
 // here: it is a package of its own, so that this one does not need
 // Sable.Caching. StackExchange.Redis is the .NET counterpart.

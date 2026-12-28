@@ -1,0 +1,222 @@
+module Redis
+
+import Sable.Concurrency
+
+// Who in the program is subscribed to what. The server is subscribed once for
+// each topic, by the first, and no more once the last lets go.
+//
+// The commands go into the queue of the connection the messages come on, under
+// this one's lock, so that they are sent in the order things changed here.
+@immutable
+final class SubscriptionHub {
+    let state: Mutex<HubState>
+
+    init(_ queue: CommandQueue) {
+        state = Mutex(HubState { queue: queue })
+    }
+
+    var isActive: Bool => state.withLock { !$0.topics.isEmpty }
+
+    // Whether the messages come on the connection of this queue.
+    fn uses(_ queue: CommandQueue) -> Bool => state.withLock { $0.queue === queue }
+
+    // ---- The subscribers' side -----------------------------------------------
+
+    // Returns once the server has it subscribed to all.
+    async fn add(_ mailbox: SubscriptionMailbox) throws {
+        var answers: Oneshot<Outcome<RedisValue, RedisConnectionError>>[] = []
+        do {
+            try state.withLock { (state: inout HubState) throws in
+                for topic in mailbox.topics {
+                    var entry = state.topics[topic] ?? TopicEntry()
+                    entry.subscribers.append(TopicSubscriber { mailbox: mailbox })
+                    state.topics[topic] = entry
+
+                    // One not confirmed yet is asked for again, so that this
+                    // caller has an answer of its own to wait for.
+                    if !entry.isConfirmed {
+                        let answer = Oneshot<Outcome<RedisValue, RedisConnectionError>>()
+                        entry.lastId = try state.queue.add(topic.subscribe, [], answer, topic: topic)
+                        state.topics[topic] = entry
+                        answers.append(answer)
+                    }
+                }
+            }
+
+            for i in 0..<answers.count {
+                guard let outcome = await answers[i].receive() else {
+                    throw CancellationError()
+                }
+
+                if let error = (try outcome.get()).error {
+                    throw error
+                }
+            }
+        } catch {
+            // So that none is sent again after the one that ends it was lost.
+            for answer in answers {
+                answer.close()
+            }
+
+            remove(mailbox)
+            throw error
+        }
+    }
+
+    fn remove(_ mailbox: SubscriptionMailbox) {
+        mailbox.abandon()
+        state.withLock { (state: inout HubState) in SubscriptionHub.remove(mailbox, &state) }
+    }
+
+    static fn remove(_ mailbox: SubscriptionMailbox, _ state: inout HubState) {
+        for topic in mailbox.topics {
+            guard var entry = state.topics[topic] else {
+                continue
+            }
+
+            entry.subscribers = entry.subscribers.filter { $0.mailbox !== mailbox }
+            state.topics[topic] = entry.subscribers.isEmpty ? none : entry
+            if entry.subscribers.isEmpty {
+                // Nobody waits for it, and without a connection there is
+                // nothing to end.
+                _ = try? state.queue.add(topic.unsubscribe, [], Oneshot(), topic: topic)
+            }
+        }
+    }
+
+    // ---- The connection's side -----------------------------------------------
+
+    fn deliver(_ topic: SubscriptionTopic, _ message: RedisMessage) {
+        let subscribers = state.withLock { $0.topics[topic]?.subscribers ?? [] }
+        for one in subscribers {
+            one.mailbox.put(message)
+        }
+    }
+
+    // What the server said to a command of a topic: a confirmation, or an error.
+    fn answered(_ topic: SubscriptionTopic, _ id: Int, _ error: RedisError?) {
+        state.withLock { (state: inout HubState) in
+            // Another command about it may be on its way.
+            guard var entry = state.topics[topic], entry.lastId == id else {
+                return
+            }
+
+            if let error {
+                for one in entry.subscribers {
+                    one.mailbox.end(error)
+                    SubscriptionHub.remove(one.mailbox, &state)
+                }
+
+                return
+            }
+
+            entry.isConfirmed = true
+            for i in 0..<entry.subscribers.count {
+                if entry.subscribers[i].isMissing {
+                    entry.subscribers[i].isMissing = false
+                    entry.subscribers[i].mailbox.miss()
+                }
+            }
+
+            state.topics[topic] = entry
+        }
+    }
+
+    // The server ended it by itself.
+    fn withdrawn(_ topic: SubscriptionTopic) {
+        state.withLock { (state: inout HubState) in
+            guard let entry = state.topics[topic], entry.isConfirmed else {
+                return
+            }
+
+            state.lose(topic)
+            state.ask(topic)
+        }
+    }
+
+    // The connection is lost, and what the server knew with it.
+    fn lost() {
+        state.withLock { (state: inout HubState) in
+            for topic in state.topics.keys.toArray() {
+                state.lose(topic)
+            }
+        }
+    }
+
+    // There is another, on which all is asked for again.
+    fn resume() {
+        state.withLock { (state: inout HubState) in
+            for (topic, entry) in state.topics {
+                if !state.queue.hasUnsent(entry.lastId) {
+                    state.ask(topic)
+                }
+            }
+        }
+    }
+
+    // The messages are to come on another connection.
+    fn move(to queue: CommandQueue) {
+        lost()
+        state.withLock { $0.queue = queue }
+    }
+
+    fn close() {
+        let all = state.withLock { (state: inout HubState) in
+            let all = state.topics
+            state.topics = [:]
+            return all
+        }
+
+        for (_, entry) in all {
+            for one in entry.subscribers {
+                one.mailbox.end(none)
+            }
+        }
+    }
+}
+
+private struct TopicSubscriber {
+    let mailbox: SubscriptionMailbox
+
+    // Whether it had the topic when the connection was lost.
+    var isMissing: Bool = false
+}
+
+private struct TopicEntry {
+    var subscribers: TopicSubscriber[] = []
+
+    // Whether the server has it subscribed, and nothing about it is on its way.
+    var isConfirmed: Bool = false
+
+    // The last command about it.
+    var lastId: Int = 0
+}
+
+private struct HubState {
+    var queue: CommandQueue
+    var topics: [SubscriptionTopic: TopicEntry] = [:]
+
+    mutating fn lose(_ topic: SubscriptionTopic) {
+        guard var entry = topics[topic], entry.isConfirmed else {
+            return
+        }
+
+        entry.isConfirmed = false
+        for i in 0..<entry.subscribers.count {
+            entry.subscribers[i].isMissing = true
+        }
+
+        topics[topic] = entry
+    }
+
+    // Nobody waits for the answer: 'answered' has it.
+    mutating fn ask(_ topic: SubscriptionTopic) {
+        var command = topic.subscribe
+
+        // After another loss it is asked for anew.
+        command.isRepeatable = false
+        if let id = try? queue.add(command, [], Oneshot(), topic: topic) {
+            topics[topic]?.lastId = id
+        }
+    }
+}

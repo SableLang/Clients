@@ -1,0 +1,50 @@
+module Redis
+
+// Publishing, and who is subscribed. Subscribing is `RedisConnection.subscribe`,
+// as it is no command with an answer.
+extension RedisRequests {
+    /// Sends the message to who is subscribed to the channel now: how many
+    /// connections of this server that is.
+    @discardable
+    public fn publish<A: RedisArgument>(_ channel: String, _ message: A) -> RedisRequest<Int> {
+        return request(RedisCommand("PUBLISH", channel).with(message)) { try Answer.integer($0) }
+    }
+
+    /// As `publish`, to a sharded channel, which in a cluster stays on the
+    /// servers of its slot.
+    @discardable
+    public fn spublish<A: RedisArgument>(_ channel: String, _ message: A) -> RedisRequest<Int> {
+        return request(RedisCommand("SPUBLISH", channel).with(message)) { try Answer.integer($0) }
+    }
+
+    /// The channels somebody is subscribed to by name, those of the pattern
+    /// where there is one.
+    @discardable
+    public fn pubsubChannels(matching pattern: String = "*") -> RedisRequest<String[]> {
+        return reading(RedisCommand("PUBSUB", "CHANNELS", pattern)) { try Answer.all($0) }
+    }
+
+    /// How many patterns are subscribed to.
+    @discardable
+    public fn pubsubNumpat() -> RedisRequest<Int> {
+        return reading(RedisCommand("PUBSUB", "NUMPAT")) { try Answer.integer($0) }
+    }
+
+    /// How many connections are subscribed to each of the channels by name.
+    @discardable
+    public fn pubsubNumsub(_ channels: String[]) -> RedisRequest<[String: Int]> {
+        return reading(RedisCommand("PUBSUB", "NUMSUB").with(all: channels)) { try Answer.dictionary($0) }
+    }
+
+    /// As `pubsubChannels`, of the sharded ones.
+    @discardable
+    public fn pubsubShardChannels(matching pattern: String = "*") -> RedisRequest<String[]> {
+        return reading(RedisCommand("PUBSUB", "SHARDCHANNELS", pattern)) { try Answer.all($0) }
+    }
+
+    /// As `pubsubNumsub`, of the sharded ones.
+    @discardable
+    public fn pubsubShardNumsub(_ channels: String[]) -> RedisRequest<[String: Int]> {
+        return reading(RedisCommand("PUBSUB", "SHARDNUMSUB").with(all: channels)) { try Answer.dictionary($0) }
+    }
+}

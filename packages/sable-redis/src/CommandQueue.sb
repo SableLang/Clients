@@ -95,7 +95,7 @@ final class CommandQueue {
             let first = state.lastId + 1
             for i in 0..<commands.count {
                 state.lastId += 1
-                state.held.append(WaitingCommand { id: state.lastId, command: commands[i], followers: [], answer: answers[i] })
+                state.held.append(WaitingCommand { id: state.lastId, command: commands[i], followers: [], topic: none, answer: answers[i] })
             }
 
             self.admit(&state)
@@ -110,15 +110,17 @@ final class CommandQueue {
         return first
     }
 
-    fn add(_ command: RedisCommand, _ followers: RedisCommand[], _ answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>) throws(RedisConnectionError) -> Int {
+    // One about a subscription is taken also where there is no room and others
+    // fail: there is no other way to let go of it.
+    fn add(_ command: RedisCommand, _ followers: RedisCommand[], _ answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>, topic: SubscriptionTopic? = none) throws(RedisConnectionError) -> Int {
         let (id, failure) = state.withLock { (state: inout CommandQueueState) -> (Int, RedisConnectionError?) in
             if let failure = state.failure {
                 return (0, failure)
             }
 
-            let waiting = WaitingCommand { id: state.lastId + 1, command: command, followers: followers, answer: answer }
+            let waiting = WaitingCommand { id: state.lastId + 1, command: command, followers: followers, topic: topic, answer: answer }
             let hasRoom = state.held.isEmpty && self.hasRoom(state, waiting)
-            if !hasRoom && self.whenFull == .Fail {
+            if !hasRoom && topic == none && self.whenFull == .Fail {
                 return (0, .TooManyWaiting(maximum: self.maximumCount))
             }
 
@@ -213,9 +215,9 @@ final class CommandQueue {
         }
     }
 
-    // The answer to the first of those sent, or one of its answers: false where
-    // there is none.
-    fn answer(_ value: RedisValue) -> Bool {
+    // The answer to the first of those sent, or one of its answers: whether there
+    // is one, and the command, once it has all of them.
+    fn answer(_ value: RedisValue) -> (Bool, WaitingCommand?) {
         let (isOwed, done, whole, hasNew) = state.withLock { (state: inout CommandQueueState) -> (Bool, WaitingCommand?, RedisValue, Bool) in
             guard let first = state.sent.first else {
                 return (false, none, value, false)
@@ -244,7 +246,23 @@ final class CommandQueue {
             work.wakeAll()
         }
 
-        return isOwed
+        return (isOwed, done)
+    }
+
+    // Whether the server owes the answer to a command about the topic now, and to
+    // subscribe to it or not.
+    fn owes(_ topic: SubscriptionTopic, isSubscribed: Bool) -> Bool {
+        return state.withLock { (state: inout CommandQueueState) in
+            guard let first = state.sent.first else {
+                return false
+            }
+
+            return first.topic == topic && first.command.name == (isSubscribed ? topic.subscribe : topic.unsubscribe).name
+        }
+    }
+
+    fn hasUnsent(_ id: Int) -> Bool {
+        return state.withLock { CommandQueue.index(of: id, $0.unsent) != none || CommandQueue.index(of: id, $0.held) != none }
     }
 
     // Which command the server owes an answer now: none for one that blocks, as
@@ -284,6 +302,39 @@ final class CommandQueue {
 
         for one in failed.reversed() {
             one.answer.send(.Err(.Lost(why: why)))
+        }
+    }
+
+    // Those about subscriptions that are not sent yet: they are not to be sent
+    // here any more.
+    fn failSubscriptions() {
+        let failed = state.withLock { (state: inout CommandQueueState) in
+            var failed: WaitingCommand[] = []
+            for _ in 0..<state.unsent.count {
+                let one = state.unsent.removeFirst()!
+                if one.topic == none {
+                    state.unsent.append(one)
+                } else {
+                    state.leave(one)
+                    failed.append(one)
+                }
+            }
+
+            for _ in 0..<state.held.count {
+                let one = state.held.removeFirst()!
+                if one.topic == none {
+                    state.held.append(one)
+                } else {
+                    failed.append(one)
+                }
+            }
+
+            self.admit(&state)
+            return failed
+        }
+
+        for one in failed {
+            one.answer.send(.Err(.Lost(why: "the server has no RESP3 any more")))
         }
     }
 

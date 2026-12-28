@@ -1,0 +1,21 @@
+module Redis
+
+/// Takes the events of a `RedisSubscription`.
+///
+/// ```sable
+/// fn next(_ news: RedisSubscription) async throws -> RedisEvent? {
+///     var events = news.makeAsyncIterator()
+///     return try await events.next()
+/// }
+/// ```
+public struct RedisSubscriptionIterator: AsyncIterator {
+    let subscription: RedisSubscription
+
+    init(_ subscription: RedisSubscription) {
+        self.subscription = subscription
+    }
+
+    /// The next event, waited for; none at the end, or where the task is
+    /// cancelled.
+    public mutating async fn next() throws -> RedisEvent? => try await subscription.mailbox.next()
+}

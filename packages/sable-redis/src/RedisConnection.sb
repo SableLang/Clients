@@ -110,6 +110,40 @@ public final class RedisConnection: RedisCommands {
         return try await keeper.watch(keys, attempts: attempts, body)
     }
 
+    /// What is published to the channels from now on: the server has them
+    /// subscribed as this returns.
+    ///
+    /// The messages come on this connection, beside its answers. A server
+    /// without RESP3 sends them on another one, which is made for them.
+    ///
+    /// Expired keys and other changes are messages too, where the server is set
+    /// to tell of them: `psubscribe(["__keyevent@0__:expired"])`.
+    public async fn subscribe(_ channels: String[]) throws -> RedisSubscription => try await subscribe(.Channel, channels)
+
+    /// What is published to the channels of the patterns, such as `news.*`.
+    public async fn psubscribe(_ patterns: String[]) throws -> RedisSubscription => try await subscribe(.Pattern, patterns)
+
+    /// What is published to sharded channels, by `spublish`, from Redis 7.0 on.
+    public async fn ssubscribe(_ channels: String[]) throws -> RedisSubscription => try await subscribe(.Sharded, channels)
+
+    async fn subscribe(_ kind: SubscriptionKind, _ names: String[]) throws -> RedisSubscription {
+        precondition(!names.isEmpty, "a subscription has a channel")
+        var topics: SubscriptionTopic[] = []
+        for name in names {
+            let topic = SubscriptionTopic { kind: kind, name: name }
+            if !topics.contains(topic) {
+                topics.append(topic)
+            }
+        }
+
+        do {
+            return RedisSubscription(self, try await keeper.subscribe(topics))
+        } catch let error as RedisError {
+            _ = try Self.outcome(.Error(error), of: topics[0].subscribe).get()
+            throw error
+        }
+    }
+
     static fn outcome(_ value: RedisValue, of command: RedisCommand) -> Outcome<RedisValue, any Error> {
         guard let error = value.error else {
             return .Ok(value)

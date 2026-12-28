@@ -1,0 +1,30 @@
+module Redis
+
+/// What was published to a channel.
+///
+/// ```sable
+/// fn orders(_ redis: RedisConnection) async throws -> Int {
+///     var total = 0
+///     for try await event in try await redis.subscribe(["orders"]) {
+///         if case .Message(let message) = event {
+///             total += message.value(as: Int.self) ?? 0
+///         }
+///     }
+///
+///     return total
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct RedisMessage: Sendable {
+    public let channel: String
+
+    /// The pattern it was subscribed to by; none for a channel by its name.
+    public let pattern: String?
+    public let payload: U8[]
+
+    /// The payload as a text; none where it is not UTF-8.
+    public var text: String? => value(as: String.self)
+
+    /// The payload as the type; none where it is not of it.
+    public fn value<V: RedisReadable>(as type: V.Type) -> V? => V.read(.Bulk(payload[0...]))
+}

@@ -67,6 +67,12 @@ public struct RedisSettings: Sendable, Debug {
     public var maximumWaitingByteCount: Int = 64 << 20
     public var whenFull: FullQueuePolicy = .Wait
 
+    /// How many messages may wait in a subscription to be taken, and how many
+    /// bytes they may have. With one more the oldest is lost, of which
+    /// `RedisEvent.Missed` tells.
+    public var maximumWaitingMessages: Int = 10_000
+    public var maximumWaitingMessageByteCount: Int = 64 << 20
+
     /// How many connections there may be beside the shared one, for commands
     /// that block theirs. One more waits.
     public var maximumBlockingConnections: Int = 100

@@ -1,0 +1,394 @@
+module RedisSubscriptionTests
+
+import ClientTesting
+import Redis
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+// ---- A real server ---------------------------------------------------------------
+
+async fn start() throws -> (TestServer, RedisConnection, RedisConnection) {
+    let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+        let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(address.port)))
+        return (try await redis.execute(RedisCommand("PING"))).text == "PONG"
+    }
+
+    let settings = RedisSettings(host: "127.0.0.1", port: Int(server.address.port))
+    return (server, try await .connect(settings), try await .connect(settings))
+}
+
+/// The next so many events: the texts of messages, and "missed".
+async fn take(_ count: Int, _ subscription: RedisSubscription) throws -> String[] {
+    var events = subscription.makeAsyncIterator()
+    var all: String[] = []
+    while all.count < count {
+        guard let event = try await events.next() else {
+            return all
+        }
+
+        match event {
+            case .Message(let message) => all.append(message.text ?? "?")
+            case .Missed               => all.append("missed")
+        }
+    }
+
+    return all
+}
+
+@test
+async fn messagesArriveWhileCommandsRun() throws {
+    let (_server, redis, other) = try await start()
+    let news = try await redis.subscribe(["news", "news"])
+
+    // On one connection: 1,000 messages between the answers to 1,000 commands.
+    let publishing = Task.spawn {
+        for i in 0..<1000 {
+            try? await other.publish("news", i)
+        }
+    }
+
+    let commands = Task.spawn {
+        var right = 0
+        for i in 0..<1000 {
+            right += (try? await redis.incr("n")) == i + 1 ? 1 : 0
+        }
+
+        return right
+    }
+
+    expect((try await take(1000, news)) == (0..<1000).map { "\($0)" }.toArray())
+    expect(await commands.value == 1000)
+    await publishing.value
+    let clients = (try await other.execute(RedisCommand("CLIENT", "LIST"))).text ?? ""
+    expect(clients.lines().filter { !$0.toString().isEmpty }.count == 2, clients)
+}
+
+@test
+async fn channelsPatternsAndShards() throws {
+    let (_server, redis, other) = try await start()
+    let both = try await redis.subscribe(["a", "b"])
+    let pattern = try await redis.psubscribe(["a*", "x*"])
+    let sharded = try await redis.ssubscribe(["a"])
+    expect((try await other.pubsubNumsub(["a", "none"])) == ["a": 1, "none": 0] && (try await other.pubsubNumpat()) == 2)
+    expect((try await other.pubsubChannels()).sorted() == ["a", "b"] && (try await other.pubsubChannels(matching: "b*")) == ["b"])
+    expect((try await other.pubsubShardChannels()) == ["a"] && (try await other.pubsubShardNumsub(["a"])) == ["a": 1])
+    expect((try await other.publish("a", "1")) == 2 && (try await other.publish("b", [U8(0xff)])) == 1 && (try await other.spublish("a", "s")) == 1 && (try await other.publish("none", "")) == 0)
+    var events = both.makeAsyncIterator()
+    expect((try await events.next()) == .Message(RedisMessage { channel: "a", pattern: none, payload: "1".utf8Bytes() }))
+    guard let second = try await events.next(), case .Message(let bytes) = second else {
+        fail("there is a second")
+        return
+    }
+
+    expect(bytes.channel == "b" && bytes.text == none && bytes.payload == [0xff] && bytes.value(as: Int.self) == none)
+    var matched = pattern.makeAsyncIterator()
+    expect((try await matched.next()) == .Message(RedisMessage { channel: "a", pattern: "a*", payload: "1".utf8Bytes() }))
+    expect((try await take(1, sharded)) == ["s"])
+
+    // Expired keys, where the server tells of them.
+    _ = try await other.execute(RedisCommand("CONFIG", "SET", "notify-keyspace-events", "Eg"))
+    let deleted = try await redis.psubscribe(["__keyevent@0__:del"])
+    try await other.set("k", 1)
+    try await other.del(["k"])
+    expect((try await take(1, deleted)) == ["k"])
+}
+
+@test
+async fn manyInTheProgramAreOneOnTheServer() throws {
+    let (_server, redis, other) = try await start()
+    let subscribing = (0..<20).map { _ in
+        Task.spawn { try? await redis.subscribe(["a"]) }
+    }
+
+    var all: RedisSubscription[] = []
+    for one in subscribing {
+        all.append(require(await one.value))
+    }
+
+    expect((try await other.publish("a", "1")) == 1)
+    for one in all {
+        expect((try await take(1, one)) == ["1"])
+    }
+
+    // The server has it until the last lets go.
+    let last = all.popLast()!
+    for one in all {
+        one.close()
+        expect((try await take(1, one)).isEmpty)
+    }
+
+    expect((try await other.publish("a", "2")) == 1 && (try await take(1, last)) == ["2"])
+    all = []
+    last.close()
+    _ = try await redis.execute(RedisCommand("PING"))
+    expect((try await other.pubsubNumsub(["a"])) == ["a": 0])
+
+    // And lets go by itself with whoever has it; and has it again.
+    _ = try await redis.subscribe(["a"])
+    _ = try await redis.execute(RedisCommand("PING"))
+    expect((try await other.publish("a", "3")) == 0)
+    let again = try await redis.subscribe(["a"])
+    expect((try await other.publish("a", "4")) == 1 && (try await take(1, again)) == ["4"])
+}
+
+@test
+async fn aLostConnectionIsToldOf() throws {
+    let (_server, redis, other) = try await start()
+    let news = try await redis.subscribe(["news"])
+    let id = (try await redis.execute(RedisCommand("CLIENT", "ID"))).integer ?? 0
+    try await other.publish("news", "before")
+    _ = try await other.execute(RedisCommand("CLIENT", "KILL", "ID", "\(id)"))
+    expect((try await take(2, news)) == ["before", "missed"])
+
+    // It is subscribed again once that is said.
+    expect((try await other.publish("news", "after")) == 1)
+    expect((try await take(1, news)) == ["after"])
+}
+
+@test
+async fn aSlowOneLosesTheOldest() throws {
+    let (server, _redis, other) = try await start()
+    var settings = RedisSettings(host: "127.0.0.1", port: Int(server.address.port))
+    settings.maximumWaitingMessages = 3
+    settings.maximumWaitingMessageByteCount = 10
+    let redis = try await RedisConnection.connect(settings)
+    let slow = try await redis.subscribe(["a"])
+    let quick = try await redis.subscribe(["a"])
+    for i in 0..<10 {
+        try await other.publish("a", i)
+        expect((try await take(1, quick)) == ["\(i)"])
+    }
+
+    expect((try await take(4, slow)) == ["missed", "7", "8", "9"])
+
+    // By their bytes too; one that is longer than all may be is kept alone.
+    for text in ["1234", "5678", "90ab", "longer than ten"] {
+        try await other.publish("a", text)
+        expect((try await take(1, quick)) == [text])
+        if text == "90ab" {
+            expect((try await take(3, slow)) == ["missed", "5678", "90ab"])
+        }
+    }
+
+    expect((try await take(1, slow)) == ["longer than ten"])
+}
+
+@test
+async fn whatEndsIt() throws {
+    let (_server, redis, other) = try await start()
+    _ = try await other.execute(RedisCommand("ACL", "SETUSER", "default", "resetchannels", "&open"))
+    let refused = await expectThrows(RedisError.self) { _ = try await redis.subscribe(["open", "shut"]) }
+    expect(refused?.code == "NOPERM")
+
+    // What it had of others is let go of.
+    _ = try await redis.execute(RedisCommand("PING"))
+    expect((try await other.pubsubNumsub(["open"])) == ["open": 0])
+    let open = try await redis.subscribe(["open"])
+
+    // A task that is cancelled as it waits; and the subscription stays.
+    let waiting = Task.spawn { try? await take(1, open) }
+    await Task.settle()
+    waiting.cancel()
+    expect((await waiting.value) == [])
+    try await other.publish("open", "1")
+    expect((try await take(1, open)) == ["1"])
+    redis.close()
+    expect((try await take(1, open)).isEmpty)
+    await expectThrows(RedisConnectionError.self) { _ = try await redis.subscribe(["open"]) }
+}
+
+// ---- A scripted one --------------------------------------------------------------
+
+fn sent(_ commands: String[]...) -> ScriptStep {
+    var buffer = ByteBuffer()
+    for words in commands {
+        var command = RedisCommand(words[0])
+        for word in words[1...] {
+            command.add(word)
+        }
+
+        command.encode(into: &buffer)
+    }
+
+    return .Expect(buffer.bytes.toArray())
+}
+
+fn answers(_ text: String) -> ScriptStep => .Send(text.utf8Bytes())
+
+fn frame(_ mark: String, _ words: String...) -> String {
+    return "\(mark)\(words.count)\r\n" + words.map { $0.hasPrefix(":") ? "\($0)\r\n" : "$\($0.utf8Count)\r\n\($0)\r\n" }.joined(separator: "")
+}
+
+// One that is lost ends with half an answer: a script waits for what it expects
+// only where it sends something after it.
+fn peer(_ hello: String, _ steps: ScriptStep[], staysOpen: Bool = true) -> ScriptedPeer {
+    var all = [sent(["HELLO", "3"]), answers(hello)]
+    all.append(contentsOf: steps)
+    if staysOpen {
+        all.append(.Expect([0]))
+        all.append(.Send([0]))
+    }
+
+    return ScriptedPeer(all)
+}
+
+let newer: String = "%1\r\n+proto\r\n:3\r\n"
+let older: String = "-ERR unknown command\r\n"
+
+async fn connect(_ peers: ScriptedPeer[], _ change: (inout RedisSettings) -> () = { _ in }) throws -> RedisConnection {
+    var settings = RedisSettings(host: "localhost")
+    settings.reconnectDelay = .milliseconds(1)
+    settings.maximumReconnectDelay = .milliseconds(1)
+    change(&settings)
+    let left = Mutex(peers)
+    return try await .connect(settings, clock: MonotonicClock()) {
+        let next = left.withLock { (left: inout ScriptedPeer[]) in left.isEmpty ? none : left.remove(at: 0) }
+        if let next {
+            return RedisSocket(next) { next.close() }
+        }
+
+        throw RedisConnectionError.CannotConnect(.Io(.ConnectionRefused(address: "the test's")))
+    }
+}
+
+// Without RESP3: a connection of their own, made with the first of them; an
+// answer that looks like a message is one on the shared one.
+@test
+async fn anOlderServer() throws {
+    let shared = peer(older, [sent(["LRANGE", "l", "0", "-1"]), answers(frame("*", "message", "a", "no"))])
+    let first = peer(older, [sent(["SUBSCRIBE", "a"]), answers(frame("*", "subscribe", "a", ":1") + frame("*", "message", "a", "1"))], staysOpen: false)
+    let second = peer(older, [sent(["SUBSCRIBE", "a"]), answers(frame("*", "subscribe", "a", ":1") + frame("*", "message", "a", "2")), sent(["UNSUBSCRIBE", "a"]), answers(frame("*", "unsubscribe", "a", ":0"))])
+    let redis = try await connect([shared, first, second])
+    let a = try await redis.subscribe(["a"])
+    expect((try await take(3, a)) == ["1", "missed", "2"])
+    expect((try await redis.lrange("l")) == ["message", "a", "no"])
+    a.close()
+}
+
+// The server is another after a lost connection, and has no RESP3 any more.
+@test
+async fn aServerThatBecameOlder() throws {
+    let first = peer(newer, [sent(["SUBSCRIBE", "a"]), answers(frame(">", "subscribe", "a", ":1"))], staysOpen: false)
+    let shared = peer(older, [sent(["GET", "k"]), answers("$1\r\nv\r\n")])
+    let own = peer(older, [sent(["SUBSCRIBE", "a"]), answers(frame("*", "subscribe", "a", ":1") + frame("*", "message", "a", "1"))])
+    let redis = try await connect([first, shared, own])
+    let a = try await redis.subscribe(["a"])
+    expect((try await take(2, a)) == ["missed", "1"])
+    expect((try await redis.get("k")) == "v")
+}
+
+// The same, with commands that wait for the connection: those about
+// subscriptions are not sent on it, and the others are.
+@test
+async fn whatWaitsForAServerThatBecameOlder() throws {
+    let shared = peer(older, [sent(["GET", "k"]), answers("$1\r\nv\r\n")])
+    let left = Mutex([peer(newer, [sent(["PING"]), answers("+PO")], staysOpen: false), shared])
+    let gate = AsyncSemaphore(permits: 1)
+    var settings = RedisSettings(host: "localhost")
+
+    // They wait however long the test takes to get there.
+    settings.outageTimeout = .hours(1)
+    let redis = try await RedisConnection.connect(settings, clock: MonotonicClock()) {
+        try await gate.acquire()
+        let first = left.withLock { (left: inout ScriptedPeer[]) in left.isEmpty ? none : left.remove(at: 0) }
+        guard let next = first else {
+            throw RedisConnectionError.CannotConnect(.Io(.ConnectionRefused(address: "the test's")))
+        }
+
+        return RedisSocket(next) { next.close() }
+    }
+
+    await expectThrows(RedisConnectionError.self) { _ = try await redis.execute(RedisCommand("PING")) }
+    let subscribing = Task.spawn { (try? await redis.subscribe(["b"])) == none }
+    let getting = Task.spawn { try? await redis.get("k") }
+    for _ in 0..<100_000 {
+        if redis.waitingCommandCount == 2 {
+            break
+        }
+
+        await Task.yield()
+    }
+
+    require(redis.waitingCommandCount == 2)
+
+    gate.release()
+    expect((await getting.value) == "v")
+    expect(await subscribing.value)
+}
+
+// It is subscribed again where it can be, and ends where it can not.
+@test
+async fn whatTheServerTakesBack() throws {
+    let redis = try await connect([
+        peer(newer, [
+            sent(["SSUBSCRIBE", "a"]), answers(frame(">", "ssubscribe", "a", ":1") + frame(">", "sunsubscribe", "a", ":0")), sent(["SSUBSCRIBE", "a"]),
+            answers(frame(">", "ssubscribe", "a", ":1") + frame(">", "smessage", "a", "1") + frame(">", "sunsubscribe", "none", ":0") + frame(">", "invalidate", "x") + frame(">", "sunsubscribe", "a", ":0")),
+            sent(["SSUBSCRIBE", "a"]), answers("-MOVED 1 other:6379\r\n"),
+        ])
+    ])
+    let a = try await redis.ssubscribe(["a"])
+    expect((try await take(2, a)) == ["missed", "1"])
+    let error = await expectThrows(RedisError.self) { _ = try await take(1, a) }
+    expect(error?.code == "MOVED")
+    expect((try await take(1, a)).isEmpty)
+}
+
+// Nothing else is said on it: a sign of life is asked for, and a server that
+// gives none is gone.
+@test
+async fn aSilentConnection() throws {
+    let redis = try await connect([
+        peer(newer, [sent(["SUBSCRIBE", "a"]), answers(frame(">", "subscribe", "a", ":1")), sent(["PING"]), answers("+PONG\r\n"), sent(["PING"])]),
+        peer(newer, [sent(["SUBSCRIBE", "a"]), answers(frame(">", "subscribe", "a", ":1"))]),
+    ]) { $0.responseTimeout = .milliseconds(40) }
+    let a = try await redis.subscribe(["a"])
+    expect((try await take(1, a)) == ["missed"])
+}
+
+// Lost as it is being made: it is asked for again, and is not told of a gap.
+@test
+async fn aSubscriptionLostAsItBegins() throws {
+    let redis = try await connect([
+        peer(newer, [sent(["SUBSCRIBE", "a"]), answers(">3")], staysOpen: false), peer(newer, [sent(["SUBSCRIBE", "a"]), answers(frame(">", "subscribe", "a", ":1") + frame(">", "message", "a", "1"))]),
+    ])
+    expect((try await take(1, try await redis.subscribe(["a"]))) == ["1"])
+}
+
+@test
+async fn withoutAServer() throws {
+    let redis = try await connect([peer(newer, [], staysOpen: false)]) { $0.outageTimeout = .milliseconds(5) }
+    let error = await expectThrows(RedisConnectionError.self) { _ = try await redis.subscribe(["a"]) }
+
+    // Either it was never sent, or it was as the connection went.
+    let isOutage = match require(error) {
+        case .NotConnected(_) => true
+        case .Lost(_)         => true
+        default               => false
+    }
+
+    expect(isOutage, require(error).description())
+}
+
+// Subscribing takes no part in the limit where others fail.
+@test
+async fn aFullQueue() throws {
+    let redis = try await connect([
+        peer(newer, [sent(["GET", "a"]), .Expect([])]),
+    ]) {
+        $0.maximumWaitingCommands = 1
+        $0.whenFull = .Fail
+    }
+
+    let waiting = Task.spawn { try? await redis.get("a") }
+    await Task.settle()
+    let subscribing = Task.spawn { try? await redis.subscribe(["a"]) }
+    await Task.settle()
+    await expectThrows(RedisConnectionError.self) { _ = try await redis.get("b") }
+    subscribing.cancel()
+    expect((await subscribing.value) == none)
+    waiting.cancel()
+    _ = await waiting.value
+}

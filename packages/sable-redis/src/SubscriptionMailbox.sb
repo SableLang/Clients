@@ -1,0 +1,130 @@
+module Redis
+
+import Sable.Collections
+import Sable.Concurrency
+
+// The events of one subscriber that it has not taken yet. Putting one in never
+// waits: beyond the limits the oldest go, and it is told so.
+@immutable
+final class SubscriptionMailbox {
+    let topics: SubscriptionTopic[]
+    let maximumCount: Int
+    let maximumByteCount: Int
+    let state: Mutex<MailboxState> = Mutex(MailboxState())
+    let arrived: WaitList = WaitList()
+
+    init(_ topics: SubscriptionTopic[], _ settings: RedisSettings) {
+        self.topics = topics
+        maximumCount = settings.maximumWaitingMessages
+        maximumByteCount = settings.maximumWaitingMessageByteCount
+    }
+
+    fn put(_ message: RedisMessage) {
+        state.withLock { (state: inout MailboxState) in
+            if state.isEnded {
+                return
+            }
+
+            let byteCount = message.payload.count
+            while !state.events.isEmpty && (state.events.count >= self.maximumCount || state.byteCount + byteCount > self.maximumByteCount) {
+                state.pop()
+                state.hasMissed = true
+            }
+
+            state.events.append(.Message(message))
+            state.byteCount += byteCount
+        }
+
+        arrived.wakeAll()
+    }
+
+    // Messages may be lost between those before and those that come.
+    fn miss() {
+        state.withLock { (state: inout MailboxState) in
+            if !state.isEnded && state.events.last != .Missed {
+                state.events.append(.Missed)
+            }
+        }
+
+        arrived.wakeAll()
+    }
+
+    // No more comes: what is there is given, and then the error, if any.
+    fn end(_ failure: (any Error)?) {
+        state.withLock { (state: inout MailboxState) in
+            if !state.isEnded {
+                state.isEnded = true
+                state.failure = failure
+            }
+        }
+
+        arrived.wakeAll()
+    }
+
+    // Lets go of what is there too.
+    fn abandon() {
+        state.withLock { (state: inout MailboxState) in
+            state.isEnded = true
+            state.events = Deque()
+            state.byteCount = 0
+            state.hasMissed = false
+        }
+
+        arrived.wakeAll()
+    }
+
+    // The next event, waited for; none at the end, or where the task is
+    // cancelled.
+    async fn next() throws -> RedisEvent? {
+        while true {
+            let ticket = arrived.ticket
+            let (event, isEnded, failure) = state.withLock { (state: inout MailboxState) -> (RedisEvent?, Bool, (any Error)?) in
+                if state.hasMissed {
+                    state.hasMissed = false
+                    return (.Missed, false, none)
+                }
+
+                if let event = state.pop() {
+                    return (event, false, none)
+                }
+
+                // The error is given once.
+                let failure = state.failure
+                state.failure = none
+                return (none, state.isEnded, failure)
+            }
+
+            if let failure {
+                throw failure
+            }
+
+            if event != none || isEnded || Task.isCanceled {
+                return event
+            }
+
+            await arrived.parkCancellably(since: ticket)
+        }
+    }
+}
+
+private struct MailboxState {
+    var events: Deque<RedisEvent> = Deque()
+
+    // Of the messages' payloads.
+    var byteCount: Int = 0
+
+    // Whether some before the first were let go of.
+    var hasMissed: Bool = false
+    var isEnded: Bool = false
+    var failure: (any Error)? = none
+
+    @discardable
+    mutating fn pop() -> RedisEvent? {
+        let event = events.removeFirst()
+        if let event, case .Message(let message) = event {
+            byteCount -= message.payload.count
+        }
+
+        return event
+    }
+}

@@ -1,0 +1,30 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Messaging.sb: change that, and run it.
+extension RedisCommands {
+    /// Sends the message to who is subscribed to the channel now: how many
+    /// connections of this server that is.
+    @discardable
+    public async fn publish<A: RedisArgument>(_ channel: String, _ message: A) throws -> Int => try await run(SingleRequests().publish(channel, message))
+
+    /// As `publish`, to a sharded channel, which in a cluster stays on the
+    /// servers of its slot.
+    @discardable
+    public async fn spublish<A: RedisArgument>(_ channel: String, _ message: A) throws -> Int => try await run(SingleRequests().spublish(channel, message))
+
+    /// The channels somebody is subscribed to by name, those of the pattern
+    /// where there is one.
+    public async fn pubsubChannels(matching pattern: String = "*") throws -> String[] => try await run(SingleRequests().pubsubChannels(matching: pattern))
+
+    /// How many patterns are subscribed to.
+    public async fn pubsubNumpat() throws -> Int => try await run(SingleRequests().pubsubNumpat())
+
+    /// How many connections are subscribed to each of the channels by name.
+    public async fn pubsubNumsub(_ channels: String[]) throws -> [String: Int] => try await run(SingleRequests().pubsubNumsub(channels))
+
+    /// As `pubsubChannels`, of the sharded ones.
+    public async fn pubsubShardChannels(matching pattern: String = "*") throws -> String[] => try await run(SingleRequests().pubsubShardChannels(matching: pattern))
+
+    /// As `pubsubNumsub`, of the sharded ones.
+    public async fn pubsubShardNumsub(_ channels: String[]) throws -> [String: Int] => try await run(SingleRequests().pubsubShardNumsub(channels))
+}

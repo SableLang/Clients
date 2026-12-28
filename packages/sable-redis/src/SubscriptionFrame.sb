@@ -1,0 +1,41 @@
+module Redis
+
+import Sable.Text
+
+// What a server sends about subscriptions: a push in RESP3, an array in RESP2.
+union SubscriptionFrame {
+    Message(SubscriptionTopic, RedisMessage)
+
+    // The answer to a command, or, for an unsubscription, the server's own
+    // doing, as where a sharded channel moves to another server.
+    Changed(SubscriptionTopic, isSubscribed: Bool)
+
+    // None for any other frame.
+    static fn of(_ parts: RedisValue[]) -> SubscriptionFrame? {
+        guard parts.count >= 3, let word = parts[0].text, let bytes = parts[1].bytes else {
+            return none
+        }
+
+        let name = String.fromUtf8Lossy(bytes)
+        if let kind = SubscriptionKind.of(word, "message") {
+            let isPattern = kind == .Pattern
+            guard parts.count == (isPattern ? 4 : 3), let payload = parts[parts.count - 1].bytes, let channel = parts[parts.count - 2].bytes else {
+                return none
+            }
+
+            // Bytes of its own: the buffer is read into again.
+            let message = RedisMessage { channel: .fromUtf8Lossy(channel), pattern: isPattern ? name : none, payload: payload.toArray() }
+            return .Message(SubscriptionTopic { kind: kind, name: name }, message)
+        }
+
+        if let kind = SubscriptionKind.of(word, "subscribe") {
+            return .Changed(SubscriptionTopic { kind: kind, name: name }, isSubscribed: true)
+        }
+
+        if let kind = SubscriptionKind.of(word, "unsubscribe") {
+            return .Changed(SubscriptionTopic { kind: kind, name: name }, isSubscribed: false)
+        }
+
+        return none
+    }
+}

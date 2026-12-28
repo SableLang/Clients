@@ -1,0 +1,31 @@
+module Redis
+
+// What is subscribed to, each with commands and messages of its own.
+@derive(Equatable, Hashable)
+enum SubscriptionKind: Sendable {
+    Channel
+    Pattern
+    Sharded
+
+    // What its commands and messages begin with.
+    var prefix: String {
+        get {
+            return match self {
+                case .Channel => ""
+                case .Pattern => "p"
+                case .Sharded => "s"
+            }
+        }
+    }
+
+    // The kind whose word it is, 'smessage' or 'punsubscribe'.
+    static fn of(_ word: String, _ what: String) -> SubscriptionKind? {
+        for kind in [SubscriptionKind.Channel, .Pattern, .Sharded] {
+            if word == kind.prefix + what {
+                return kind
+            }
+        }
+
+        return none
+    }
+}

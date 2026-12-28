@@ -1,0 +1,50 @@
+module Redis
+
+/// What is published to some channels, from the time it was made: go through it
+/// by `for try await`. `RedisConnection.subscribe` gives it.
+///
+/// The subscription outlives a lost connection: it is made again, and
+/// `RedisEvent.Missed` says that messages may be missing. It ends when it is let
+/// go of, by `close()`, and when the connection is closed; and with an error
+/// where the server no more allows it.
+///
+/// Messages that are not taken wait, up to
+/// `RedisSettings.maximumWaitingMessages`; then the oldest are lost, which
+/// `Missed` tells too. So one that is slow holds up nobody. Each message goes to
+/// one loop: for two that both have all, subscribe twice, which the server does
+/// not notice.
+///
+/// ```sable
+/// fn first(_ redis: RedisConnection) async throws -> String? {
+///     let news = try await redis.subscribe(["news"])
+///     for try await event in news {
+///         if case .Message(let message) = event {
+///             return message.text
+///         }
+///     }
+///
+///     return none
+/// }
+/// ```
+@immutable
+public final class RedisSubscription: AsyncSequence {
+    // Held, as the connection ends when nobody has it.
+    let connection: RedisConnection
+    let mailbox: SubscriptionMailbox
+
+    init(_ connection: RedisConnection, _ mailbox: SubscriptionMailbox) {
+        self.connection = connection
+        self.mailbox = mailbox
+    }
+
+    deinit {
+        connection.keeper.hub.remove(mailbox)
+    }
+
+    /// Ends it, and lets go of the messages that wait.
+    public fn close() {
+        connection.keeper.hub.remove(mailbox)
+    }
+
+    public fn makeAsyncIterator() -> RedisSubscriptionIterator => RedisSubscriptionIterator(self)
+}

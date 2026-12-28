@@ -12,7 +12,12 @@ final class ConnectionKeeper {
     let open: @Sendable async () throws -> RedisSocket
     let sleep: @Sendable async (Duration) throws -> ()
     let queue: CommandQueue
-    let running: Mutex<Task<()>?> = Mutex(none)
+    let running: Mutex<KeeperTasks> = Mutex(KeeperTasks())
+
+    // For subscriptions, on a connection of their own where the server has no
+    // RESP3.
+    let messageQueue: CommandQueue
+    let hub: SubscriptionHub
     let blocking: Mutex<BlockingLinks> = Mutex(BlockingLinks())
     let permits: AsyncSemaphore
 
@@ -24,12 +29,18 @@ final class ConnectionKeeper {
         self.sleep = sleep
         self.open = open
         queue = CommandQueue(settings)
+        messageQueue = CommandQueue(settings)
+        hub = SubscriptionHub(queue)
         permits = AsyncSemaphore(permits: settings.maximumBlockingConnections)
     }
 
     async fn start() throws {
         let first = try await connect()
-        running.withLock { $0 = Task.detached { await self.keep(first) } }
+        if !first.isResp3 {
+            leaveShared()
+        }
+
+        running.withLock { $0.shared = Task.detached { await self.keep(self.queue, first) } }
     }
 
     // ---- Connecting ----------------------------------------------------------
@@ -78,43 +89,101 @@ final class ConnectionKeeper {
 
     // ---- The shared connection -----------------------------------------------
 
-    async fn keep(_ first: RedisLink) {
-        var link = first
+    // Runs the queue over the first, and over another each time one is lost.
+    async fn keep(_ queue: CommandQueue, _ first: RedisLink?) {
+        var next = first
         var tries = 0
+
+        // None was lost yet, so the first try is at once.
+        var isNew = first == none
         while !Task.isCanceled {
-            let why = await link.run(queue, silence: settings.responseTimeout, sleep)
+            if next == none {
+                let outage = Task.spawn {
+                    if (try? await self.sleep(self.settings.outageTimeout)) != none {
+                        queue.fail(.NotConnected(why: self.failure.withLock { $0 }))
+                    }
+                }
+
+                next = await reconnect(&tries, atOnce: isNew)
+                outage.cancel()
+                if next == none {
+                    return
+                }
+
+                await outage.value
+                queue.resume()
+            }
+
+            isNew = false
+            let link = next!
+            next = none
+            if queue === self.queue && !link.isResp3 {
+                leaveShared()
+            }
+
+            if hub.uses(queue) {
+                hub.resume()
+            }
+
+            let why = await link.run(queue, hub, silence: settings.responseTimeout, sleep)
             if link.answered.load() {
                 tries = 0
             }
 
             failure.withLock { $0 = why }
+            if hub.uses(queue) {
+                hub.lost()
+            }
+
             queue.lose(why, repeats: true)
-            let outage = Task.spawn {
-                if (try? await self.sleep(self.settings.outageTimeout)) != none {
-                    self.queue.fail(.NotConnected(why: self.failure.withLock { $0 }))
-                }
-            }
-
-            guard let next = await reconnect(&tries) else {
-                outage.cancel()
-                return
-            }
-
-            outage.cancel()
-            await outage.value
-            link = next
-            queue.resume()
         }
 
-        link.close()
+        next?.close()
     }
 
+    // ---- Subscriptions -------------------------------------------------------
+
+    // In RESP2 a connection with subscriptions has no other commands: they get
+    // one of their own, which is made with the first of them.
+    fn leaveShared() {
+        if hub.uses(queue) {
+            hub.move(to: messageQueue)
+            queue.failSubscriptions()
+            if hub.isActive {
+                startMessages()
+            }
+        }
+    }
+
+    fn startMessages() {
+        running.withLock { (running: inout KeeperTasks) in
+            if running.messages == none && !running.isClosed {
+                running.messages = Task.detached { await self.keep(self.messageQueue, none) }
+            }
+        }
+    }
+
+    async fn subscribe(_ topics: SubscriptionTopic[]) throws -> SubscriptionMailbox {
+        if hub.uses(messageQueue) {
+            startMessages()
+        }
+
+        let mailbox = SubscriptionMailbox(topics, settings)
+        try await hub.add(mailbox)
+        return mailbox
+    }
+
+    // ---- Connecting again ----------------------------------------------------
+
     // Tries until there is one, or the task is cancelled.
-    async fn reconnect(_ tries: inout Int) -> RedisLink? {
+    async fn reconnect(_ tries: inout Int, atOnce: Bool) -> RedisLink? {
+        var hasPause = !atOnce
         while true {
-            if (try? await sleep(delay(tries, .random(in: 0...1)))) == none {
+            if hasPause && (try? await sleep(delay(tries, .random(in: 0...1)))) == none {
                 return none
             }
+
+            hasPause = true
 
             tries += 1
             do {
@@ -296,7 +365,15 @@ final class ConnectionKeeper {
 
     fn close() {
         queue.fail(.Closed)
-        running.withLock { $0 }?.cancel()
+        messageQueue.fail(.Closed)
+        let tasks = running.withLock { (running: inout KeeperTasks) in
+            running.isClosed = true
+            return running
+        }
+
+        tasks.shared?.cancel()
+        tasks.messages?.cancel()
+        hub.close()
         let all = blocking.withLock { (links: inout BlockingLinks) in
             links.isClosed = true
             let all = links.all
@@ -309,6 +386,12 @@ final class ConnectionKeeper {
             one.close()
         }
     }
+}
+
+private struct KeeperTasks {
+    var shared: Task<()>? = none
+    var messages: Task<()>? = none
+    var isClosed: Bool = false
 }
 
 private struct BlockingLinks {

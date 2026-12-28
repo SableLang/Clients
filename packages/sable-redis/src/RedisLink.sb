@@ -1,5 +1,6 @@
 module Redis
 
+import Sable.Concurrency
 import Sable.Text
 import Sable.Time
 import Wire
@@ -11,6 +12,10 @@ final class RedisLink {
     let stream: WireStream<RedisSocket>
     let limits: RespLimits
 
+    // Whether the server took HELLO. One that did not sends messages on a
+    // connection that has no other commands.
+    let isResp3: Bool
+
     // Whether a command was answered: the server is there, and not only
     // whoever takes its connections.
     let answered: Atomic<Bool> = Atomic(false)
@@ -18,10 +23,11 @@ final class RedisLink {
     // The longest answer of a login, which none is near.
     static const loginByteCount: Int = 64 * 1024
 
-    init(_ socket: RedisSocket, _ stream: WireStream<RedisSocket>, _ limits: RespLimits) {
+    init(_ socket: RedisSocket, _ stream: WireStream<RedisSocket>, _ limits: RespLimits, isResp3: Bool) {
         self.socket = socket
         self.stream = stream
         self.limits = limits
+        self.isResp3 = isResp3
     }
 
     fn close() {
@@ -104,7 +110,7 @@ final class RedisLink {
             throw .CannotConnect(.Malformed(what: "more than the answers to the login"))
         }
 
-        return RedisLink(socket, connection.stream, settings.limits)
+        return RedisLink(socket, connection.stream, settings.limits, isResp3: refusal == none)
     }
 
     // The commands sent together: the first one's error, and that of the first
@@ -137,13 +143,13 @@ final class RedisLink {
     // Sends what comes into the queue, and gives each its answer, until the
     // connection is lost or the task cancelled: why. Nothing of it runs any
     // more once this returns.
-    async fn run(_ queue: CommandQueue, silence: Duration?, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> String {
+    async fn run(_ queue: CommandQueue, _ hub: SubscriptionHub? = none, silence: Duration?, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> String {
         let writer = Task.spawn { await self.write(queue) }
         let watch = silence.map { silence in
-            Task.spawn { await self.watch(queue, silence, sleep) }
+            Task.spawn { await self.watch(queue, hub, silence, sleep) }
         }
 
-        let why = await read(queue)
+        let why = await read(queue, hub)
         socket.close()
         writer.cancel()
         watch?.cancel()
@@ -155,27 +161,55 @@ final class RedisLink {
         return failure ?? why
     }
 
-    async fn read(_ queue: CommandQueue) -> String {
+    async fn read(_ queue: CommandQueue, _ hub: SubscriptionHub?) -> String {
         let replies = RespReader(WireReader(stream, maximumByteCount: limits.maximumByteCount), limits)
         while true {
             do {
                 let value = try await replies.next()
 
-                // What no command asked for is nobody's answer.
-                if case .Push(_) = value.bare {
+                if let hub, let frame = subscriptionFrame(value, queue, hub) {
+                    match frame {
+                        case .Message(let topic, let message) => {
+                            hub.deliver(topic, message)
+                            continue
+                        }
+                        case .Changed(let topic, let isSubscribed) => {
+                            if !queue.owes(topic, isSubscribed: isSubscribed) {
+                                hub.withdrawn(topic)
+                                continue
+                            }
+                        }
+                    }
+                } else if case .Push(_) = value.bare {
+                    // What no command asked for is nobody's answer.
                     continue
                 }
 
                 // Its own bytes: it goes to another task, and the buffer is
                 // read into again.
-                if !queue.answer(value.copied()) {
+                let (isOwed, done) = queue.answer(value.copied())
+                if !isOwed {
                     return "the server sent an answer to no command"
+                }
+
+                if let done, let topic = done.topic {
+                    hub?.answered(topic, done.id, value.error)
                 }
 
                 answered.store(true)
             } catch {
                 return error.description()
             }
+        }
+    }
+
+    // What the value says of subscriptions. In RESP2 it looks as an answer does,
+    // and is one of these only on the connection that has no others.
+    fn subscriptionFrame(_ value: RedisValue, _ queue: CommandQueue, _ hub: SubscriptionHub) -> SubscriptionFrame? {
+        return match value.bare {
+            case .Push(let parts)  => .of(parts)
+            case .Array(let parts) => !isResp3 && hub.uses(queue) ? .of(parts) : none
+            default                => none
         }
     }
 
@@ -210,10 +244,14 @@ final class RedisLink {
 
     // Closes the connection once the server owed the same answer for as long
     // as it may, and sent nothing: whether it did.
-    async fn watch(_ queue: CommandQueue, _ silence: Duration, _ sleep: @Sendable async (Duration) throws -> ()) -> Bool {
+    //
+    // One that has subscriptions and nothing else to say is asked for a sign of
+    // life, as a connection that is gone would look the same.
+    async fn watch(_ queue: CommandQueue, _ hub: SubscriptionHub?, _ silence: Duration, _ sleep: @Sendable async (Duration) throws -> ()) -> Bool {
         var owed: Int? = none
         var reads = 0
         var halves = 0
+        var idleHalves = 0
         while true {
             if (try? await sleep(silence / 2)) == none {
                 return false
@@ -222,6 +260,11 @@ final class RedisLink {
             let owedNow = queue.owed
             let readsNow = socket.readCount
             halves = owedNow != none && owedNow == owed && readsNow == reads ? halves + 1 : 0
+            idleHalves = owedNow == none && readsNow == reads ? idleHalves + 1 : 0
+            if idleHalves == 2, let hub, hub.uses(queue) && hub.isActive {
+                _ = try? queue.add(RedisCommand("PING"), [], Oneshot())
+            }
+
             owed = owedNow
             reads = readsNow
             if halves == 2 {

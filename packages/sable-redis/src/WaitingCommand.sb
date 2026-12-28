@@ -12,6 +12,10 @@ struct WaitingCommand: Sendable {
     // answers of all, in an array.
     let followers: RedisCommand[]
 
+    // What it subscribes to, or no more; none for any other command. It is
+    // answered by a frame of its own, or an error.
+    let topic: SubscriptionTopic?
+
     // What the caller waits on; closed once the caller waits no more.
     let answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>
 

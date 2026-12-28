@@ -1,0 +1,20 @@
+module Redis
+
+// A channel or a pattern the server is asked for.
+@derive(Equatable, Hashable)
+struct SubscriptionTopic: Sendable {
+    let kind: SubscriptionKind
+    let name: String
+
+    // One for each name, so that each has one answer. The first can be sent
+    // again: to be subscribed twice is to be subscribed.
+    var subscribe: RedisCommand {
+        get {
+            var command = RedisCommand(kind.prefix.uppercased() + "SUBSCRIBE", name)
+            command.isRepeatable = true
+            return command
+        }
+    }
+
+    var unsubscribe: RedisCommand => RedisCommand(kind.prefix.uppercased() + "UNSUBSCRIBE", name)
+}

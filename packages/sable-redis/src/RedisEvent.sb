@@ -1,0 +1,25 @@
+module Redis
+
+/// What a subscription gives: messages, and word of those it does not have.
+///
+/// ```sable
+/// fn follow(_ redis: RedisConnection, _ show: (String?) -> ()) async throws {
+///     for try await event in try await redis.subscribe(["price"]) {
+///         match event {
+///             case .Message(let message) => show(message.text)
+///             case .Missed               => show(try await redis.get("price"))
+///         }
+///     }
+/// }
+/// ```
+@frozen
+@derive(Equatable, Debug)
+public union RedisEvent: Sendable {
+    Message(RedisMessage)
+
+    /// Messages may have been lost here: the connection was, or they came
+    /// faster than they were taken, and the oldest were let go of. The
+    /// subscription stands again by now, so what is read after this misses
+    /// nothing more.
+    Missed
+}
