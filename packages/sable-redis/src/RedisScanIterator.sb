@@ -1,0 +1,39 @@
+module Redis
+
+/// Where a `RedisScan` is.
+///
+/// ```sable
+/// fn any(_ redis: RedisConnection) async throws -> String? {
+///     var keys = redis.scan().makeAsyncIterator()
+///     return try await keys.next()
+/// }
+/// ```
+public struct RedisScanIterator<Element: Sendable>: AsyncIterator {
+    let page: @Sendable async (String) throws -> (String, Element[])
+
+    // Where the next part begins: 0 at first, and once there is no more.
+    var cursor: String? = "0"
+    var found: Element[] = []
+    var at = 0
+
+    init(_ page: @escaping @Sendable async (String) throws -> (String, Element[])) {
+        self.page = page
+    }
+
+    public mutating async fn next() throws -> Element? {
+        while at == found.count {
+            guard let from = cursor else {
+                return none
+            }
+
+            // A part may be empty, and not the last.
+            let (after, elements) = try await page(from)
+            cursor = after == "0" ? none : after
+            found = elements
+            at = 0
+        }
+
+        at += 1
+        return found[at - 1]
+    }
+}

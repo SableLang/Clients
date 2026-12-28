@@ -1,0 +1,34 @@
+module Redis
+
+/// What a value of Redis can be read as: a text, which has to be UTF-8, bytes,
+/// or a number.
+///
+/// ```sable
+/// let value: RedisValue = .Bulk([0x34, 0x32])
+/// assert(Int.read(value) == 42 && String.read(value) == "42")
+/// assert(Int.read(.Bulk([0x61])) == none)
+/// ```
+public protocol RedisReadable: Sendable {
+    /// The value as this type; none where it is not of it.
+    static fn read(_ value: RedisValue) -> Self?
+}
+
+extension String: RedisReadable {
+    public static fn read(_ value: RedisValue) -> String? => value.text
+}
+
+extension U8[]: RedisReadable {
+    public static fn read(_ value: RedisValue) -> U8[]? => value.bytes.map { $0.toArray() }
+}
+
+extension Int: RedisReadable {
+    public static fn read(_ value: RedisValue) -> Int? => value.integer
+}
+
+extension F64: RedisReadable {
+    public static fn read(_ value: RedisValue) -> F64? => value.double
+}
+
+extension RedisValue: RedisReadable {
+    public static fn read(_ value: RedisValue) -> RedisValue? => value
+}

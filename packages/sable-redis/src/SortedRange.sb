@@ -1,0 +1,52 @@
+module Redis
+
+/// A part of a sorted set. The lower end comes first, also where the range is
+/// read in reverse.
+///
+/// ```sable
+/// fn passed(_ redis: RedisConnection) async throws -> String[] {
+///     return try await redis.zrange("scores", .Scores(.Including(50), .Highest))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union SortedRange: Sendable {
+    /// By places, the first being 0, and -1 the last; in reverse, counted from
+    /// the highest.
+    Rank(Int, Int)
+    Scores(ScoreBound, ScoreBound)
+    Members(MemberBound, MemberBound)
+
+    fn add(to command: inout RedisCommand, isReversed: Bool, limit: Slice?) {
+        match self {
+            case .Rank(let from, let to) => {
+                command.add(from)
+                command.add(to)
+            }
+            case .Scores(let from, let to) => {
+                (isReversed ? to : from).add(to: &command)
+                (isReversed ? from : to).add(to: &command)
+                command.add("BYSCORE")
+            }
+            case .Members(let from, let to) => {
+                (isReversed ? to : from).add(to: &command)
+                (isReversed ? from : to).add(to: &command)
+                command.add("BYLEX")
+            }
+        }
+
+        if isReversed {
+            command.add("REV")
+        }
+
+        limit?.add(to: &command)
+    }
+
+    // The command that removes it.
+    fn removal(_ key: String) -> RedisCommand {
+        return match self {
+            case .Rank(let from, let to)    => RedisCommand("ZREMRANGEBYRANK", key).with(from).with(to)
+            case .Scores(let from, let to)  => RedisCommand("ZREMRANGEBYSCORE", key).with { from.add(to: &$0) }.with { to.add(to: &$0) }
+            case .Members(let from, let to) => RedisCommand("ZREMRANGEBYLEX", key).with { from.add(to: &$0) }.with { to.add(to: &$0) }
+        }
+    }
+}

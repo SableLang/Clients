@@ -1,0 +1,46 @@
+module Redis
+
+import Sable.Concurrency
+
+/// A command, and how its answer is read. `RedisBatch` gives them, and has
+/// their answers once it was sent.
+///
+/// ```sable
+/// fn both(_ redis: RedisConnection) async throws -> (String?, Int) {
+///     let batch = redis.batch()
+///     let name = batch.get("name")
+///     let visits = batch.incr("visits")
+///     try await batch.send()
+///     return (try name.get(), try visits.get())
+/// }
+/// ```
+public final class RedisRequest<T> {
+    public let command: RedisCommand
+    let read: (RedisValue) throws -> T
+
+    // Once there is one.
+    var answer: Outcome<RedisValue, any Error>? = none
+
+    init(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) {
+        self.command = command
+        self.read = read
+    }
+
+    /// The answer. It throws what the command failed with, and is not to be
+    /// asked for before the batch was sent.
+    public fn get() throws -> T {
+        guard let answer else {
+            preconditionFailure("the answer to \(command.name) was asked for before its batch was sent")
+        }
+
+        return try decode(try answer.get())
+    }
+
+    fn decode(_ value: RedisValue) throws -> T {
+        do {
+            return try read(value)
+        } catch is AnswerMismatch {
+            throw RedisAnswerError(command: command.name)
+        }
+    }
+}

@@ -1,0 +1,114 @@
+module Redis
+
+import Sable.Time
+
+// Made by tools/make-redis-commands.py from RedisRequests+Hashes.sb: change that, and run it.
+extension RedisCommands {
+    /// Deletes the fields: how many there were.
+    @discardable
+    public async fn hdel(_ key: String, _ fields: String[]) throws -> Int => try await run(SingleRequests().hdel(key, fields))
+
+    /// Whether there is the field.
+    public async fn hexists(_ key: String, _ field: String) throws -> Bool => try await run(SingleRequests().hexists(key, field))
+
+    /// Has the fields end after the time: what became of each.
+    @discardable
+    public async fn hexpire(_ key: String, _ fields: String[], in time: Duration, when condition: ExpiryCondition? = none) throws -> FieldExpiry[] => try await run(SingleRequests().hexpire(key, fields, in: time, when: condition))
+
+    /// Has the fields end at the time: what became of each.
+    @discardable
+    public async fn hexpire(_ key: String, _ fields: String[], at time: UtcDateTime, when condition: ExpiryCondition? = none) throws -> FieldExpiry[] => try await run(SingleRequests().hexpire(key, fields, at: time, when: condition))
+
+    /// When each of the fields ends.
+    public async fn hexpiretime(_ key: String, _ fields: String[]) throws -> RedisLifetime[] => try await run(SingleRequests().hexpiretime(key, fields))
+
+    /// The value of the field; none where there is none.
+    public async fn hget<V: RedisReadable>(_ key: String, _ field: String, as type: V.Type) throws -> V? => try await run(SingleRequests().hget(key, field, as: type))
+
+    /// The value of the field; none where there is none.
+    public async fn hget(_ key: String, _ field: String) throws -> String? => try await run(SingleRequests().hget(key, field))
+
+    /// All fields; none where there is no key.
+    public async fn hgetall<V: RedisReadable>(_ key: String, as type: V.Type) throws -> [String: V] => try await run(SingleRequests().hgetall(key, as: type))
+
+    /// All fields; none where there is no key.
+    public async fn hgetall(_ key: String) throws -> [String: String] => try await run(SingleRequests().hgetall(key))
+
+    /// The values of the fields, which are deleted.
+    @discardable
+    public async fn hgetdel<V: RedisReadable>(_ key: String, _ fields: String[], as type: V.Type) throws -> V?[] => try await run(SingleRequests().hgetdel(key, fields, as: type))
+
+    /// The values of the fields, which are deleted.
+    @discardable
+    public async fn hgetdel(_ key: String, _ fields: String[]) throws -> String?[] => try await run(SingleRequests().hgetdel(key, fields))
+
+    /// The values of the fields, which end then from now on.
+    @discardable
+    public async fn hgetex<V: RedisReadable>(_ key: String, _ fields: String[], expires: RedisExpiry, as type: V.Type) throws -> V?[] => try await run(SingleRequests().hgetex(key, fields, expires: expires, as: type))
+
+    /// The values of the fields, which end then from now on.
+    @discardable
+    public async fn hgetex(_ key: String, _ fields: String[], expires: RedisExpiry) throws -> String?[] => try await run(SingleRequests().hgetex(key, fields, expires: expires))
+
+    /// So much more in the field: what it is now.
+    @discardable
+    public async fn hincrby(_ key: String, _ field: String, _ amount: Int) throws -> Int => try await run(SingleRequests().hincrby(key, field, amount))
+
+    /// So much more in the field: what it is now.
+    @discardable
+    public async fn hincrbyfloat(_ key: String, _ field: String, _ amount: F64) throws -> F64 => try await run(SingleRequests().hincrbyfloat(key, field, amount))
+
+    /// The names of all fields.
+    public async fn hkeys(_ key: String) throws -> String[] => try await run(SingleRequests().hkeys(key))
+
+    /// How many fields there are.
+    public async fn hlen(_ key: String) throws -> Int => try await run(SingleRequests().hlen(key))
+
+    /// The values of the fields, in their order.
+    public async fn hmget<V: RedisReadable>(_ key: String, _ fields: String[], as type: V.Type) throws -> V?[] => try await run(SingleRequests().hmget(key, fields, as: type))
+
+    /// The values of the fields, in their order.
+    public async fn hmget(_ key: String, _ fields: String[]) throws -> String?[] => try await run(SingleRequests().hmget(key, fields))
+
+    /// Has the fields not end: whether each had an end.
+    @discardable
+    public async fn hpersist(_ key: String, _ fields: String[]) throws -> Bool[] => try await run(SingleRequests().hpersist(key, fields))
+
+    /// Any field; none where there are none.
+    public async fn hrandfield(_ key: String) throws -> String? => try await run(SingleRequests().hrandfield(key))
+
+    /// So many fields, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    public async fn hrandfield(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().hrandfield(key, count: count))
+
+    /// As `hrandfield`, with their values.
+    public async fn hrandfieldWithValues<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> (name: String, value: V)[] => try await run(SingleRequests().hrandfieldWithValues(key, count: count, as: type))
+
+    /// As `hrandfield`, with their values.
+    public async fn hrandfieldWithValues(_ key: String, count: Int) throws -> (name: String, value: String)[] => try await run(SingleRequests().hrandfieldWithValues(key, count: count))
+
+    /// Sets the fields: how many of them are new.
+    @discardable
+    public async fn hset<A: RedisArgument>(_ key: String, _ fields: [String: A]) throws -> Int => try await run(SingleRequests().hset(key, fields))
+
+    /// Sets the fields, all with the same end; with a condition, where all or
+    /// none of them are there: whether it did.
+    @discardable
+    public async fn hsetex<A: RedisArgument>(_ key: String, _ fields: [String: A], when condition: SetCondition? = none, expires: RedisExpiry) throws -> Bool => try await run(SingleRequests().hsetex(key, fields, when: condition, expires: expires))
+
+    /// Sets the field where there is none: whether it did.
+    @discardable
+    public async fn hsetnx<A: RedisArgument>(_ key: String, _ field: String, _ value: A) throws -> Bool => try await run(SingleRequests().hsetnx(key, field, value))
+
+    /// How many bytes the value of the field has; 0 where there is none.
+    public async fn hstrlen(_ key: String, _ field: String) throws -> Int => try await run(SingleRequests().hstrlen(key, field))
+
+    /// How long each of the fields is there yet.
+    public async fn httl(_ key: String, _ fields: String[]) throws -> RedisLifetime[] => try await run(SingleRequests().httl(key, fields))
+
+    /// The values of all fields.
+    public async fn hvals<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V[] => try await run(SingleRequests().hvals(key, as: type))
+
+    /// The values of all fields.
+    public async fn hvals(_ key: String) throws -> String[] => try await run(SingleRequests().hvals(key))
+}

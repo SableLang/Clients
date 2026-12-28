@@ -1,0 +1,232 @@
+module Redis
+
+// Sorted sets: members in the order of their scores.
+extension RedisRequests {
+    /// Adds the members, or gives them another score: how many of them are new,
+    /// or, where it `countsChanged`, new or of another score.
+    @discardable
+    public fn zadd<A: RedisArgument & Hashable>(_ key: String, _ members: [A: F64], when condition: ZaddCondition? = none, countsChanged: Bool = false) -> RedisRequest<Int> {
+        return request(RedisCommand("ZADD", key).with(all: condition?.words ?? []).with("CH", if: countsChanged).with { Self.addScores(&$0, members) }) { try Answer.integer($0) }
+    }
+
+    /// So much more for the member, from 0 where it is none, if the condition
+    /// is met: its score now; none where it is not.
+    @discardable
+    public fn zaddIncr<A: RedisArgument>(_ key: String, _ member: A, _ amount: F64, when condition: ZaddCondition) -> RedisRequest<F64?> {
+        return request(RedisCommand("ZADD", key).with(all: condition.words).with("INCR").with(amount).with(member)) { try Answer.optionalDouble($0) }
+    }
+
+    /// How many members there are.
+    @discardable
+    public fn zcard(_ key: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("ZCARD", key)) { try Answer.integer($0) }
+    }
+
+    /// How many members have a score in the range.
+    @discardable
+    public fn zcount(_ key: String, from low: ScoreBound, to high: ScoreBound) -> RedisRequest<Int> {
+        return reading(RedisCommand("ZCOUNT", key).with { low.add(to: &$0) }.with { high.add(to: &$0) }) { try Answer.integer($0) }
+    }
+
+    /// The members of the first that are in none of the others.
+    @discardable
+    public fn zdiff<V: RedisReadable>(_ keys: String[], as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("ZDIFF").with(counted: keys)) { try Answer.all($0) }
+    }
+
+    /// As `zdiff`, with their scores.
+    @discardable
+    public fn zdiffWithScores<V: RedisReadable>(_ keys: String[], as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return reading(RedisCommand("ZDIFF").with(counted: keys).with("WITHSCORES")) { try Answer.scored($0) }
+    }
+
+    /// As `zdiff`, into a sorted set: how many there are.
+    @discardable
+    public fn zdiffstore(into key: String, _ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("ZDIFFSTORE", key).with(counted: keys)) { try Answer.integer($0) }
+    }
+
+    /// So much more for the member, from 0 where it is none: its score now.
+    @discardable
+    public fn zincrby<A: RedisArgument>(_ key: String, _ member: A, _ amount: F64) -> RedisRequest<F64> {
+        return request(RedisCommand("ZINCRBY", key).with(amount).with(member)) { try Answer.double($0) }
+    }
+
+    /// The members that are in all of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    @discardable
+    public fn zinter<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("ZINTER").with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }) { try Answer.all($0) }
+    }
+
+    /// As `zinter`, with their scores.
+    @discardable
+    public fn zinterWithScores<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return reading(RedisCommand("ZINTER").with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }.with("WITHSCORES")) { try Answer.scored($0) }
+    }
+
+    /// How many members are in all of them, counted up to the limit, 0 being
+    /// without one.
+    @discardable
+    public fn zintercard(_ keys: String[], limit: Int = 0) -> RedisRequest<Int> {
+        return reading(RedisCommand("ZINTERCARD").with(counted: keys).with("LIMIT").with(limit)) { try Answer.integer($0) }
+    }
+
+    /// As `zinter`, into a sorted set: how many there are.
+    @discardable
+    public fn zinterstore(into key: String, _ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<Int> {
+        return request(RedisCommand("ZINTERSTORE", key).with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }) { try Answer.integer($0) }
+    }
+
+    /// How many members are in the range, where all have the same score.
+    @discardable
+    public fn zlexcount(_ key: String, from first: MemberBound, to last: MemberBound) -> RedisRequest<Int> {
+        return reading(RedisCommand("ZLEXCOUNT", key).with { first.add(to: &$0) }.with { last.add(to: &$0) }) { try Answer.integer($0) }
+    }
+
+    /// Takes members, up to the count, from an end of the first of them that
+    /// has any.
+    @discardable
+    public fn zmpop<V: RedisReadable>(_ keys: String[], _ end: ScoreEnd, count: Int = 1, as type: V.Type) -> RedisRequest<(key: String, members: ScoredMember<V>[])?> {
+        return request(RedisCommand("ZMPOP").with(counted: keys).with(end.word).with("COUNT").with(count)) { try Answer.poppedScored($0) }
+    }
+
+    /// The score of each; none for what is no member.
+    @discardable
+    public fn zmscore<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<F64?[]> {
+        return reading(RedisCommand("ZMSCORE", key).with(all: members)) { try Answer.allOptional($0) }
+    }
+
+    /// Takes the members with the highest scores, up to the count, the highest
+    /// first.
+    @discardable
+    public fn zpopmax<V: RedisReadable>(_ key: String, count: Int = 1, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return request(RedisCommand("ZPOPMAX", key).with(count)) { try Answer.scored($0) }
+    }
+
+    /// Takes the members with the lowest scores, up to the count, the lowest
+    /// first.
+    @discardable
+    public fn zpopmin<V: RedisReadable>(_ key: String, count: Int = 1, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return request(RedisCommand("ZPOPMIN", key).with(count)) { try Answer.scored($0) }
+    }
+
+    /// Any member; none where there are none.
+    @discardable
+    public fn zrandmember<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V?> {
+        return reading(RedisCommand("ZRANDMEMBER", key)) { try Answer.optional($0) }
+    }
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    @discardable
+    public fn zrandmember<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("ZRANDMEMBER", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// As `zrandmember`, with their scores.
+    @discardable
+    public fn zrandmemberWithScores<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return reading(RedisCommand("ZRANDMEMBER", key).with(count).with("WITHSCORES")) { try Answer.scored($0) }
+    }
+
+    /// The members of the range, the lowest first, or the highest where it is
+    /// reversed. A limit is for scores and members alone.
+    @discardable
+    public fn zrange<V: RedisReadable>(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("ZRANGE", key).with { range.add(to: &$0, isReversed: isReversed, limit: limit) }) { try Answer.all($0) }
+    }
+
+    /// As `zrange`, with their scores, which a range of members does not have.
+    @discardable
+    public fn zrangeWithScores<V: RedisReadable>(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return reading(RedisCommand("ZRANGE", key).with { range.add(to: &$0, isReversed: isReversed, limit: limit) }.with("WITHSCORES")) { try Answer.scored($0) }
+    }
+
+    /// As `zrange`, into a sorted set: how many there are.
+    @discardable
+    public fn zrangestore(into other: String, _ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) -> RedisRequest<Int> {
+        return request(RedisCommand("ZRANGESTORE", other, key).with { range.add(to: &$0, isReversed: isReversed, limit: limit) }) { try Answer.integer($0) }
+    }
+
+    /// The place of the member, the lowest being 0; none where it is none.
+    @discardable
+    public fn zrank<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<Int?> {
+        return reading(RedisCommand("ZRANK", key).with(member)) { try Answer.optionalInteger($0) }
+    }
+
+    /// As `zrank`, with its score.
+    @discardable
+    public fn zrankWithScore<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<(rank: Int, score: F64)?> {
+        return reading(RedisCommand("ZRANK", key).with(member).with("WITHSCORE")) { try Answer.rank($0) }
+    }
+
+    /// Removes the members: how many there were.
+    @discardable
+    public fn zrem<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("ZREM", key).with(all: members)) { try Answer.integer($0) }
+    }
+
+    /// Removes the members of the range: how many there were. It is
+    /// `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE` or `ZREMRANGEBYLEX`.
+    @discardable
+    public fn zremrange(_ key: String, _ range: SortedRange) -> RedisRequest<Int> {
+        return request(range.removal(key)) { try Answer.integer($0) }
+    }
+
+    /// The place of the member, the highest being 0; none where it is none.
+    @discardable
+    public fn zrevrank<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<Int?> {
+        return reading(RedisCommand("ZREVRANK", key).with(member)) { try Answer.optionalInteger($0) }
+    }
+
+    /// As `zrevrank`, with its score.
+    @discardable
+    public fn zrevrankWithScore<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<(rank: Int, score: F64)?> {
+        return reading(RedisCommand("ZREVRANK", key).with(member).with("WITHSCORE")) { try Answer.rank($0) }
+    }
+
+    /// The score of the member; none where it is none.
+    @discardable
+    public fn zscore<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<F64?> {
+        return reading(RedisCommand("ZSCORE", key).with(member)) { try Answer.optionalDouble($0) }
+    }
+
+    /// The members that are in any of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    @discardable
+    public fn zunion<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("ZUNION").with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }) { try Answer.all($0) }
+    }
+
+    /// As `zunion`, with their scores.
+    @discardable
+    public fn zunionWithScores<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) -> RedisRequest<ScoredMember<V>[]> {
+        return reading(RedisCommand("ZUNION").with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }.with("WITHSCORES")) { try Answer.scored($0) }
+    }
+
+    /// As `zunion`, into a sorted set: how many there are.
+    @discardable
+    public fn zunionstore(into key: String, _ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<Int> {
+        return request(RedisCommand("ZUNIONSTORE", key).with(counted: keys).with { Self.addWeights(&$0, weights, aggregate) }) { try Answer.integer($0) }
+    }
+
+    static fn addWeights(_ command: inout RedisCommand, _ weights: F64[], _ aggregate: ScoreAggregate) {
+        if !weights.isEmpty {
+            command.add("WEIGHTS")
+            for weight in weights {
+                command.add(weight)
+            }
+        }
+
+        command.add("AGGREGATE")
+        command.add(aggregate.word)
+    }
+
+    static fn addScores<A: RedisArgument & Hashable>(_ command: inout RedisCommand, _ members: [A: F64]) {
+        for (member, score) in members {
+            command.add(score)
+            member.add(to: &command)
+        }
+    }
+}

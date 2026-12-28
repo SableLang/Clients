@@ -1,0 +1,66 @@
+module Redis
+
+import Sable.Time
+
+// Commands that wait for something to come, on a connection of their own. A
+// batch has none of them: it would wait too. Without a timeout they wait on.
+extension SingleRequests {
+    /// As `lmove`, waiting for an element: none where none came in time.
+    @discardable
+    fn blmove<V: RedisReadable>(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd, timeout: Duration?, as type: V.Type) -> RedisRequest<V?> {
+        return request(RedisCommand("BLMOVE", key, other, end.word, otherEnd.word).with(timeout: timeout)) { try Answer.optional($0) }
+    }
+
+    /// As `lmpop`, waiting for an element: none where none came in time.
+    @discardable
+    fn blmpop<V: RedisReadable>(_ keys: String[], _ end: ListEnd, count: Int = 1, timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, values: V[])?> {
+        return request(RedisCommand("BLMPOP").with(timeout: timeout).with(counted: keys).with(end.word).with("COUNT").with(count)) { try Answer.poppedAll($0) }
+    }
+
+    /// Takes the first element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    fn blpop<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, value: V)?> {
+        return request(RedisCommand("BLPOP").with(all: keys).with(timeout: timeout)) { try Answer.popped($0) }
+    }
+
+    /// Takes the last element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    fn brpop<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, value: V)?> {
+        return request(RedisCommand("BRPOP").with(all: keys).with(timeout: timeout)) { try Answer.popped($0) }
+    }
+
+    /// As `zmpop`, waiting for a member: none where none came in time.
+    @discardable
+    fn bzmpop<V: RedisReadable>(_ keys: String[], _ end: ScoreEnd, count: Int = 1, timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, members: ScoredMember<V>[])?> {
+        return request(RedisCommand("BZMPOP").with(timeout: timeout).with(counted: keys).with(end.word).with("COUNT").with(count)) { try Answer.poppedScored($0) }
+    }
+
+    /// Takes the member with the highest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    fn bzpopmax<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, member: ScoredMember<V>)?> {
+        return request(RedisCommand("BZPOPMAX").with(all: keys).with(timeout: timeout)) { try Answer.poppedMember($0) }
+    }
+
+    /// Takes the member with the lowest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    fn bzpopmin<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) -> RedisRequest<(key: String, member: ScoredMember<V>)?> {
+        return request(RedisCommand("BZPOPMIN").with(all: keys).with(timeout: timeout)) { try Answer.poppedMember($0) }
+    }
+
+    /// As `xread`, waiting for an entry; `$` is the id of the last there is.
+    /// Empty where none came in time.
+    @discardable
+    fn xread<V: RedisReadable>(_ streams: [String: String], count: Int? = none, timeout: Duration?, as type: V.Type) -> RedisRequest<(stream: String, entries: StreamEntry<V>[])[]> {
+        return request(RedisCommand("XREAD").with("COUNT", count).with("BLOCK", timeout?.waitedMilliseconds ?? 0).with { Self.addStreams(&$0, streams) }) { try Answer.streams($0) }
+    }
+
+    /// As `xreadgroup`, waiting for an entry. Empty where none came in time.
+    @discardable
+    fn xreadgroup<V: RedisReadable>(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false, timeout: Duration?, as type: V.Type) -> RedisRequest<(stream: String, entries: StreamEntry<V>[])[]> {
+        return request(RedisCommand("XREADGROUP", "GROUP", group, consumer).with("COUNT", count).with("BLOCK", timeout?.waitedMilliseconds ?? 0).with("NOACK", if: isAcknowledged).with { Self.addStreams(&$0, streams) }) { try Answer.streams($0) }
+    }
+}

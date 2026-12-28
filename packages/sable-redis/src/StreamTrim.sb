@@ -1,0 +1,40 @@
+module Redis
+
+/// Which entries of a stream are to go, the oldest first.
+///
+/// ```sable
+/// fn order(_ redis: RedisConnection) async throws {
+///     try await redis.xadd("orders", [("number", "17")], trim: .Longer(than: 100_000))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union StreamTrim: Sendable {
+    /// Those beyond so many. Some more may stay, which costs the server much
+    /// less than to go to the entry.
+    Longer(than: Int)
+
+    /// Those beyond so many, to the entry.
+    ExactlyLonger(than: Int)
+
+    /// Those before the id, which begins with a time in milliseconds. Some of
+    /// them may stay.
+    Before(String)
+
+    /// Those before the id, all of them.
+    ExactlyBefore(String)
+
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .Longer(let count)        => StreamTrim.add("MAXLEN", "~", "\(count)", to: &command)
+            case .ExactlyLonger(let count) => StreamTrim.add("MAXLEN", "=", "\(count)", to: &command)
+            case .Before(let id)           => StreamTrim.add("MINID", "~", id, to: &command)
+            case .ExactlyBefore(let id)    => StreamTrim.add("MINID", "=", id, to: &command)
+        }
+    }
+
+    static fn add(_ what: String, _ how: String, _ bound: String, to command: inout RedisCommand) {
+        command.add(what)
+        command.add(how)
+        command.add(bound)
+    }
+}

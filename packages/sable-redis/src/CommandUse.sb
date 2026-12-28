@@ -20,10 +20,12 @@ union CommandUse {
             case "BRPOP"        => .Alone
             case "BRPOPLPUSH"   => .Alone
             case "BLMOVE"       => .Alone
+            case "BLMOVEM"      => .Alone
             case "BLMPOP"       => .Alone
             case "BZPOPMIN"     => .Alone
             case "BZPOPMAX"     => .Alone
             case "BZMPOP"       => .Alone
+            case "BZMOVE"       => .Alone
             case "XREAD"        => blocks(command, from: 0) ? .Alone : .Shared
             case "XREADGROUP"   => blocks(command, from: 3) ? .Alone : .Shared
             case "WAIT"         => .Refused(why: ofOwnWrites)

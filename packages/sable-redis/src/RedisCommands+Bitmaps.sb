@@ -1,0 +1,40 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Bitmaps.sb: change that, and run it.
+extension RedisCommands {
+    /// How many bits are set.
+    public async fn bitcount(_ key: String) throws -> Int => try await run(SingleRequests().bitcount(key))
+
+    /// How many bits are set from one place to another, both of them included;
+    /// -1 is the last.
+    public async fn bitcount(_ key: String, from first: Int, to last: Int, _ unit: BitUnit = .Byte) throws -> Int => try await run(SingleRequests().bitcount(key, from: first, to: last, unit))
+
+    /// Reads and writes numbers of some bits, one after another: an answer for
+    /// each but `.Overflow`, which is none for a sum that did not fit and was
+    /// not to.
+    @discardable
+    public async fn bitfield(_ key: String, _ steps: BitField[]) throws -> Int?[] => try await run(SingleRequests().bitfield(key, steps))
+
+    /// Reads numbers of some bits, on a replica too. Each has a type and an
+    /// offset, as `BitField` says.
+    public async fn bitfieldRo(_ key: String, _ places: (type: String, offset: String)[]) throws -> Int[] => try await run(SingleRequests().bitfieldRo(key, places))
+
+    /// Makes a value of the bits of others, as long as the longest: how many
+    /// bytes that is.
+    @discardable
+    public async fn bitop(_ operation: BitOperation, into key: String, _ keys: String[]) throws -> Int => try await run(SingleRequests().bitop(operation, into: key, keys))
+
+    /// The first bit that is so; -1 where there is none.
+    public async fn bitpos(_ key: String, _ isSet: Bool) throws -> Int => try await run(SingleRequests().bitpos(key, isSet))
+
+    /// The first bit that is so from one place to another, both of them
+    /// included, counted from the first of all; -1 where there is none.
+    public async fn bitpos(_ key: String, _ isSet: Bool, from first: Int, to last: Int = -1, _ unit: BitUnit = .Byte) throws -> Int => try await run(SingleRequests().bitpos(key, isSet, from: first, to: last, unit))
+
+    /// Whether the bit is set; it is not beyond the end.
+    public async fn getbit(_ key: String, _ offset: Int) throws -> Bool => try await run(SingleRequests().getbit(key, offset))
+
+    /// Sets the bit, or clears it: whether it was set.
+    @discardable
+    public async fn setbit(_ key: String, _ offset: Int, _ isSet: Bool) throws -> Bool => try await run(SingleRequests().setbit(key, offset, isSet))
+}

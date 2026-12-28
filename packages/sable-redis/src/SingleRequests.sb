@@ -1,0 +1,6 @@
+module Redis
+
+// Requests to be run one at a time.
+struct SingleRequests: RedisRequests {
+    fn request<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T> => RedisRequest(command, read)
+}

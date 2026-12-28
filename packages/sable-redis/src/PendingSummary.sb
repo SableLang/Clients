@@ -1,0 +1,20 @@
+module Redis
+
+/// How much a consumer group was given and has not acknowledged.
+///
+/// ```sable
+/// fn backlog(_ redis: RedisConnection) async throws -> Int {
+///     return try await redis.xpending("orders", group: "billing").count
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct PendingSummary: Sendable {
+    public let count: Int
+
+    /// The first and the last id of them; none where there are none.
+    public let first: String?
+    public let last: String?
+
+    /// How many each consumer has.
+    public let consumers: [String: Int]
+}

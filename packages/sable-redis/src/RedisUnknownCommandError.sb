@@ -1,0 +1,45 @@
+module Redis
+
+import Sable.Text
+
+/// The server does not know the command: it is older than the command, or is
+/// another one that speaks the protocol, such as Valkey, which has not all that
+/// came to Redis after 7.2.
+///
+/// ```sable
+/// let error = RedisUnknownCommandError(command: "HGETEX", since: "8.0")
+/// assert(error.description() == "the server does not know HGETEX, which came with Redis 8.0")
+/// ```
+@derive(Equatable, Debug)
+public struct RedisUnknownCommandError: Error {
+    /// Its name, and that of the subcommand where it is what is not known.
+    public let command: String
+
+    /// The version of Redis that brought it; none where that is not known, or
+    /// is before 3.0.
+    public let since: String?
+
+    public init(command: String, since: String?) {
+        self.command = command
+        self.since = since
+    }
+
+    // The error as this one, if it says that the command is not known.
+    static fn from(_ error: RedisError, _ command: RedisCommand) -> RedisUnknownCommandError? {
+        if error.code != "ERR" {
+            return none
+        }
+
+        let name = command.name.uppercased()
+        if error.message.hasPrefix("unknown command") {
+            return RedisUnknownCommandError(command: name, since: CommandVersions.since[name])
+        } else if error.message.lowercased().hasPrefix("unknown subcommand"), let word = command.arguments.first, let text = try? String.fromUtf8(word) {
+            let whole = "\(name) \(text.uppercased())"
+            return RedisUnknownCommandError(command: whole, since: CommandVersions.since[whole])
+        }
+
+        return none
+    }
+
+    public fn description() -> String => "the server does not know \(command)" + (since.map { ", which came with Redis \($0)" } ?? "")
+}

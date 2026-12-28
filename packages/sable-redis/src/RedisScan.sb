@@ -1,0 +1,22 @@
+module Redis
+
+import Sable.Concurrency
+
+/// What a key space, or a large value, has, asked for a part at a time, so that
+/// the server serves others between.
+///
+/// What is there from the beginning to the end comes at least once, and may come
+/// more often; what comes or goes meanwhile may be in it or not.
+///
+/// ```sable
+/// fn forget(_ redis: RedisConnection) async throws {
+///     for try await key in redis.scan(matching: "session:*") {
+///         try await redis.unlink([key])
+///     }
+/// }
+/// ```
+public struct RedisScan<Element: Sendable>: AsyncSequence {
+    let next: @Sendable async (String) throws -> (String, Element[])
+
+    public fn makeAsyncIterator() -> RedisScanIterator<Element> => RedisScanIterator(next)
+}

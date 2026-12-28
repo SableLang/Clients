@@ -1,0 +1,88 @@
+module Redis
+
+import Sable.Time
+
+// Made by tools/make-redis-commands.py from SingleRequests+Blocking.sb: change that, and run it.
+extension RedisCommands {
+    /// As `lmove`, waiting for an element: none where none came in time.
+    @discardable
+    public async fn blmove<V: RedisReadable>(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd, timeout: Duration?, as type: V.Type) throws -> V? => try await run(SingleRequests().blmove(key, to: other, from: end, at: otherEnd, timeout: timeout, as: type))
+
+    /// As `lmove`, waiting for an element: none where none came in time.
+    @discardable
+    public async fn blmove(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd, timeout: Duration?) throws -> String? => try await run(SingleRequests().blmove(key, to: other, from: end, at: otherEnd, timeout: timeout, as: String.self))
+
+    /// As `lmpop`, waiting for an element: none where none came in time.
+    @discardable
+    public async fn blmpop<V: RedisReadable>(_ keys: String[], _ end: ListEnd, count: Int = 1, timeout: Duration?, as type: V.Type) throws -> (key: String, values: V[])? => try await run(SingleRequests().blmpop(keys, end, count: count, timeout: timeout, as: type))
+
+    /// As `lmpop`, waiting for an element: none where none came in time.
+    @discardable
+    public async fn blmpop(_ keys: String[], _ end: ListEnd, count: Int = 1, timeout: Duration?) throws -> (key: String, values: String[])? => try await run(SingleRequests().blmpop(keys, end, count: count, timeout: timeout, as: String.self))
+
+    /// Takes the first element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    public async fn blpop<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) throws -> (key: String, value: V)? => try await run(SingleRequests().blpop(keys, timeout: timeout, as: type))
+
+    /// Takes the first element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    public async fn blpop(_ keys: String[], timeout: Duration?) throws -> (key: String, value: String)? => try await run(SingleRequests().blpop(keys, timeout: timeout, as: String.self))
+
+    /// Takes the last element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    public async fn brpop<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) throws -> (key: String, value: V)? => try await run(SingleRequests().brpop(keys, timeout: timeout, as: type))
+
+    /// Takes the last element of the first of the lists that has any, waiting
+    /// for one: none where none came in time.
+    @discardable
+    public async fn brpop(_ keys: String[], timeout: Duration?) throws -> (key: String, value: String)? => try await run(SingleRequests().brpop(keys, timeout: timeout, as: String.self))
+
+    /// As `zmpop`, waiting for a member: none where none came in time.
+    @discardable
+    public async fn bzmpop<V: RedisReadable>(_ keys: String[], _ end: ScoreEnd, count: Int = 1, timeout: Duration?, as type: V.Type) throws -> (key: String, members: ScoredMember<V>[])? => try await run(SingleRequests().bzmpop(keys, end, count: count, timeout: timeout, as: type))
+
+    /// As `zmpop`, waiting for a member: none where none came in time.
+    @discardable
+    public async fn bzmpop(_ keys: String[], _ end: ScoreEnd, count: Int = 1, timeout: Duration?) throws -> (key: String, members: ScoredMember<String>[])? => try await run(SingleRequests().bzmpop(keys, end, count: count, timeout: timeout, as: String.self))
+
+    /// Takes the member with the highest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    public async fn bzpopmax<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) throws -> (key: String, member: ScoredMember<V>)? => try await run(SingleRequests().bzpopmax(keys, timeout: timeout, as: type))
+
+    /// Takes the member with the highest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    public async fn bzpopmax(_ keys: String[], timeout: Duration?) throws -> (key: String, member: ScoredMember<String>)? => try await run(SingleRequests().bzpopmax(keys, timeout: timeout, as: String.self))
+
+    /// Takes the member with the lowest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    public async fn bzpopmin<V: RedisReadable>(_ keys: String[], timeout: Duration?, as type: V.Type) throws -> (key: String, member: ScoredMember<V>)? => try await run(SingleRequests().bzpopmin(keys, timeout: timeout, as: type))
+
+    /// Takes the member with the lowest score of the first of them that has
+    /// any, waiting for one: none where none came in time.
+    @discardable
+    public async fn bzpopmin(_ keys: String[], timeout: Duration?) throws -> (key: String, member: ScoredMember<String>)? => try await run(SingleRequests().bzpopmin(keys, timeout: timeout, as: String.self))
+
+    /// As `xread`, waiting for an entry; `$` is the id of the last there is.
+    /// Empty where none came in time.
+    @discardable
+    public async fn xread<V: RedisReadable>(_ streams: [String: String], count: Int? = none, timeout: Duration?, as type: V.Type) throws -> (stream: String, entries: StreamEntry<V>[])[] => try await run(SingleRequests().xread(streams, count: count, timeout: timeout, as: type))
+
+    /// As `xread`, waiting for an entry; `$` is the id of the last there is.
+    /// Empty where none came in time.
+    @discardable
+    public async fn xread(_ streams: [String: String], count: Int? = none, timeout: Duration?) throws -> (stream: String, entries: StreamEntry<String>[])[] => try await run(SingleRequests().xread(streams, count: count, timeout: timeout, as: String.self))
+
+    /// As `xreadgroup`, waiting for an entry. Empty where none came in time.
+    @discardable
+    public async fn xreadgroup<V: RedisReadable>(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false, timeout: Duration?, as type: V.Type) throws -> (stream: String, entries: StreamEntry<V>[])[] => try await run(SingleRequests().xreadgroup(streams, group: group, consumer: consumer, count: count, isAcknowledged: isAcknowledged, timeout: timeout, as: type))
+
+    /// As `xreadgroup`, waiting for an entry. Empty where none came in time.
+    @discardable
+    public async fn xreadgroup(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false, timeout: Duration?) throws -> (stream: String, entries: StreamEntry<String>[])[] => try await run(SingleRequests().xreadgroup(streams, group: group, consumer: consumer, count: count, isAcknowledged: isAcknowledged, timeout: timeout, as: String.self))
+}

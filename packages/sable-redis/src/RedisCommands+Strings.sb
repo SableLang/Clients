@@ -1,0 +1,110 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Strings.sb: change that, and run it.
+extension RedisCommands {
+    /// Adds to the end of the value: how many bytes it has now.
+    @discardable
+    public async fn append<A: RedisArgument>(_ key: String, _ value: A) throws -> Int => try await run(SingleRequests().append(key, value))
+
+    /// One less, from 0 where there is no key: what it is now.
+    @discardable
+    public async fn decr(_ key: String) throws -> Int => try await run(SingleRequests().decr(key))
+
+    /// So much less: what it is now.
+    @discardable
+    public async fn decrby(_ key: String, _ amount: Int) throws -> Int => try await run(SingleRequests().decrby(key, amount))
+
+    /// The value; none where there is no key.
+    public async fn get<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().get(key, as: type))
+
+    /// The value; none where there is no key.
+    public async fn get(_ key: String) throws -> String? => try await run(SingleRequests().get(key))
+
+    /// The value, whose key is deleted.
+    @discardable
+    public async fn getdel<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().getdel(key, as: type))
+
+    /// The value, whose key is deleted.
+    @discardable
+    public async fn getdel(_ key: String) throws -> String? => try await run(SingleRequests().getdel(key))
+
+    /// The value, whose key ends then from now on.
+    @discardable
+    public async fn getex<V: RedisReadable>(_ key: String, expires: RedisExpiry, as type: V.Type) throws -> V? => try await run(SingleRequests().getex(key, expires: expires, as: type))
+
+    /// The value, whose key ends then from now on.
+    @discardable
+    public async fn getex(_ key: String, expires: RedisExpiry) throws -> String? => try await run(SingleRequests().getex(key, expires: expires))
+
+    /// The bytes from one place to another, both of them included; -1 is the
+    /// last.
+    public async fn getrange<V: RedisReadable>(_ key: String, from first: Int, to last: Int, as type: V.Type) throws -> V => try await run(SingleRequests().getrange(key, from: first, to: last, as: type))
+
+    /// The bytes from one place to another, both of them included; -1 is the
+    /// last.
+    public async fn getrange(_ key: String, from first: Int, to last: Int) throws -> String => try await run(SingleRequests().getrange(key, from: first, to: last))
+
+    /// One more, from 0 where there is no key: what it is now.
+    @discardable
+    public async fn incr(_ key: String) throws -> Int => try await run(SingleRequests().incr(key))
+
+    /// So much more: what it is now.
+    @discardable
+    public async fn incrby(_ key: String, _ amount: Int) throws -> Int => try await run(SingleRequests().incrby(key, amount))
+
+    /// So much more: what it is now.
+    @discardable
+    public async fn incrbyfloat(_ key: String, _ amount: F64) throws -> F64 => try await run(SingleRequests().incrbyfloat(key, amount))
+
+    /// The longest text that is within both values in its order, though not in
+    /// one piece.
+    public async fn lcs<V: RedisReadable>(_ key: String, _ other: String, as type: V.Type) throws -> V => try await run(SingleRequests().lcs(key, other, as: type))
+
+    /// The longest text that is within both values in its order, though not in
+    /// one piece.
+    public async fn lcs(_ key: String, _ other: String) throws -> String => try await run(SingleRequests().lcs(key, other))
+
+    /// How long that is, in bytes.
+    public async fn lcsLength(_ key: String, _ other: String) throws -> Int => try await run(SingleRequests().lcsLength(key, other))
+
+    /// The values of the keys, in their order.
+    public async fn mget<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> V?[] => try await run(SingleRequests().mget(keys, as: type))
+
+    /// The values of the keys, in their order.
+    public async fn mget(_ keys: String[]) throws -> String?[] => try await run(SingleRequests().mget(keys))
+
+    /// Sets all of them at once.
+    public async fn mset<A: RedisArgument>(_ values: [String: A]) throws {
+        try await run(SingleRequests().mset(values))
+    }
+
+    /// Sets all of them at once, where there is none of them: whether it did.
+    @discardable
+    public async fn msetnx<A: RedisArgument>(_ values: [String: A]) throws -> Bool => try await run(SingleRequests().msetnx(values))
+
+    /// Sets the value, whatever there was.
+    public async fn set<A: RedisArgument>(_ key: String, _ value: A, expires: RedisExpiry = .Never) throws {
+        try await run(SingleRequests().set(key, value, expires: expires))
+    }
+
+    /// Sets the value where the condition is met: whether it is.
+    @discardable
+    public async fn set<A: RedisArgument>(_ key: String, _ value: A, when condition: SetCondition, expires: RedisExpiry = .Never) throws -> Bool => try await run(SingleRequests().set(key, value, when: condition, expires: expires))
+
+    /// Sets the value: what there was before. With a condition, from Redis 7.0
+    /// on, that says whether it was met.
+    @discardable
+    public async fn setGet<A: RedisArgument, V: RedisReadable>(_ key: String, _ value: A, when condition: SetCondition? = none, expires: RedisExpiry = .Never, as type: V.Type) throws -> V? => try await run(SingleRequests().setGet(key, value, when: condition, expires: expires, as: type))
+
+    /// Sets the value: what there was before. With a condition, from Redis 7.0
+    /// on, that says whether it was met.
+    @discardable
+    public async fn setGet<A: RedisArgument>(_ key: String, _ value: A, when condition: SetCondition? = none, expires: RedisExpiry = .Never) throws -> String? => try await run(SingleRequests().setGet(key, value, when: condition, expires: expires))
+
+    /// Writes over the value from the place on: how many bytes it has now.
+    @discardable
+    public async fn setrange<A: RedisArgument>(_ key: String, at offset: Int, _ value: A) throws -> Int => try await run(SingleRequests().setrange(key, at: offset, value))
+
+    /// How many bytes the value has; 0 where there is no key.
+    public async fn strlen(_ key: String) throws -> Int => try await run(SingleRequests().strlen(key))
+}

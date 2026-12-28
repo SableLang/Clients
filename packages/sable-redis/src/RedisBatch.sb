@@ -1,0 +1,77 @@
+module Redis
+
+/// Commands sent together, in their order and in one round trip, however many
+/// there are. It has every command as a method, which gives the request, and
+/// that has the answer once the batch was sent.
+///
+/// They are no transaction: others' commands may run between them, and one that
+/// fails does not keep the next from running.
+///
+/// ```sable
+/// fn names(_ redis: RedisConnection, _ ids: Int[]) async throws -> String?[] {
+///     let batch = redis.batch()
+///     let names = ids.map { batch.hget("user:\($0)", "name") }
+///     try await batch.send()
+///     return try names.map { try $0.get() }
+/// }
+/// ```
+public final class RedisBatch: RedisRequests {
+    let commands: any RedisCommands
+    var waiting: RedisCommand[] = []
+    var answers: ((Outcome<RedisValue, any Error>) -> ())[] = []
+
+    init(_ commands: any RedisCommands) {
+        self.commands = commands
+    }
+
+    /// How many commands are to be sent.
+    public var count: Int => waiting.count
+
+    public fn request<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T> {
+        let request = RedisRequest(command, read)
+        waiting.append(command)
+        answers.append { request.answer = $0 }
+        return request
+    }
+
+    /// Any command, which may be one that has no method.
+    public fn execute(_ command: RedisCommand) -> RedisRequest<RedisValue> => request(command) { $0 }
+
+    /// Sends the commands and waits for all of their answers. Then it throws
+    /// the first error among them, if there is one; the answers of the others
+    /// are there all the same. The batch is empty after, and may be used again.
+    ///
+    /// Commands that block their connection are refused before any is sent.
+    public async fn send() throws {
+        if waiting.isEmpty {
+            return
+        }
+
+        let sent = waiting
+        let takers = answers
+        waiting = []
+        answers = []
+        let outcomes: Outcome<RedisValue, any Error>[]
+        do {
+            outcomes = try await commands.execute(sent)
+        } catch {
+            for taker in takers {
+                taker(.Err(error))
+            }
+
+            throw error
+        }
+
+        var failure: (any Error)? = none
+        for i in 0..<takers.count {
+            takers[i](outcomes[i])
+            if failure == none {
+                failure = outcomes[i].error
+            }
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+}

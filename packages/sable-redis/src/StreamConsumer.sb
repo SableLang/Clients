@@ -1,0 +1,19 @@
+module Redis
+
+import Sable.Time
+
+/// A consumer of a group of a stream.
+///
+/// ```sable
+/// fn gone(_ redis: RedisConnection) async throws -> StreamConsumer[] {
+///     return try await redis.xinfoConsumers("orders", group: "billing").filter { $0.idle > .hours(1) }
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct StreamConsumer: Sendable {
+    public let name: String
+    public let pendingCount: Int
+
+    /// Since it last asked for something.
+    public let idle: Duration
+}

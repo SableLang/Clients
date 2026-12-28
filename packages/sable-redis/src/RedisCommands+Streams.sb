@@ -1,0 +1,130 @@
+module Redis
+
+import Sable.Time
+
+// Made by tools/make-redis-commands.py from RedisRequests+Streams.sb: change that, and run it.
+extension RedisCommands {
+    /// Says that the entries were dealt with: how many of them were pending.
+    @discardable
+    public async fn xack(_ key: String, group: String, _ ids: String[]) throws -> Int => try await run(SingleRequests().xack(key, group: group, ids))
+
+    /// Adds an entry: its id, which the server makes unless it is given.
+    @discardable
+    public async fn xadd<A: RedisArgument>(_ key: String, _ fields: (String, A)[], id: String = "*", trim: StreamTrim? = none) throws -> String => try await run(SingleRequests().xadd(key, fields, id: id, trim: trim))
+
+    /// As `xadd`, where there is a stream: none where there is none.
+    @discardable
+    public async fn xaddExisting<A: RedisArgument>(_ key: String, _ fields: (String, A)[], id: String = "*", trim: StreamTrim? = none) throws -> String? => try await run(SingleRequests().xaddExisting(key, fields, id: id, trim: trim))
+
+    /// Gives the consumer entries that were given to others, and are pending
+    /// for at least so long.
+    @discardable
+    public async fn xautoclaim<V: RedisReadable>(_ key: String, group: String, consumer: String, idle: Duration, from start: String = "0-0", count: Int? = none, as type: V.Type) throws -> ClaimedEntries<V> => try await run(SingleRequests().xautoclaim(key, group: group, consumer: consumer, idle: idle, from: start, count: count, as: type))
+
+    /// Gives the consumer entries that were given to others, and are pending
+    /// for at least so long.
+    @discardable
+    public async fn xautoclaim(_ key: String, group: String, consumer: String, idle: Duration, from start: String = "0-0", count: Int? = none) throws -> ClaimedEntries<String> => try await run(SingleRequests().xautoclaim(key, group: group, consumer: consumer, idle: idle, from: start, count: count))
+
+    /// Gives the consumer the entries, where they are pending for at least so
+    /// long: those it was given.
+    @discardable
+    public async fn xclaim<V: RedisReadable>(_ key: String, group: String, consumer: String, idle: Duration, _ ids: String[], as type: V.Type) throws -> StreamEntry<V>[] => try await run(SingleRequests().xclaim(key, group: group, consumer: consumer, idle: idle, ids, as: type))
+
+    /// Gives the consumer the entries, where they are pending for at least so
+    /// long: those it was given.
+    @discardable
+    public async fn xclaim(_ key: String, group: String, consumer: String, idle: Duration, _ ids: String[]) throws -> StreamEntry<String>[] => try await run(SingleRequests().xclaim(key, group: group, consumer: consumer, idle: idle, ids))
+
+    /// Deletes the entries: how many there were.
+    @discardable
+    public async fn xdel(_ key: String, _ ids: String[]) throws -> Int => try await run(SingleRequests().xdel(key, ids))
+
+    /// Makes a consumer group, which is given what comes after the id: `$` is
+    /// the last there is, `0` gives it all.
+    public async fn xgroupCreate(_ key: String, group: String, from id: String = "$", createsStream: Bool = false) throws {
+        try await run(SingleRequests().xgroupCreate(key, group: group, from: id, createsStream: createsStream))
+    }
+
+    /// Makes a consumer, as the first read of one does too: whether it is new.
+    @discardable
+    public async fn xgroupCreateConsumer(_ key: String, group: String, consumer: String) throws -> Bool => try await run(SingleRequests().xgroupCreateConsumer(key, group: group, consumer: consumer))
+
+    /// Deletes a consumer: how many entries were pending with it, which nobody
+    /// is given any more.
+    @discardable
+    public async fn xgroupDelConsumer(_ key: String, group: String, consumer: String) throws -> Int => try await run(SingleRequests().xgroupDelConsumer(key, group: group, consumer: consumer))
+
+    /// Deletes a consumer group: whether there was one.
+    @discardable
+    public async fn xgroupDestroy(_ key: String, group: String) throws -> Bool => try await run(SingleRequests().xgroupDestroy(key, group: group))
+
+    /// Has the group go on after the id.
+    public async fn xgroupSetId(_ key: String, group: String, to id: String) throws {
+        try await run(SingleRequests().xgroupSetId(key, group: group, to: id))
+    }
+
+    /// The consumers of a group.
+    public async fn xinfoConsumers(_ key: String, group: String) throws -> StreamConsumer[] => try await run(SingleRequests().xinfoConsumers(key, group: group))
+
+    /// The consumer groups.
+    public async fn xinfoGroups(_ key: String) throws -> StreamGroup[] => try await run(SingleRequests().xinfoGroups(key))
+
+    /// What there is to say of the stream.
+    public async fn xinfoStream(_ key: String) throws -> StreamInfo => try await run(SingleRequests().xinfoStream(key))
+
+    /// How many entries there are.
+    public async fn xlen(_ key: String) throws -> Int => try await run(SingleRequests().xlen(key))
+
+    /// How many entries of the group are pending, and with whom.
+    public async fn xpending(_ key: String, group: String) throws -> PendingSummary => try await run(SingleRequests().xpending(key, group: group))
+
+    /// The entries of the group that are pending, those of one consumer alone
+    /// where it is said, and for at least so long.
+    public async fn xpendingEntries(_ key: String, group: String, from first: String = "-", to last: String = "+", count: Int, consumer: String? = none, idle: Duration? = none) throws -> PendingEntry[] => try await run(SingleRequests().xpendingEntries(key, group: group, from: first, to: last, count: count, consumer: consumer, idle: idle))
+
+    /// The entries from one id to another, both of them included; `(` before an
+    /// id leaves it out.
+    public async fn xrange<V: RedisReadable>(_ key: String, from first: String = "-", to last: String = "+", count: Int? = none, as type: V.Type) throws -> StreamEntry<V>[] => try await run(SingleRequests().xrange(key, from: first, to: last, count: count, as: type))
+
+    /// The entries from one id to another, both of them included; `(` before an
+    /// id leaves it out.
+    public async fn xrange(_ key: String, from first: String = "-", to last: String = "+", count: Int? = none) throws -> StreamEntry<String>[] => try await run(SingleRequests().xrange(key, from: first, to: last, count: count))
+
+    /// The entries after the ids given for each of the streams. A stream
+    /// without any is not in the answer.
+    public async fn xread<V: RedisReadable>(_ streams: [String: String], count: Int? = none, as type: V.Type) throws -> (stream: String, entries: StreamEntry<V>[])[] => try await run(SingleRequests().xread(streams, count: count, as: type))
+
+    /// The entries after the ids given for each of the streams. A stream
+    /// without any is not in the answer.
+    public async fn xread(_ streams: [String: String], count: Int? = none) throws -> (stream: String, entries: StreamEntry<String>[])[] => try await run(SingleRequests().xread(streams, count: count))
+
+    /// Gives the consumer entries of the streams, which are pending until
+    /// `xack`: those no other of the group was given for the id `>`, and its
+    /// own that are pending after any other. `isAcknowledged` says that none is
+    /// to be pending.
+    @discardable
+    public async fn xreadgroup<V: RedisReadable>(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false, as type: V.Type) throws -> (stream: String, entries: StreamEntry<V>[])[] => try await run(SingleRequests().xreadgroup(streams, group: group, consumer: consumer, count: count, isAcknowledged: isAcknowledged, as: type))
+
+    /// Gives the consumer entries of the streams, which are pending until
+    /// `xack`: those no other of the group was given for the id `>`, and its
+    /// own that are pending after any other. `isAcknowledged` says that none is
+    /// to be pending.
+    @discardable
+    public async fn xreadgroup(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false) throws -> (stream: String, entries: StreamEntry<String>[])[] => try await run(SingleRequests().xreadgroup(streams, group: group, consumer: consumer, count: count, isAcknowledged: isAcknowledged))
+
+    /// As `xrange`, the last first.
+    public async fn xrevrange<V: RedisReadable>(_ key: String, from last: String = "+", to first: String = "-", count: Int? = none, as type: V.Type) throws -> StreamEntry<V>[] => try await run(SingleRequests().xrevrange(key, from: last, to: first, count: count, as: type))
+
+    /// As `xrange`, the last first.
+    public async fn xrevrange(_ key: String, from last: String = "+", to first: String = "-", count: Int? = none) throws -> StreamEntry<String>[] => try await run(SingleRequests().xrevrange(key, from: last, to: first, count: count))
+
+    /// Has the ids go on after this one.
+    public async fn xsetid(_ key: String, _ id: String) throws {
+        try await run(SingleRequests().xsetid(key, id))
+    }
+
+    /// Deletes the oldest entries: how many it was.
+    @discardable
+    public async fn xtrim(_ key: String, _ trim: StreamTrim) throws -> Int => try await run(SingleRequests().xtrim(key, trim))
+}

@@ -1,0 +1,18 @@
+module Redis
+
+/// What the server says of a stream.
+///
+/// ```sable
+/// fn groups(_ redis: RedisConnection) async throws -> Int {
+///     return try await redis.xinfoStream("orders").groupCount
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct StreamInfo: Sendable {
+    public let length: Int
+    public let groupCount: Int
+    public let lastId: String
+
+    /// All it said, by its names.
+    public let all: [String: RedisValue]
+}

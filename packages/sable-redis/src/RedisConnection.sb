@@ -15,22 +15,25 @@ import Wire
 /// A lost connection is made again, with growing pauses. A command that was not
 /// sent waits for it (`RedisSettings.outageTimeout`). One that was may have run,
 /// and fails with `RedisConnectionError.Lost`, unless
-/// `RedisCommand.isRepeatable` says it can be sent again.
+/// `RedisCommand.isRepeatable` says it can be sent again, as the methods do that
+/// only read.
 ///
 /// A command that blocks its connection, `BLPOP` or `XREAD … BLOCK`, goes to one
 /// of its own, which is kept for the next. One that would change the connection
 /// for all, such as `SELECT` or `SUBSCRIBE`, is refused.
 ///
+/// `RedisCommands` has the commands as methods, and `execute` sends any other.
+///
 /// It is closed by `close()`, or as the last one lets go of it.
 ///
 /// ```sable
-/// fn visits(_ page: String) async throws -> Int? {
+/// fn visits(_ page: String) async throws -> Int {
 ///     let redis = try await RedisConnection.connect(try RedisSettings.parse("redis://localhost"))
-///     return try await redis.execute(RedisCommand("INCR", "visits:\(page)")).integer
+///     return try await redis.incr("visits:\(page)")
 /// }
 /// ```
 @immutable
-public final class RedisConnection {
+public final class RedisConnection: RedisCommands {
     let keeper: ConnectionKeeper
 
     init(_ keeper: ConnectionKeeper) {
@@ -65,8 +68,8 @@ public final class RedisConnection {
     }
 
     /// The server's answer to the command. It throws the `RedisError` where that
-    /// is one; `RedisConnectionError` where there is no answer; and
-    /// `CancellationError`. Errors within an answer are in it.
+    /// is one, or `RedisUnknownCommandError`; `RedisConnectionError` where there
+    /// is no answer; and `CancellationError`. Errors within an answer are in it.
     public async fn execute(_ command: RedisCommand) throws -> RedisValue {
         let value = match CommandUse.of(command) {
             case .Shared           => try await keeper.queue.execute(command)
@@ -74,11 +77,43 @@ public final class RedisConnection {
             case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
         }
 
-        if let error = value.error {
-            throw error
+        return try Self.outcome(value, of: command).get()
+    }
+
+    /// The answers to the commands, which are sent together: each its own, or
+    /// what `execute` would throw for it. It throws where none was sent: for one
+    /// that cannot be on a shared connection, or without room for all.
+    public async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        for command in commands {
+            match CommandUse.of(command) {
+                case .Shared           => { }
+                case .Alone            => throw RedisConnectionError.NotShared(command: command.name, why: "it would hold up the others it is sent with")
+                case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
+            }
         }
 
-        return value
+        var all: Outcome<RedisValue, any Error>[] = []
+        for outcome in try await keeper.queue.execute(commands) {
+            if let value = outcome.ok {
+                all.append(Self.outcome(value, of: commands[all.count]))
+            } else {
+                all.append(.Err(outcome.error!))
+            }
+        }
+
+        return all
+    }
+
+    static fn outcome(_ value: RedisValue, of command: RedisCommand) -> Outcome<RedisValue, any Error> {
+        guard let error = value.error else {
+            return .Ok(value)
+        }
+
+        if let unknown = RedisUnknownCommandError.from(error, command) {
+            return .Err(unknown)
+        }
+
+        return .Err(error)
     }
 
     /// How many commands wait to be sent or answered, without those that wait

@@ -15,8 +15,17 @@ module Redis
 // in; and `ConnectionKeeper` makes another when it is lost, and has those of
 // commands that block (`CommandUse` tells which do).
 //
-// Planned in #41 to #45 and #47: commands as methods, transactions, messages
-// and the rest. The DistributedCache for Sable.Caching (#46) does not belong
+// The commands as methods are here (#41). Each is written once, as a method of
+// `RedisRequests` that gives a `RedisRequest`: a command and how its answer is
+// read (`Answer`). A `RedisBatch` sends requests together. `RedisCommands` has
+// the same methods, which run at once, and which tools/make-redis-commands.py
+// writes. They were written by hand from what a server tells of its
+// commands (COMMAND DOCS), and not made of the description files in Redis's
+// repository, whose licenses since Redis 8 do not fit this one's. A `RedisScan` goes through what is large
+// a part at a time. `CommandVersions` says which Redis brought a command.
+//
+// Planned in #42 to #45 and #47: transactions, messages and the rest. The
+// DistributedCache for Sable.Caching (#46) does not belong
 // here: it is a package of its own, so that this one does not need
 // Sable.Caching. StackExchange.Redis is the .NET counterpart.
 //

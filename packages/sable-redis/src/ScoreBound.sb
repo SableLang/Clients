@@ -1,0 +1,28 @@
+module Redis
+
+/// An end of a range of scores.
+///
+/// ```sable
+/// fn passed(_ redis: RedisConnection) async throws -> Int {
+///     return try await redis.zcount("scores", from: .Excluding(50), to: .Highest)
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union ScoreBound: Sendable {
+    /// Below every score.
+    Lowest
+    Including(F64)
+    Excluding(F64)
+
+    /// Above every score.
+    Highest
+
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .Lowest               => command.add("-inf")
+            case .Highest              => command.add("+inf")
+            case .Including(let score) => command.add(score)
+            case .Excluding(let score) => command.add("(\(RedisCommand.text(of: score))")
+        }
+    }
+}

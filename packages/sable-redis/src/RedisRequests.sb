@@ -1,0 +1,36 @@
+module Redis
+
+/// The commands of Redis as methods, each of which gives a request: what a batch
+/// has. `RedisCommands` has the same ones, which run at once.
+///
+/// A method has the name of its command in lower case, with a word for a
+/// subcommand (`xgroupCreate`) or for a form with another answer
+/// (`zrangeWithScores`). Times are to the millisecond: `expire` sends `PEXPIRE`.
+/// Values are texts, or of the type said by `as:`.
+///
+/// There are none for what Redis calls deprecated, as `set` has all of `SETEX`,
+/// none for `MIGRATE`, and none yet for what came after Redis 8.0.
+/// `RedisCommand` sends those.
+///
+/// ```sable
+/// fn both(_ redis: RedisConnection) async throws -> Int? {
+///     let batch = redis.batch()
+///     batch.set("visits", 5)
+///     let visits = batch.get("visits", as: Int.self)
+///     try await batch.send()
+///     return try visits.get()
+/// }
+/// ```
+public protocol RedisRequests {
+    /// The request of the command, whose answer is read so.
+    fn request<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T>
+}
+
+extension RedisRequests {
+    // A request of a command that reads alone, and so can always be sent again.
+    fn reading<T>(_ command: RedisCommand, _ read: @escaping (RedisValue) throws -> T) -> RedisRequest<T> {
+        var repeatable = command
+        repeatable.isRepeatable = true
+        return request(repeatable, read)
+    }
+}

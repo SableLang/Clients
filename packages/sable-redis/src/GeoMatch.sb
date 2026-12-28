@@ -1,0 +1,23 @@
+module Redis
+
+/// A member a search found, how far it is from the center, in the unit of the
+/// search, and where.
+///
+/// ```sable
+/// fn nearest(_ redis: RedisConnection) async throws -> F64? {
+///     let found = try await redis.geosearchWithPositions("cities", around: .Member("Brno"), within: .Radius(100, .Kilometers), order: .Ascending)
+///     return found.count > 1 ? found[1].distance : none
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct GeoMatch<V: Sendable>: Sendable {
+    public let member: V
+    public let distance: F64
+    public let position: GeoPosition
+
+    init(_ member: V, _ distance: F64, _ position: GeoPosition) {
+        self.member = member
+        self.distance = distance
+        self.position = position
+    }
+}

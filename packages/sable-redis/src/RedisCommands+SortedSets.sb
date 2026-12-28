@@ -1,0 +1,178 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+SortedSets.sb: change that, and run it.
+extension RedisCommands {
+    /// Adds the members, or gives them another score: how many of them are new,
+    /// or, where it `countsChanged`, new or of another score.
+    @discardable
+    public async fn zadd<A: RedisArgument & Hashable>(_ key: String, _ members: [A: F64], when condition: ZaddCondition? = none, countsChanged: Bool = false) throws -> Int => try await run(SingleRequests().zadd(key, members, when: condition, countsChanged: countsChanged))
+
+    /// So much more for the member, from 0 where it is none, if the condition
+    /// is met: its score now; none where it is not.
+    @discardable
+    public async fn zaddIncr<A: RedisArgument>(_ key: String, _ member: A, _ amount: F64, when condition: ZaddCondition) throws -> F64? => try await run(SingleRequests().zaddIncr(key, member, amount, when: condition))
+
+    /// How many members there are.
+    public async fn zcard(_ key: String) throws -> Int => try await run(SingleRequests().zcard(key))
+
+    /// How many members have a score in the range.
+    public async fn zcount(_ key: String, from low: ScoreBound, to high: ScoreBound) throws -> Int => try await run(SingleRequests().zcount(key, from: low, to: high))
+
+    /// The members of the first that are in none of the others.
+    public async fn zdiff<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> V[] => try await run(SingleRequests().zdiff(keys, as: type))
+
+    /// The members of the first that are in none of the others.
+    public async fn zdiff(_ keys: String[]) throws -> String[] => try await run(SingleRequests().zdiff(keys))
+
+    /// As `zdiff`, with their scores.
+    public async fn zdiffWithScores<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zdiffWithScores(keys, as: type))
+
+    /// As `zdiff`, with their scores.
+    public async fn zdiffWithScores(_ keys: String[]) throws -> ScoredMember<String>[] => try await run(SingleRequests().zdiffWithScores(keys))
+
+    /// As `zdiff`, into a sorted set: how many there are.
+    @discardable
+    public async fn zdiffstore(into key: String, _ keys: String[]) throws -> Int => try await run(SingleRequests().zdiffstore(into: key, keys))
+
+    /// So much more for the member, from 0 where it is none: its score now.
+    @discardable
+    public async fn zincrby<A: RedisArgument>(_ key: String, _ member: A, _ amount: F64) throws -> F64 => try await run(SingleRequests().zincrby(key, member, amount))
+
+    /// The members that are in all of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    public async fn zinter<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) throws -> V[] => try await run(SingleRequests().zinter(keys, weights: weights, aggregate: aggregate, as: type))
+
+    /// The members that are in all of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    public async fn zinter(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> String[] => try await run(SingleRequests().zinter(keys, weights: weights, aggregate: aggregate))
+
+    /// As `zinter`, with their scores.
+    public async fn zinterWithScores<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zinterWithScores(keys, weights: weights, aggregate: aggregate, as: type))
+
+    /// As `zinter`, with their scores.
+    public async fn zinterWithScores(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> ScoredMember<String>[] => try await run(SingleRequests().zinterWithScores(keys, weights: weights, aggregate: aggregate))
+
+    /// How many members are in all of them, counted up to the limit, 0 being
+    /// without one.
+    public async fn zintercard(_ keys: String[], limit: Int = 0) throws -> Int => try await run(SingleRequests().zintercard(keys, limit: limit))
+
+    /// As `zinter`, into a sorted set: how many there are.
+    @discardable
+    public async fn zinterstore(into key: String, _ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> Int => try await run(SingleRequests().zinterstore(into: key, keys, weights: weights, aggregate: aggregate))
+
+    /// How many members are in the range, where all have the same score.
+    public async fn zlexcount(_ key: String, from first: MemberBound, to last: MemberBound) throws -> Int => try await run(SingleRequests().zlexcount(key, from: first, to: last))
+
+    /// Takes members, up to the count, from an end of the first of them that
+    /// has any.
+    @discardable
+    public async fn zmpop<V: RedisReadable>(_ keys: String[], _ end: ScoreEnd, count: Int = 1, as type: V.Type) throws -> (key: String, members: ScoredMember<V>[])? => try await run(SingleRequests().zmpop(keys, end, count: count, as: type))
+
+    /// Takes members, up to the count, from an end of the first of them that
+    /// has any.
+    @discardable
+    public async fn zmpop(_ keys: String[], _ end: ScoreEnd, count: Int = 1) throws -> (key: String, members: ScoredMember<String>[])? => try await run(SingleRequests().zmpop(keys, end, count: count))
+
+    /// The score of each; none for what is no member.
+    public async fn zmscore<A: RedisArgument>(_ key: String, _ members: A[]) throws -> F64?[] => try await run(SingleRequests().zmscore(key, members))
+
+    /// Takes the members with the highest scores, up to the count, the highest
+    /// first.
+    @discardable
+    public async fn zpopmax<V: RedisReadable>(_ key: String, count: Int = 1, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zpopmax(key, count: count, as: type))
+
+    /// Takes the members with the highest scores, up to the count, the highest
+    /// first.
+    @discardable
+    public async fn zpopmax(_ key: String, count: Int = 1) throws -> ScoredMember<String>[] => try await run(SingleRequests().zpopmax(key, count: count))
+
+    /// Takes the members with the lowest scores, up to the count, the lowest
+    /// first.
+    @discardable
+    public async fn zpopmin<V: RedisReadable>(_ key: String, count: Int = 1, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zpopmin(key, count: count, as: type))
+
+    /// Takes the members with the lowest scores, up to the count, the lowest
+    /// first.
+    @discardable
+    public async fn zpopmin(_ key: String, count: Int = 1) throws -> ScoredMember<String>[] => try await run(SingleRequests().zpopmin(key, count: count))
+
+    /// Any member; none where there are none.
+    public async fn zrandmember<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().zrandmember(key, as: type))
+
+    /// Any member; none where there are none.
+    public async fn zrandmember(_ key: String) throws -> String? => try await run(SingleRequests().zrandmember(key))
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    public async fn zrandmember<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> V[] => try await run(SingleRequests().zrandmember(key, count: count, as: type))
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    public async fn zrandmember(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().zrandmember(key, count: count))
+
+    /// As `zrandmember`, with their scores.
+    public async fn zrandmemberWithScores<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zrandmemberWithScores(key, count: count, as: type))
+
+    /// As `zrandmember`, with their scores.
+    public async fn zrandmemberWithScores(_ key: String, count: Int) throws -> ScoredMember<String>[] => try await run(SingleRequests().zrandmemberWithScores(key, count: count))
+
+    /// The members of the range, the lowest first, or the highest where it is
+    /// reversed. A limit is for scores and members alone.
+    public async fn zrange<V: RedisReadable>(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none, as type: V.Type) throws -> V[] => try await run(SingleRequests().zrange(key, range, isReversed: isReversed, limit: limit, as: type))
+
+    /// The members of the range, the lowest first, or the highest where it is
+    /// reversed. A limit is for scores and members alone.
+    public async fn zrange(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) throws -> String[] => try await run(SingleRequests().zrange(key, range, isReversed: isReversed, limit: limit))
+
+    /// As `zrange`, with their scores, which a range of members does not have.
+    public async fn zrangeWithScores<V: RedisReadable>(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zrangeWithScores(key, range, isReversed: isReversed, limit: limit, as: type))
+
+    /// As `zrange`, with their scores, which a range of members does not have.
+    public async fn zrangeWithScores(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) throws -> ScoredMember<String>[] => try await run(SingleRequests().zrangeWithScores(key, range, isReversed: isReversed, limit: limit))
+
+    /// As `zrange`, into a sorted set: how many there are.
+    @discardable
+    public async fn zrangestore(into other: String, _ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) throws -> Int => try await run(SingleRequests().zrangestore(into: other, key, range, isReversed: isReversed, limit: limit))
+
+    /// The place of the member, the lowest being 0; none where it is none.
+    public async fn zrank<A: RedisArgument>(_ key: String, _ member: A) throws -> Int? => try await run(SingleRequests().zrank(key, member))
+
+    /// As `zrank`, with its score.
+    public async fn zrankWithScore<A: RedisArgument>(_ key: String, _ member: A) throws -> (rank: Int, score: F64)? => try await run(SingleRequests().zrankWithScore(key, member))
+
+    /// Removes the members: how many there were.
+    @discardable
+    public async fn zrem<A: RedisArgument>(_ key: String, _ members: A[]) throws -> Int => try await run(SingleRequests().zrem(key, members))
+
+    /// Removes the members of the range: how many there were. It is
+    /// `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE` or `ZREMRANGEBYLEX`.
+    @discardable
+    public async fn zremrange(_ key: String, _ range: SortedRange) throws -> Int => try await run(SingleRequests().zremrange(key, range))
+
+    /// The place of the member, the highest being 0; none where it is none.
+    public async fn zrevrank<A: RedisArgument>(_ key: String, _ member: A) throws -> Int? => try await run(SingleRequests().zrevrank(key, member))
+
+    /// As `zrevrank`, with its score.
+    public async fn zrevrankWithScore<A: RedisArgument>(_ key: String, _ member: A) throws -> (rank: Int, score: F64)? => try await run(SingleRequests().zrevrankWithScore(key, member))
+
+    /// The score of the member; none where it is none.
+    public async fn zscore<A: RedisArgument>(_ key: String, _ member: A) throws -> F64? => try await run(SingleRequests().zscore(key, member))
+
+    /// The members that are in any of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    public async fn zunion<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) throws -> V[] => try await run(SingleRequests().zunion(keys, weights: weights, aggregate: aggregate, as: type))
+
+    /// The members that are in any of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    public async fn zunion(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> String[] => try await run(SingleRequests().zunion(keys, weights: weights, aggregate: aggregate))
+
+    /// As `zunion`, with their scores.
+    public async fn zunionWithScores<V: RedisReadable>(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum, as type: V.Type) throws -> ScoredMember<V>[] => try await run(SingleRequests().zunionWithScores(keys, weights: weights, aggregate: aggregate, as: type))
+
+    /// As `zunion`, with their scores.
+    public async fn zunionWithScores(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> ScoredMember<String>[] => try await run(SingleRequests().zunionWithScores(keys, weights: weights, aggregate: aggregate))
+
+    /// As `zunion`, into a sorted set: how many there are.
+    @discardable
+    public async fn zunionstore(into key: String, _ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) throws -> Int => try await run(SingleRequests().zunionstore(into: key, keys, weights: weights, aggregate: aggregate))
+}

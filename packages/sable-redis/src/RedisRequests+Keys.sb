@@ -1,0 +1,193 @@
+module Redis
+
+import Sable.Time
+
+// Keys and when they end.
+extension RedisRequests {
+    /// Copies the value to another key: whether it did, which it does not where
+    /// there is one, unless it `replaces` it.
+    @discardable
+    public fn copy(_ key: String, to other: String, replaces: Bool = false) -> RedisRequest<Bool> {
+        return request(RedisCommand("COPY", key, other).with("REPLACE", if: replaces)) { try Answer.isDone($0) }
+    }
+
+    /// Deletes the keys: how many there were.
+    @discardable
+    public fn del(_ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("DEL").with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// The value in a form `restore` takes; none where there is no key.
+    @discardable
+    public fn dump(_ key: String) -> RedisRequest<U8[]?> {
+        return reading(RedisCommand("DUMP", key)) { try Answer.optional($0) }
+    }
+
+    /// How many of the keys there are, one named twice counted twice.
+    @discardable
+    public fn exists(_ keys: String[]) -> RedisRequest<Int> {
+        return reading(RedisCommand("EXISTS").with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// Has the key end after the time: whether it does now.
+    @discardable
+    public fn expire(_ key: String, in time: Duration, when condition: ExpiryCondition? = none) -> RedisRequest<Bool> {
+        return request(RedisCommand("PEXPIRE", key).with(time.wholeMilliseconds).with(all: (condition.map { [$0.word] } ?? []))) { try Answer.isDone($0) }
+    }
+
+    /// Has the key end at the time: whether it does now.
+    @discardable
+    public fn expire(_ key: String, at time: UtcDateTime, when condition: ExpiryCondition? = none) -> RedisRequest<Bool> {
+        return request(RedisCommand("PEXPIREAT", key).with(time.unixMilliseconds).with(all: (condition.map { [$0.word] } ?? []))) { try Answer.isDone($0) }
+    }
+
+    /// When the key ends.
+    @discardable
+    public fn expiretime(_ key: String) -> RedisRequest<RedisLifetime> {
+        return reading(RedisCommand("PEXPIRETIME", key)) { try Answer.end($0) }
+    }
+
+    /// All keys of the pattern. The server does nothing else meanwhile: `scan`
+    /// is for one that others use.
+    @discardable
+    public fn keys(_ pattern: String) -> RedisRequest<String[]> {
+        return reading(RedisCommand("KEYS", pattern)) { try Answer.all($0) }
+    }
+
+    /// Moves the key to another database: whether it did, which it does not
+    /// where there is one.
+    @discardable
+    public fn move(_ key: String, to database: Int) -> RedisRequest<Bool> {
+        return request(RedisCommand("MOVE", key).with(database)) { try Answer.isDone($0) }
+    }
+
+    /// How the server keeps the value; none where there is no key.
+    @discardable
+    public fn objectEncoding(_ key: String) -> RedisRequest<String?> {
+        return reading(RedisCommand("OBJECT", "ENCODING", key)) { try Answer.optional($0) }
+    }
+
+    /// How often the key is used, on a server that evicts by that; none where
+    /// there is no key.
+    @discardable
+    public fn objectFreq(_ key: String) -> RedisRequest<Int?> {
+        return reading(RedisCommand("OBJECT", "FREQ", key)) { try Answer.optionalInteger($0) }
+    }
+
+    /// How long the key was not used, to some seconds; none where there is no
+    /// key.
+    @discardable
+    public fn objectIdletime(_ key: String) -> RedisRequest<Duration?> {
+        return reading(RedisCommand("OBJECT", "IDLETIME", key)) { (try Answer.optionalInteger($0)).map { Duration.seconds($0) } }
+    }
+
+    /// How many references the server has to the value; none where there is no
+    /// key.
+    @discardable
+    public fn objectRefcount(_ key: String) -> RedisRequest<Int?> {
+        return reading(RedisCommand("OBJECT", "REFCOUNT", key)) { try Answer.optionalInteger($0) }
+    }
+
+    /// Has the key not end: whether it had an end.
+    @discardable
+    public fn persist(_ key: String) -> RedisRequest<Bool> {
+        return request(RedisCommand("PERSIST", key)) { try Answer.isDone($0) }
+    }
+
+    /// Any key; none where there are none.
+    @discardable
+    public fn randomkey() -> RedisRequest<String?> {
+        return reading(RedisCommand("RANDOMKEY")) { try Answer.optional($0) }
+    }
+
+    /// Gives the key another name, in place of what has it.
+    @discardable
+    public fn rename(_ key: String, to name: String) -> RedisRequest<()> {
+        return request(RedisCommand("RENAME", key, name)) { Answer.done($0) }
+    }
+
+    /// Gives the key another name: whether it did, which it does not where
+    /// something has it.
+    @discardable
+    public fn renamenx(_ key: String, to name: String) -> RedisRequest<Bool> {
+        return request(RedisCommand("RENAMENX", key, name)) { try Answer.isDone($0) }
+    }
+
+    /// Makes a key of what `dump` gave, which ends after the time.
+    @discardable
+    public fn restore(_ key: String, _ dump: U8[], in time: Duration? = none, replaces: Bool = false) -> RedisRequest<()> {
+        return request(RedisCommand("RESTORE", key).with(time?.waitedMilliseconds ?? 0).with(dump).with("REPLACE", if: replaces)) { Answer.done($0) }
+    }
+
+    /// The elements of a list, a set or a sorted set in order: of the numbers
+    /// they are, or of their texts; or by the value of the key each makes of
+    /// the pattern `by`, whose `*` it takes the place of.
+    @discardable
+    public fn sort<V: RedisReadable>(_ key: String, by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false, as type: V.Type) -> RedisRequest<V[]> {
+        return request(RedisCommand("SORT", key).with { Self.addSort(&$0, pattern, limit, [], order, isText) }) { try Answer.all($0) }
+    }
+
+    /// As `sort`, on a replica too.
+    @discardable
+    public fn sortRo<V: RedisReadable>(_ key: String, by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SORT_RO", key).with { Self.addSort(&$0, pattern, limit, [], order, isText) }) { try Answer.all($0) }
+    }
+
+    /// As `sort`, but for each element the values of the keys it makes of the
+    /// patterns, one after another; `#` is the element, and `key->field` a
+    /// field of a hash.
+    @discardable
+    public fn sortGet<V: RedisReadable>(_ key: String, _ patterns: String[], by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false, as type: V.Type) -> RedisRequest<V?[]> {
+        return request(RedisCommand("SORT", key).with { Self.addSort(&$0, pattern, limit, patterns, order, isText) }) { try Answer.allOptional($0) }
+    }
+
+    /// As `sort`, into a list: how many there are.
+    @discardable
+    public fn sortStore(_ key: String, into list: String, by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false) -> RedisRequest<Int> {
+        return request(RedisCommand("SORT", key).with { Self.addSort(&$0, pattern, limit, [], order, isText) }.with("STORE", list)) { try Answer.integer($0) }
+    }
+
+    /// Counts the keys as used now: how many there are.
+    @discardable
+    public fn touch(_ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("TOUCH").with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// How long the key is there yet.
+    @discardable
+    public fn ttl(_ key: String) -> RedisRequest<RedisLifetime> {
+        return reading(RedisCommand("PTTL", key)) { try Answer.lifetime($0) }
+    }
+
+    /// What the value is, such as `string` or `zset`; none where there is no
+    /// key.
+    @discardable
+    public fn type(_ key: String) -> RedisRequest<String?> {
+        return reading(RedisCommand("TYPE", key)) { try Answer.typeName($0) }
+    }
+
+    /// Deletes the keys, and lets go of their memory later: how many there
+    /// were.
+    @discardable
+    public fn unlink(_ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("UNLINK").with(all: keys)) { try Answer.integer($0) }
+    }
+
+    static fn addSort(_ command: inout RedisCommand, _ by: String?, _ limit: Slice?, _ get: String[], _ order: SortOrder, _ isText: Bool) {
+        if let by {
+            command.add("BY")
+            command.add(by)
+        }
+
+        limit?.add(to: &command)
+        for pattern in get {
+            command.add("GET")
+            command.add(pattern)
+        }
+
+        command.add(order.word)
+        if isText {
+            command.add("ALPHA")
+        }
+    }
+}

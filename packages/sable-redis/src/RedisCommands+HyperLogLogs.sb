@@ -1,0 +1,17 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+HyperLogLogs.sb: change that, and run it.
+extension RedisCommands {
+    /// Counts the elements: whether that changed the number, as far as it is
+    /// known.
+    @discardable
+    public async fn pfadd<A: RedisArgument>(_ key: String, _ elements: A[]) throws -> Bool => try await run(SingleRequests().pfadd(key, elements))
+
+    /// About how many different elements there were in any of the keys.
+    public async fn pfcount(_ keys: String[]) throws -> Int => try await run(SingleRequests().pfcount(keys))
+
+    /// Counts what was counted in the others in the first too.
+    public async fn pfmerge(into key: String, _ keys: String[]) throws {
+        try await run(SingleRequests().pfmerge(into: key, keys))
+    }
+}

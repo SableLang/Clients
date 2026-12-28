@@ -1,0 +1,28 @@
+module Redis
+
+/// What becomes of a sum that does not fit its bits.
+///
+/// ```sable
+/// let wrapped: BitField = .Overflow(.Wrap)
+/// ```
+@derive(Equatable, Debug)
+public enum BitOverflow: Sendable {
+    /// It goes on from the other end.
+    Wrap
+
+    /// It stays at the end.
+    Saturate
+
+    /// It is not stored, and the answer is none.
+    Fail
+
+    var word: String {
+        get {
+            return match self {
+                case .Wrap     => "WRAP"
+                case .Saturate => "SAT"
+                case .Fail     => "FAIL"
+            }
+        }
+    }
+}

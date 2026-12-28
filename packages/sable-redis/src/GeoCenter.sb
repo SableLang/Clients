@@ -1,0 +1,27 @@
+module Redis
+
+/// What members are searched around.
+///
+/// ```sable
+/// fn near(_ redis: RedisConnection) async throws -> String[] {
+///     return try await redis.geosearch("cities", around: .Member("Brno"), within: .Radius(100, .Kilometers))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union GeoCenter: Sendable {
+    Member(String)
+    Position(GeoPosition)
+
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .Member(let member) => {
+                command.add("FROMMEMBER")
+                command.add(member)
+            }
+            case .Position(let position) => {
+                command.add("FROMLONLAT")
+                position.add(to: &command)
+            }
+        }
+    }
+}

@@ -1,0 +1,48 @@
+module Redis
+
+import Sable.Time
+
+/// When a value that is written ends.
+///
+/// ```sable
+/// fn keep(_ redis: RedisConnection) async throws {
+///     try await redis.set("token", "abc", expires: .In(.minutes(5)))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union RedisExpiry: Sendable {
+    /// Never.
+    Never
+
+    /// After the time, to the millisecond, a part of one counted as a whole.
+    In(Duration)
+    At(UtcDateTime)
+
+    /// As what was there before.
+    Unchanged
+
+    // What SET has for it, and HSETEX.
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .Never => { }
+            case .In(let duration) => {
+                command.add("PX")
+                command.add(duration.wholeMilliseconds)
+            }
+            case .At(let time) => {
+                command.add("PXAT")
+                command.add(time.unixMilliseconds)
+            }
+            case .Unchanged => command.add("KEEPTTL")
+        }
+    }
+
+    // What GETEX has for it, where nothing said is nothing changed.
+    fn addChange(to command: inout RedisCommand) {
+        match self {
+            case .Never     => command.add("PERSIST")
+            case .Unchanged => { }
+            default         => add(to: &command)
+        }
+    }
+}

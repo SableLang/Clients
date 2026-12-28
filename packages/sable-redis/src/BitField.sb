@@ -1,0 +1,46 @@
+module Redis
+
+/// What `bitfield` does with a number of some bits within a value. A type is `u`
+/// or `i`, for numbers without a sign and with one, and how many bits, up to
+/// `u63` and `i64`. An offset is in bits, or with a `#` in numbers of the type.
+///
+/// ```sable
+/// fn hit(_ redis: RedisConnection) async throws -> Int? {
+///     return try await redis.bitfield("counters", [.Overflow(.Saturate), .Add("u8", "#3", 1)])[0]
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union BitField: Sendable {
+    Get(String, String)
+
+    /// Its answer is what was there before.
+    Set(String, String, Int)
+    Add(String, String, Int)
+
+    /// What becomes of sums that do not fit, of those after it.
+    Overflow(BitOverflow)
+
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .Get(let type, let offset) => {
+                for word in ["GET", type, offset] {
+                    command.add(word)
+                }
+            }
+            case .Set(let type, let offset, let value) => {
+                for word in ["SET", type, offset, "\(value)"] {
+                    command.add(word)
+                }
+            }
+            case .Add(let type, let offset, let value) => {
+                for word in ["INCRBY", type, offset, "\(value)"] {
+                    command.add(word)
+                }
+            }
+            case .Overflow(let how) => {
+                command.add("OVERFLOW")
+                command.add(how.word)
+            }
+        }
+    }
+}

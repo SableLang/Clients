@@ -1,0 +1,128 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Lists.sb: change that, and run it.
+extension RedisCommands {
+    /// The element at the place, 0 being the first and -1 the last; none where
+    /// there is none.
+    public async fn lindex<V: RedisReadable>(_ key: String, _ index: Int, as type: V.Type) throws -> V? => try await run(SingleRequests().lindex(key, index, as: type))
+
+    /// The element at the place, 0 being the first and -1 the last; none where
+    /// there is none.
+    public async fn lindex(_ key: String, _ index: Int) throws -> String? => try await run(SingleRequests().lindex(key, index))
+
+    /// Puts the value before the first element that is the pivot: how long the
+    /// list is now; -1 where there is no such element, 0 where there is no
+    /// list.
+    @discardable
+    public async fn linsert<A: RedisArgument>(_ key: String, _ value: A, before pivot: A) throws -> Int => try await run(SingleRequests().linsert(key, value, before: pivot))
+
+    /// Puts the value after the first element that is the pivot, as the other
+    /// does before it.
+    @discardable
+    public async fn linsert<A: RedisArgument>(_ key: String, _ value: A, after pivot: A) throws -> Int => try await run(SingleRequests().linsert(key, value, after: pivot))
+
+    /// How many elements there are.
+    public async fn llen(_ key: String) throws -> Int => try await run(SingleRequests().llen(key))
+
+    /// Moves an element from an end of a list to one of another, or the same:
+    /// which; none where there is none.
+    @discardable
+    public async fn lmove<V: RedisReadable>(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd, as type: V.Type) throws -> V? => try await run(SingleRequests().lmove(key, to: other, from: end, at: otherEnd, as: type))
+
+    /// Moves an element from an end of a list to one of another, or the same:
+    /// which; none where there is none.
+    @discardable
+    public async fn lmove(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd) throws -> String? => try await run(SingleRequests().lmove(key, to: other, from: end, at: otherEnd))
+
+    /// Takes elements, up to the count, from the first of the lists that has
+    /// any.
+    @discardable
+    public async fn lmpop<V: RedisReadable>(_ keys: String[], _ end: ListEnd, count: Int = 1, as type: V.Type) throws -> (key: String, values: V[])? => try await run(SingleRequests().lmpop(keys, end, count: count, as: type))
+
+    /// Takes elements, up to the count, from the first of the lists that has
+    /// any.
+    @discardable
+    public async fn lmpop(_ keys: String[], _ end: ListEnd, count: Int = 1) throws -> (key: String, values: String[])? => try await run(SingleRequests().lmpop(keys, end, count: count))
+
+    /// Takes the first element; none where there is none.
+    @discardable
+    public async fn lpop<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().lpop(key, as: type))
+
+    /// Takes the first element; none where there is none.
+    @discardable
+    public async fn lpop(_ key: String) throws -> String? => try await run(SingleRequests().lpop(key))
+
+    /// Takes the first elements, up to the count.
+    @discardable
+    public async fn lpop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> V[] => try await run(SingleRequests().lpop(key, count: count, as: type))
+
+    /// Takes the first elements, up to the count.
+    @discardable
+    public async fn lpop(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().lpop(key, count: count))
+
+    /// Where the element is first; with a rank, where it is for that time,
+    /// counted from the end where that is below 0. It looks at `within`
+    /// elements, 0 being all.
+    public async fn lpos<A: RedisArgument>(_ key: String, _ element: A, rank: Int = 1, within: Int = 0) throws -> Int? => try await run(SingleRequests().lpos(key, element, rank: rank, within: within))
+
+    /// All places the element is at, up to the count, 0 being without one.
+    public async fn lposAll<A: RedisArgument>(_ key: String, _ element: A, count: Int = 0, rank: Int = 1, within: Int = 0) throws -> Int[] => try await run(SingleRequests().lposAll(key, element, count: count, rank: rank, within: within))
+
+    /// Puts the values before the first element, one after another, so that the
+    /// last of them is first: how long the list is now.
+    @discardable
+    public async fn lpush<A: RedisArgument>(_ key: String, _ values: A[]) throws -> Int => try await run(SingleRequests().lpush(key, values))
+
+    /// As `lpush`, where there is a list: 0 where there is none.
+    @discardable
+    public async fn lpushx<A: RedisArgument>(_ key: String, _ values: A[]) throws -> Int => try await run(SingleRequests().lpushx(key, values))
+
+    /// The elements from one place to another, both of them included; -1 is the
+    /// last.
+    public async fn lrange<V: RedisReadable>(_ key: String, from first: Int = 0, to last: Int = -1, as type: V.Type) throws -> V[] => try await run(SingleRequests().lrange(key, from: first, to: last, as: type))
+
+    /// The elements from one place to another, both of them included; -1 is the
+    /// last.
+    public async fn lrange(_ key: String, from first: Int = 0, to last: Int = -1) throws -> String[] => try await run(SingleRequests().lrange(key, from: first, to: last))
+
+    /// Removes the elements that are the value: so many from the first, or from
+    /// the last where the count is below 0, or all where it is 0. How many it
+    /// was.
+    @discardable
+    public async fn lrem<A: RedisArgument>(_ key: String, _ value: A, count: Int = 0) throws -> Int => try await run(SingleRequests().lrem(key, value, count: count))
+
+    /// Sets the element at the place, where there is one.
+    public async fn lset<A: RedisArgument>(_ key: String, _ index: Int, _ value: A) throws {
+        try await run(SingleRequests().lset(key, index, value))
+    }
+
+    /// Keeps the elements from one place to another, both of them included, and
+    /// no more.
+    public async fn ltrim(_ key: String, from first: Int, to last: Int) throws {
+        try await run(SingleRequests().ltrim(key, from: first, to: last))
+    }
+
+    /// Takes the last element; none where there is none.
+    @discardable
+    public async fn rpop<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().rpop(key, as: type))
+
+    /// Takes the last element; none where there is none.
+    @discardable
+    public async fn rpop(_ key: String) throws -> String? => try await run(SingleRequests().rpop(key))
+
+    /// Takes the last elements, up to the count, the last first.
+    @discardable
+    public async fn rpop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> V[] => try await run(SingleRequests().rpop(key, count: count, as: type))
+
+    /// Takes the last elements, up to the count, the last first.
+    @discardable
+    public async fn rpop(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().rpop(key, count: count))
+
+    /// Puts the values after the last element: how long the list is now.
+    @discardable
+    public async fn rpush<A: RedisArgument>(_ key: String, _ values: A[]) throws -> Int => try await run(SingleRequests().rpush(key, values))
+
+    /// As `rpush`, where there is a list: 0 where there is none.
+    @discardable
+    public async fn rpushx<A: RedisArgument>(_ key: String, _ values: A[]) throws -> Int => try await run(SingleRequests().rpushx(key, values))
+}

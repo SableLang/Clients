@@ -1,0 +1,22 @@
+module Redis
+
+import Sable.Time
+
+/// An entry given to a consumer that has not acknowledged it.
+///
+/// ```sable
+/// fn stuck(_ redis: RedisConnection) async throws -> PendingEntry[] {
+///     return try await redis.xpendingEntries("orders", group: "billing", count: 10, idle: .minutes(5))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct PendingEntry: Sendable {
+    public let id: String
+    public let consumer: String
+
+    /// Since it was given last.
+    public let idle: Duration
+
+    /// How often it was given.
+    public let deliveryCount: Int
+}

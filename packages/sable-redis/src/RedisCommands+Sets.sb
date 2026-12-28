@@ -1,0 +1,95 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Sets.sb: change that, and run it.
+extension RedisCommands {
+    /// Adds the members: how many of them are new.
+    @discardable
+    public async fn sadd<A: RedisArgument>(_ key: String, _ members: A[]) throws -> Int => try await run(SingleRequests().sadd(key, members))
+
+    /// How many members there are.
+    public async fn scard(_ key: String) throws -> Int => try await run(SingleRequests().scard(key))
+
+    /// The members of the first set that are in none of the others.
+    public async fn sdiff<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> V[] => try await run(SingleRequests().sdiff(keys, as: type))
+
+    /// The members of the first set that are in none of the others.
+    public async fn sdiff(_ keys: String[]) throws -> String[] => try await run(SingleRequests().sdiff(keys))
+
+    /// As `sdiff`, into a set: how many there are.
+    @discardable
+    public async fn sdiffstore(into key: String, _ keys: String[]) throws -> Int => try await run(SingleRequests().sdiffstore(into: key, keys))
+
+    /// The members that are in all of the sets.
+    public async fn sinter<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> V[] => try await run(SingleRequests().sinter(keys, as: type))
+
+    /// The members that are in all of the sets.
+    public async fn sinter(_ keys: String[]) throws -> String[] => try await run(SingleRequests().sinter(keys))
+
+    /// How many members are in all of the sets, counted up to the limit, 0
+    /// being without one.
+    public async fn sintercard(_ keys: String[], limit: Int = 0) throws -> Int => try await run(SingleRequests().sintercard(keys, limit: limit))
+
+    /// As `sinter`, into a set: how many there are.
+    @discardable
+    public async fn sinterstore(into key: String, _ keys: String[]) throws -> Int => try await run(SingleRequests().sinterstore(into: key, keys))
+
+    /// Whether it is a member.
+    public async fn sismember<A: RedisArgument>(_ key: String, _ member: A) throws -> Bool => try await run(SingleRequests().sismember(key, member))
+
+    /// All members, in no order.
+    public async fn smembers<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V[] => try await run(SingleRequests().smembers(key, as: type))
+
+    /// All members, in no order.
+    public async fn smembers(_ key: String) throws -> String[] => try await run(SingleRequests().smembers(key))
+
+    /// Whether each of them is a member.
+    public async fn smismember<A: RedisArgument>(_ key: String, _ members: A[]) throws -> Bool[] => try await run(SingleRequests().smismember(key, members))
+
+    /// Moves the member to another set: whether there was one.
+    @discardable
+    public async fn smove<A: RedisArgument>(_ key: String, to other: String, _ member: A) throws -> Bool => try await run(SingleRequests().smove(key, to: other, member))
+
+    /// Takes any member; none where there are none.
+    @discardable
+    public async fn spop<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().spop(key, as: type))
+
+    /// Takes any member; none where there are none.
+    @discardable
+    public async fn spop(_ key: String) throws -> String? => try await run(SingleRequests().spop(key))
+
+    /// Takes any members, up to the count.
+    @discardable
+    public async fn spop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> V[] => try await run(SingleRequests().spop(key, count: count, as: type))
+
+    /// Takes any members, up to the count.
+    @discardable
+    public async fn spop(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().spop(key, count: count))
+
+    /// Any member; none where there are none.
+    public async fn srandmember<V: RedisReadable>(_ key: String, as type: V.Type) throws -> V? => try await run(SingleRequests().srandmember(key, as: type))
+
+    /// Any member; none where there are none.
+    public async fn srandmember(_ key: String) throws -> String? => try await run(SingleRequests().srandmember(key))
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    public async fn srandmember<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) throws -> V[] => try await run(SingleRequests().srandmember(key, count: count, as: type))
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    public async fn srandmember(_ key: String, count: Int) throws -> String[] => try await run(SingleRequests().srandmember(key, count: count))
+
+    /// Removes the members: how many there were.
+    @discardable
+    public async fn srem<A: RedisArgument>(_ key: String, _ members: A[]) throws -> Int => try await run(SingleRequests().srem(key, members))
+
+    /// The members that are in any of the sets.
+    public async fn sunion<V: RedisReadable>(_ keys: String[], as type: V.Type) throws -> V[] => try await run(SingleRequests().sunion(keys, as: type))
+
+    /// The members that are in any of the sets.
+    public async fn sunion(_ keys: String[]) throws -> String[] => try await run(SingleRequests().sunion(keys))
+
+    /// As `sunion`, into a set: how many there are.
+    @discardable
+    public async fn sunionstore(into key: String, _ keys: String[]) throws -> Int => try await run(SingleRequests().sunionstore(into: key, keys))
+}

@@ -16,6 +16,7 @@
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `packages/<package>/fuzz/<Module.function>/` | the inputs a `@fuzz` function begins with. In the package's directory `sable fuzz` runs it, with a clang that has libFuzzer (`CC=/opt/homebrew/opt/llvm/bin/clang` on macOS); CI does for a minute |
 | `tools/make-saslprep-tables.py` | writes the tables of SASLprep in `sable-wire` |
+| `tools/make-redis-commands.py` | writes the methods of `sable-redis` that run a command at once, from those that make a request of it |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |

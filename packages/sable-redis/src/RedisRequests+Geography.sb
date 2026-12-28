@@ -1,0 +1,54 @@
+module Redis
+
+// Places on the earth, which are a sorted set.
+extension RedisRequests {
+    /// Adds the members, or gives them another place: how many of them are new.
+    @discardable
+    public fn geoadd<A: RedisArgument & Hashable>(_ key: String, _ members: [A: GeoPosition], when condition: SetCondition? = none) -> RedisRequest<Int> {
+        return request(RedisCommand("GEOADD", key).with(all: (condition.map { [$0.word] } ?? [])).with { Self.addPositions(&$0, members) }) { try Answer.integer($0) }
+    }
+
+    /// How far it is between two members; none where one is none.
+    @discardable
+    public fn geodist<A: RedisArgument>(_ key: String, _ member: A, _ other: A, _ unit: GeoUnit = .Meters) -> RedisRequest<F64?> {
+        return reading(RedisCommand("GEODIST", key).with(member).with(other).with(unit.word)) { try Answer.optionalDouble($0) }
+    }
+
+    /// The Geohash of each, of 11 characters; none for what is no member.
+    @discardable
+    public fn geohash<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<String?[]> {
+        return reading(RedisCommand("GEOHASH", key).with(all: members)) { try Answer.allOptional($0) }
+    }
+
+    /// Where each is; none for what is no member.
+    @discardable
+    public fn geopos<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<GeoPosition?[]> {
+        return reading(RedisCommand("GEOPOS", key).with(all: members)) { try Answer.each($0) { (one) throws(AnswerMismatch) in one.isNull ? none : try Answer.position(one) } }
+    }
+
+    /// The members within the shape, up to the count, which are the nearest.
+    @discardable
+    public fn geosearch<V: RedisReadable>(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("GEOSEARCH", key).with { center.add(to: &$0) }.with { shape.add(to: &$0) }.with(all: order.map { [$0.word] } ?? []).with("COUNT", count)) { try Answer.all($0) }
+    }
+
+    /// As `geosearch`, with how far each is, and where.
+    @discardable
+    public fn geosearchWithPositions<V: RedisReadable>(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, as type: V.Type) -> RedisRequest<GeoMatch<V>[]> {
+        return reading(RedisCommand("GEOSEARCH", key).with { center.add(to: &$0) }.with { shape.add(to: &$0) }.with(all: order.map { [$0.word] } ?? []).with("COUNT", count).with("WITHCOORD").with("WITHDIST")) { try Answer.matches($0) }
+    }
+
+    /// As `geosearch`, into a sorted set, whose scores are how far each is
+    /// where it `storesDistances`: how many there are.
+    @discardable
+    public fn geosearchstore(into other: String, _ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, storesDistances: Bool = false) -> RedisRequest<Int> {
+        return request(RedisCommand("GEOSEARCHSTORE", other, key).with { center.add(to: &$0) }.with { shape.add(to: &$0) }.with(all: order.map { [$0.word] } ?? []).with("COUNT", count).with("STOREDIST", if: storesDistances)) { try Answer.integer($0) }
+    }
+
+    static fn addPositions<A: RedisArgument & Hashable>(_ command: inout RedisCommand, _ members: [A: GeoPosition]) {
+        for (member, position) in members {
+            position.add(to: &command)
+            member.add(to: &command)
+        }
+    }
+}

@@ -1,0 +1,29 @@
+module Redis
+
+import Sable.Time
+
+/// How long there is a key, or a field of a hash.
+///
+/// ```sable
+/// fn isEnding(_ redis: RedisConnection) async throws -> Bool {
+///     if case .Ends(let left) = try await redis.ttl("session") {
+///         return left < .minutes(1)
+///     }
+///
+///     return false
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union RedisLifetime: Sendable {
+    /// There is none.
+    Missing
+
+    /// It does not end by itself.
+    Endless
+
+    /// The time left: what `ttl` says.
+    Ends(in: Duration)
+
+    /// When it ends: what `expiretime` says.
+    EndsAt(UtcDateTime)
+}

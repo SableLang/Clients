@@ -1,0 +1,56 @@
+module Redis
+
+// Scans, which are many commands and not one.
+extension RedisCommands {
+    /// The keys, of the pattern and the type (`string`, `hash`) where they are
+    /// said. The count is about how many the server looks at each time.
+    public fn scan(matching pattern: String? = none, type: String? = none, count: Int? = none) -> RedisScan<String> {
+        return RedisScan { cursor in
+            try await self.run(SingleRequests().page(RedisCommand("SCAN", cursor), pattern, count, type) { (keys) -> String[] in try Answer.all(keys) })
+        }
+    }
+
+    /// The fields of a hash.
+    public fn hscan<V: RedisReadable>(_ key: String, matching pattern: String? = none, count: Int? = none, as type: V.Type) -> RedisScan<(name: String, value: V)> {
+        return RedisScan { cursor in
+            try await self.run(SingleRequests().page(RedisCommand("HSCAN", key, cursor), pattern, count) { (fields) -> (name: String, value: V)[] in try Answer.fields(fields) })
+        }
+    }
+
+    /// As the other, with texts.
+    public fn hscan(_ key: String, matching pattern: String? = none, count: Int? = none) -> RedisScan<(name: String, value: String)> => hscan(key, matching: pattern, count: count, as: String.self)
+
+    /// The members of a set.
+    public fn sscan<V: RedisReadable>(_ key: String, matching pattern: String? = none, count: Int? = none, as type: V.Type) -> RedisScan<V> {
+        return RedisScan { cursor in
+            try await self.run(SingleRequests().page(RedisCommand("SSCAN", key, cursor), pattern, count) { (members) -> V[] in try Answer.all(members) })
+        }
+    }
+
+    /// As the other, with texts.
+    public fn sscan(_ key: String, matching pattern: String? = none, count: Int? = none) -> RedisScan<String> => sscan(key, matching: pattern, count: count, as: String.self)
+
+    /// The members of a sorted set and their scores.
+    public fn zscan<V: RedisReadable>(_ key: String, matching pattern: String? = none, count: Int? = none, as type: V.Type) -> RedisScan<ScoredMember<V>> {
+        return RedisScan { cursor in
+            try await self.run(SingleRequests().page(RedisCommand("ZSCAN", key, cursor), pattern, count) { (members) -> ScoredMember<V>[] in try Answer.scored(members) })
+        }
+    }
+
+    /// As the other, with texts.
+    public fn zscan(_ key: String, matching pattern: String? = none, count: Int? = none) -> RedisScan<ScoredMember<String>> => zscan(key, matching: pattern, count: count, as: String.self)
+}
+
+extension SingleRequests {
+    // A part of a scan, and where the next begins.
+    fn page<T>(_ command: RedisCommand, _ pattern: String?, _ count: Int?, _ type: String? = none, _ read: @escaping (RedisValue) throws -> T[]) -> RedisRequest<(String, T[])> {
+        return reading(command.with("MATCH", pattern).with("COUNT", count).with("TYPE", type)) { value in
+            let both = try Answer.values(value)
+            if both.count != 2 {
+                throw AnswerMismatch { }
+            }
+
+            return (try Answer.text(both[0]), try read(both[1]))
+        }
+    }
+}

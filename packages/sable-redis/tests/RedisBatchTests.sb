@@ -1,0 +1,145 @@
+module RedisBatchTests
+
+import ClientTesting
+import Redis
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+fn sent(_ commands: String[]...) -> ScriptStep {
+    var buffer = ByteBuffer()
+    for words in commands {
+        var command = RedisCommand(words[0])
+        for word in words[1...] {
+            command.add(word)
+        }
+
+        command.encode(into: &buffer)
+    }
+
+    return .Expect(buffer.bytes.toArray())
+}
+
+let plain: RedisSettings = RedisSettings(host: "localhost")
+
+/// A connection to a server that answers so.
+async fn connect(_ settings: RedisSettings, _ steps: ScriptStep...) throws -> RedisConnection {
+    var all = [sent(["HELLO", "3"]), .Send("%1\r\n+proto\r\n:3\r\n".utf8Bytes())]
+    all.append(contentsOf: steps)
+    all.append(.Expect([0]))
+    all.append(.Send([0]))
+    let peer = ScriptedPeer(all)
+    return try await .connect(settings, clock: MonotonicClock()) { RedisSocket(peer) { peer.close() } }
+}
+
+@test
+async fn itIsSentTogetherAndEachHasItsAnswer() throws {
+    let redis = try await connect(
+        plain,
+        sent(["SET", "a", "1"], ["GET", "a"], ["INCR", "text"], ["GET", "text"]),
+        .Send("+OK\r\n$1\r\n1\r\n-WRONGTYPE no\r\n$1\r\nx\r\n".utf8Bytes()),
+        sent(["PING"]),
+        .Send("+PONG\r\n".utf8Bytes()),
+    )
+    let batch = redis.batch()
+    batch.set("a", 1)
+    let a = batch.get("a", as: Int.self)
+    let wrong = batch.incr("text")
+    let text = batch.get("text", as: Int.self)
+    expect(batch.count == 4)
+
+    // The first error, once all are answered.
+    let error = await expectThrows(RedisError.self) { try await batch.send() }
+    expect(error?.code == "WRONGTYPE" && batch.count == 0)
+    expect((try a.get()) == 1)
+    expectThrows(RedisError.self) { _ = try wrong.get() }
+    expectThrows(RedisAnswerError.self) { _ = try text.get() }
+
+    // Again, with a command that has no method; and with nothing.
+    let pong = batch.execute(RedisCommand("PING"))
+    try await batch.send()
+    expect((try pong.get()).text == "PONG" && pong.command.name == "PING")
+    try await batch.send()
+}
+
+@test
+async fn whatCannotBeSharedKeepsAllFromBeingSent() throws {
+    let redis = try await connect(plain)
+    for (command, why) in [(RedisCommand("BLPOP", "a", "0"), "hold up"), (RedisCommand("MULTI"), "transaction")] {
+        let batch = redis.batch()
+        let value = batch.get("a")
+        _ = batch.execute(command)
+        let error = await expectThrows(RedisConnectionError.self) { try await batch.send() }
+        expect((error?.description() ?? "").contains(why))
+        expectThrows(RedisConnectionError.self) { _ = try value.get() }
+    }
+
+    expect(redis.waitingCommandCount == 0)
+    redis.close()
+    let late = redis.batch()
+    late.del(["a"])
+    let error = await expectThrows(RedisConnectionError.self) { try await late.send() }
+    guard case .Closed = require(error) else {
+        fail("it is closed")
+        return
+    }
+}
+
+@test
+async fn itWaitsForRoomOrFailsWhole() throws {
+    var settings = RedisSettings(host: "localhost")
+    settings.maximumWaitingCommands = 2
+
+    // Longer than what may wait: the rest goes as there is room.
+    let redis = try await connect(
+        settings,
+        sent(["INCR", "a"], ["INCR", "a"]),
+        .Send(":1\r\n:2\r\n".utf8Bytes()),
+        sent(["INCR", "a"]),
+        .Send(":3\r\n".utf8Bytes()),
+    )
+    let batch = redis.batch()
+    let all = (0..<3).map { _ in batch.incr("a") }
+    try await batch.send()
+    expect((try all.map { try $0.get() }) == [1, 2, 3])
+
+    settings.whenFull = .Fail
+    let full = try await connect(settings, sent(["GET", "a"]))
+    let waiting = Task.spawn { try? await full.get("a") }
+    await Task.settle()
+    let two = full.batch()
+    two.incr("a")
+    two.incr("a")
+    let error = await expectThrows(RedisConnectionError.self) { try await two.send() }
+    guard case .TooManyWaiting(_) = require(error) else {
+        fail("there is no room")
+        return
+    }
+
+    expect(full.waitingCommandCount == 1)
+    waiting.cancel()
+    _ = await waiting.value
+}
+
+@test
+async fn whoWaitsNoMoreHasNoneOfThem() throws {
+    let redis = try await connect(plain, sent(["GET", "a"], ["GET", "b"]))
+    let sending = Task.spawn {
+        let batch = redis.batch()
+        batch.get("a")
+        batch.get("b")
+        do {
+            try await batch.send()
+            return false
+        } catch is CancellationError {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    await Task.settle()
+    sending.cancel()
+    expect(await sending.value)
+}

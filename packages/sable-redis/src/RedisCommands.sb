@@ -1,0 +1,25 @@
+module Redis
+
+/// What runs the commands of Redis, each a method: a `RedisConnection`. The
+/// commands and their names are those of `RedisRequests`.
+///
+/// ```sable
+/// fn visit<R: RedisCommands>(_ redis: R, _ page: String) async throws -> Int {
+///     try await redis.hset("page:\(page)", ["seen": "now"])
+///     return try await redis.incr("visits:\(page)")
+/// }
+/// ```
+public protocol RedisCommands: Sendable {
+    /// The answer to the command; throws the `RedisError` where it is one.
+    async fn execute(_ command: RedisCommand) throws -> RedisValue
+
+    /// The answers to the commands, sent together: each its own, or its error.
+    async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[]
+}
+
+extension RedisCommands {
+    /// Commands to be sent together.
+    public fn batch() -> RedisBatch => RedisBatch(self)
+
+    async fn run<T>(_ request: RedisRequest<T>) throws -> T => try request.decode(try await execute(request.command))
+}

@@ -1,0 +1,20 @@
+module Redis
+
+/// A consumer group of a stream.
+///
+/// ```sable
+/// fn isBehind(_ redis: RedisConnection) async throws -> Bool {
+///     return try await redis.xinfoGroups("orders").contains { ($0.lag ?? 0) > 1000 }
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct StreamGroup: Sendable {
+    public let name: String
+    public let consumerCount: Int
+    public let pendingCount: Int
+    public let lastDeliveredId: String
+
+    /// How many entries it was not given yet; none where the server cannot
+    /// tell, or is older than Redis 7.
+    public let lag: Int?
+}

@@ -1,0 +1,27 @@
+module Redis
+
+/// What `xautoclaim` claimed, and where the next is to begin.
+///
+/// ```sable
+/// fn adopt(_ redis: RedisConnection) async throws -> Int {
+///     var claimed = 0
+///     var from = "0-0"
+///     while true {
+///         let part = try await redis.xautoclaim("orders", group: "billing", consumer: "b", idle: .minutes(1), from: from)
+///         claimed += part.entries.count
+///         from = part.next
+///         if from == "0-0" {
+///             return claimed
+///         }
+///     }
+/// }
+/// ```
+public struct ClaimedEntries<V: Sendable>: Sendable {
+    /// The id the next call is to begin from; `0-0` once all were looked at.
+    public let next: String
+    public let entries: StreamEntry<V>[]
+
+    /// The ids of those that were deleted from the stream, and are not pending
+    /// any more. Empty before Redis 7.
+    public let deleted: String[]
+}

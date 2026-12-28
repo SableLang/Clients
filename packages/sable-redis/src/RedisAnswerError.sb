@@ -1,0 +1,17 @@
+module Redis
+
+/// The answer to a command is not what was to be read from it: a text that is
+/// not UTF-8, or no number where one was asked for. The command was run.
+///
+/// ```sable
+/// assert(RedisAnswerError(command: "GET").description() == "the answer to GET is not of the type asked for")
+/// ```
+public struct RedisAnswerError: Error {
+    public let command: String
+
+    public init(command: String) {
+        self.command = command
+    }
+
+    public fn description() -> String => "the answer to \(command) is not of the type asked for"
+}

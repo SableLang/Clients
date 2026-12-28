@@ -1,0 +1,80 @@
+module Redis
+
+import Sable.Time
+
+// How the methods put a command together, each part after the one before.
+extension RedisCommand {
+    consuming fn with<A: RedisArgument>(_ argument: A) -> RedisCommand {
+        var command = self
+        argument.add(to: &command)
+        return command
+    }
+
+    consuming fn with<A: RedisArgument>(all arguments: A[]) -> RedisCommand {
+        var command = self
+        for argument in arguments {
+            argument.add(to: &command)
+        }
+
+        return command
+    }
+
+    // How many there are, and then they.
+    consuming fn with<A: RedisArgument>(counted arguments: A[]) -> RedisCommand {
+        var command = self
+        command.add(arguments.count)
+        for argument in arguments {
+            argument.add(to: &command)
+        }
+
+        return command
+    }
+
+    consuming fn with(_ word: String, if isSaid: Bool) -> RedisCommand {
+        var command = self
+        if isSaid {
+            command.add(word)
+        }
+
+        return command
+    }
+
+    // The word and what it is about, if there is that.
+    consuming fn with<A: RedisArgument>(_ word: String, _ argument: A?) -> RedisCommand {
+        var command = self
+        if let argument {
+            command.add(word)
+            argument.add(to: &command)
+        }
+
+        return command
+    }
+
+    // What an option adds.
+    consuming fn with(_ write: (inout RedisCommand) -> ()) -> RedisCommand {
+        var command = self
+        write(&command)
+        return command
+    }
+
+    // A time to wait, in seconds: 0 is without end, and so never said for a
+    // short one.
+    consuming fn with(timeout: Duration?) -> RedisCommand {
+        var command = self
+        if let timeout {
+            command.add(F64(timeout.waitedMilliseconds) / 1000.0)
+        } else {
+            command.add(0)
+        }
+
+        return command
+    }
+}
+
+extension Duration {
+    // Never less than was said: a millisecond for a part of one.
+    var wholeMilliseconds: Int => totalMilliseconds + (totalNanoseconds > totalMilliseconds * 1_000_000 ? 1 : 0)
+
+    // For a wait, which 0 would make one without end.
+    var waitedMilliseconds: Int => wholeMilliseconds.max(other: 1)
+}

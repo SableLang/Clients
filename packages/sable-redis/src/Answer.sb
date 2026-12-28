@@ -1,0 +1,328 @@
+module Redis
+
+import Sable.Time
+
+// How answers are read, in RESP3 and in RESP2 alike.
+struct Answer {
+    static fn required<T>(_ value: T?) throws(AnswerMismatch) -> T {
+        guard let value else {
+            throw AnswerMismatch { }
+        }
+
+        return value
+    }
+
+    // What says no more than that it was done.
+    static fn done(_ _value: RedisValue) { }
+
+    static fn integer(_ value: RedisValue) throws(AnswerMismatch) -> Int => try required(value.integer)
+
+    static fn optionalInteger(_ value: RedisValue) throws(AnswerMismatch) -> Int? => value.isNull ? none : try integer(value)
+
+    // 1 or 0, or, of a SET, OK or nothing.
+    static fn isDone(_ value: RedisValue) throws(AnswerMismatch) -> Bool {
+        if value.isNull {
+            return false
+        }
+
+        return value.text == "OK" ? true : try required(value.boolean)
+    }
+
+    static fn double(_ value: RedisValue) throws(AnswerMismatch) -> F64 => try required(value.double)
+
+    static fn optionalDouble(_ value: RedisValue) throws(AnswerMismatch) -> F64? => value.isNull ? none : try double(value)
+
+    static fn text(_ value: RedisValue) throws(AnswerMismatch) -> String => try required(value.text)
+
+    static fn one<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> V => try required(V.read(value))
+
+    static fn optional<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> V? => value.isNull ? none : try one(value)
+
+    // None at all is as none in it: what a server says of a key it has not.
+    static fn values(_ value: RedisValue) throws(AnswerMismatch) -> RedisValue[] => value.isNull ? [] : try required(value.elements)
+
+    static fn each<T>(_ value: RedisValue, _ read: (RedisValue) throws(AnswerMismatch) -> T) throws(AnswerMismatch) -> T[] {
+        let values = try values(value)
+        var all: T[] = []
+        all.reserveCapacity(values.count)
+        for one in values {
+            all.append(try read(one))
+        }
+
+        return all
+    }
+
+    static fn all<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> V[] => try each(value) { (one) throws(AnswerMismatch) in try Answer.one(one) }
+
+    static fn allOptional<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> V?[] => try each(value) { (one) throws(AnswerMismatch) in try Answer.optional(one) }
+
+    // Pairs, as a map, as a list of pairs, or one after another.
+    static fn pairs(_ value: RedisValue) throws(AnswerMismatch) -> (RedisValue, RedisValue)[] {
+        if value.isNull {
+            return []
+        }
+
+        if let entries = value.elements, let first = entries.first, first.elements?.count == 2 {
+            return try each(value) { (one) throws(AnswerMismatch) in
+                let pair = try Answer.required(one.elements)
+                if pair.count != 2 {
+                    throw AnswerMismatch { }
+                }
+
+                return (pair[0], pair[1])
+            }
+        }
+
+        // Members of a set of their own are none: an empty set and an empty
+        // array have no entries.
+        return try required(value.entries).map { ($0.key, $0.value) }
+    }
+
+    static fn fields<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (name: String, value: V)[] {
+        var all: (name: String, value: V)[] = []
+        for (name, field) in try pairs(value) {
+            let read: V = try one(field)
+            all.append((name: try text(name), value: read))
+        }
+
+        return all
+    }
+
+    static fn dictionary<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> [String: V] {
+        var all: [String: V] = [:]
+        for (name, field) in try pairs(value) {
+            all[try text(name)] = try one(field)
+        }
+
+        return all
+    }
+
+    static fn scored<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> ScoredMember<V>[] {
+        var all: ScoredMember<V>[] = []
+        for (member, score) in try pairs(value) {
+            all.append(ScoredMember(try one(member), try double(score)))
+        }
+
+        return all
+    }
+
+    // A key, and what was taken from it.
+    static fn popped<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (key: String, value: V)? {
+        if value.isNull {
+            return none
+        }
+
+        let both = try values(value)
+        if both.count != 2 {
+            throw AnswerMismatch { }
+        }
+
+        return (key: try text(both[0]), value: try one(both[1]))
+    }
+
+    static fn poppedAll<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (key: String, values: V[])? {
+        if value.isNull {
+            return none
+        }
+
+        let both = try values(value)
+        if both.count != 2 {
+            throw AnswerMismatch { }
+        }
+
+        return (key: try text(both[0]), values: try all(both[1]))
+    }
+
+    static fn poppedScored<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (key: String, members: ScoredMember<V>[])? {
+        if value.isNull {
+            return none
+        }
+
+        let both = try values(value)
+        if both.count != 2 {
+            throw AnswerMismatch { }
+        }
+
+        return (key: try text(both[0]), members: try scored(both[1]))
+    }
+
+    // As BZPOPMIN has it: a key, a member and its score.
+    static fn poppedMember<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (key: String, member: ScoredMember<V>)? {
+        if value.isNull {
+            return none
+        }
+
+        let all = try values(value)
+        if all.count != 3 {
+            throw AnswerMismatch { }
+        }
+
+        return (key: try text(all[0]), member: ScoredMember(try one(all[1]), try double(all[2])))
+    }
+
+    // Milliseconds, -1 for no end, -2 for what is not there.
+    static fn lifetime(_ value: RedisValue) throws(AnswerMismatch) -> RedisLifetime {
+        let count = try integer(value)
+        return count == -2 ? .Missing : count == -1 ? .Endless : .Ends(in: .milliseconds(count))
+    }
+
+    static fn end(_ value: RedisValue) throws(AnswerMismatch) -> RedisLifetime {
+        let count = try integer(value)
+        return count == -2 ? .Missing : count == -1 ? .Endless : .EndsAt(.fromUnixMilliseconds(count))
+    }
+
+    static fn fieldExpiry(_ value: RedisValue) throws(AnswerMismatch) -> FieldExpiry {
+        return match try integer(value) {
+            case -2 => .Missing
+            case 0  => .NotMet
+            case 1  => .Set
+            case 2  => .Deleted
+            default => throw AnswerMismatch { }
+        }
+    }
+
+    // ---- Streams -------------------------------------------------------------
+
+    static fn entry<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> StreamEntry<V> {
+        let both = try required(value.elements)
+        if both.count < 2 {
+            throw AnswerMismatch { }
+        }
+
+        // One that was deleted since it was given out has no fields.
+        return StreamEntry(id: try text(both[0]), fields: try fields(both[1]))
+    }
+
+    static fn entriesOfStream<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> StreamEntry<V>[] {
+        var all: StreamEntry<V>[] = []
+        for one in try values(value) {
+            // Before Redis 7 a deleted one is claimed as nothing.
+            if !one.isNull {
+                all.append(try entry(one))
+            }
+        }
+
+        return all
+    }
+
+    static fn streams<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> (stream: String, entries: StreamEntry<V>[])[] {
+        var all: (stream: String, entries: StreamEntry<V>[])[] = []
+        for (name, entries) in try pairs(value) {
+            let those: StreamEntry<V>[] = try entriesOfStream(entries)
+            all.append((stream: try text(name), entries: those))
+        }
+
+        return all
+    }
+
+    static fn named(_ value: RedisValue) throws(AnswerMismatch) -> [String: RedisValue] {
+        var all: [String: RedisValue] = [:]
+        for entry in try required(value.entries) {
+            all[try text(entry.key)] = entry.value
+        }
+
+        return all
+    }
+
+    static fn position(_ value: RedisValue) throws(AnswerMismatch) -> GeoPosition {
+        let both = try values(value)
+        if both.count != 2 {
+            throw AnswerMismatch { }
+        }
+
+        return GeoPosition(longitude: try double(both[0]), latitude: try double(both[1]))
+    }
+
+    static fn fieldExpiries(_ value: RedisValue) throws(AnswerMismatch) -> FieldExpiry[] => try each(value) { (one) throws(AnswerMismatch) in try Answer.fieldExpiry(one) }
+
+    static fn lifetimes(_ value: RedisValue) throws(AnswerMismatch) -> RedisLifetime[] => try each(value) { (one) throws(AnswerMismatch) in try Answer.lifetime(one) }
+
+    static fn ends(_ value: RedisValue) throws(AnswerMismatch) -> RedisLifetime[] => try each(value) { (one) throws(AnswerMismatch) in try Answer.end(one) }
+
+    static fn typeName(_ value: RedisValue) throws(AnswerMismatch) -> String? {
+        let name = try text(value)
+        return name == "none" ? none : name
+    }
+
+    static fn rank(_ value: RedisValue) throws(AnswerMismatch) -> (rank: Int, score: F64)? {
+        if value.isNull {
+            return none
+        }
+
+        let both = try values(value)
+        if both.count != 2 {
+            throw AnswerMismatch { }
+        }
+
+        return (rank: try integer(both[0]), score: try double(both[1]))
+    }
+
+    static fn matches<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> GeoMatch<V>[] {
+        return try each(value) { (one) throws(AnswerMismatch) in
+            let parts = try Answer.values(one)
+            if parts.count != 3 {
+                throw AnswerMismatch { }
+            }
+
+            return GeoMatch(try Answer.one(parts[0]), try Answer.double(parts[1]), try Answer.position(parts[2]))
+        }
+    }
+
+    static fn claimed<V: RedisReadable>(_ value: RedisValue) throws(AnswerMismatch) -> ClaimedEntries<V> {
+        let parts = try values(value)
+        if parts.count < 2 {
+            throw AnswerMismatch { }
+        }
+
+        return ClaimedEntries<V> { next: try text(parts[0]), entries: try entriesOfStream(parts[1]), deleted: parts.count > 2 ? try all(parts[2]) : [] }
+    }
+
+    static fn pending(_ value: RedisValue) throws(AnswerMismatch) -> PendingSummary {
+        let parts = try values(value)
+        if parts.count != 4 {
+            throw AnswerMismatch { }
+        }
+
+        return PendingSummary { count: try integer(parts[0]), first: try optional(parts[1]), last: try optional(parts[2]), consumers: try dictionary(parts[3]) }
+    }
+
+    static fn pendingEntries(_ value: RedisValue) throws(AnswerMismatch) -> PendingEntry[] {
+        return try each(value) { (one) throws(AnswerMismatch) in
+            let parts = try Answer.values(one)
+            if parts.count != 4 {
+                throw AnswerMismatch { }
+            }
+
+            return PendingEntry { id: try Answer.text(parts[0]), consumer: try Answer.text(parts[1]), idle: .milliseconds(try Answer.integer(parts[2])), deliveryCount: try Answer.integer(parts[3]) }
+        }
+    }
+
+    static fn info(_ value: RedisValue) throws(AnswerMismatch) -> StreamInfo {
+        let all = try named(value)
+        return StreamInfo { length: try integer(try required(all["length"])), groupCount: try integer(try required(all["groups"])), lastId: try text(try required(all["last-generated-id"])), all: all }
+    }
+
+    static fn groups(_ value: RedisValue) throws(AnswerMismatch) -> StreamGroup[] {
+        return try each(value) { (one) throws(AnswerMismatch) in
+            let all = try Answer.named(one)
+            return StreamGroup {
+                name: try Answer.text(try Answer.required(all["name"])),
+                consumerCount: try Answer.integer(try Answer.required(all["consumers"])),
+                pendingCount: try Answer.integer(try Answer.required(all["pending"])),
+                lastDeliveredId: try Answer.text(try Answer.required(all["last-delivered-id"])),
+                lag: try Answer.optionalInteger(all["lag"] ?? .Null)
+            }
+        }
+    }
+
+    static fn consumers(_ value: RedisValue) throws(AnswerMismatch) -> StreamConsumer[] {
+        return try each(value) { (one) throws(AnswerMismatch) in
+            let all = try Answer.named(one)
+            return StreamConsumer {
+                name: try Answer.text(try Answer.required(all["name"])),
+                pendingCount: try Answer.integer(try Answer.required(all["pending"])),
+                idle: .milliseconds(try Answer.integer(try Answer.required(all["idle"])))
+            }
+        }
+    }
+}

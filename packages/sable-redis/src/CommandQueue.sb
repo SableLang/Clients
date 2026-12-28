@@ -50,6 +50,58 @@ final class CommandQueue {
         return try outcome.get()
     }
 
+    // Their answers, or why there is none.
+    async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, RedisConnectionError>[] {
+        let answers = commands.map { _ in Oneshot<Outcome<RedisValue, RedisConnectionError>>() }
+        let first = try add(commands, answers)
+        var outcomes: Outcome<RedisValue, RedisConnectionError>[] = []
+        for answer in answers {
+            guard let outcome = await answer.receive() else {
+                for i in outcomes.count..<answers.count {
+                    cancel(first + i, answers[i])
+                }
+
+                throw CancellationError()
+            }
+
+            outcomes.append(outcome)
+        }
+
+        return outcomes
+    }
+
+    // One after another, with no other's between: the first one's id, from which
+    // theirs count up.
+    fn add(_ commands: RedisCommand[], _ answers: Oneshot<Outcome<RedisValue, RedisConnectionError>>[]) throws(RedisConnectionError) -> Int {
+        let byteCount = commands.reduce(0) { $0 + $1.byteCount }
+        let (first, failure) = state.withLock { (state: inout CommandQueueState) -> (Int, RedisConnectionError?) in
+            if let failure = state.failure {
+                return (0, failure)
+            }
+
+            let haveRoom = state.held.isEmpty && (state.count == 0 || state.count + commands.count <= self.maximumCount && state.byteCount + byteCount <= self.maximumByteCount)
+            if !haveRoom && self.whenFull == .Fail {
+                return (0, .TooManyWaiting(maximum: self.maximumCount))
+            }
+
+            let first = state.lastId + 1
+            for i in 0..<commands.count {
+                state.lastId += 1
+                state.held.append(WaitingCommand { id: state.lastId, command: commands[i], answer: answers[i] })
+            }
+
+            self.admit(&state)
+            return (first, none)
+        }
+
+        if let failure {
+            throw failure
+        }
+
+        work.wakeAll()
+        return first
+    }
+
     fn add(_ command: RedisCommand, _ answer: Oneshot<Outcome<RedisValue, RedisConnectionError>>) throws(RedisConnectionError) -> Int {
         let (id, failure) = state.withLock { (state: inout CommandQueueState) -> (Int, RedisConnectionError?) in
             if let failure = state.failure {

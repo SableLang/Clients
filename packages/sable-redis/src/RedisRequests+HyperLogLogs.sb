@@ -1,0 +1,23 @@
+module Redis
+
+// How many different elements there were, to about 1%, in 12 KB at most.
+extension RedisRequests {
+    /// Counts the elements: whether that changed the number, as far as it is
+    /// known.
+    @discardable
+    public fn pfadd<A: RedisArgument>(_ key: String, _ elements: A[]) -> RedisRequest<Bool> {
+        return request(RedisCommand("PFADD", key).with(all: elements)) { try Answer.isDone($0) }
+    }
+
+    /// About how many different elements there were in any of the keys.
+    @discardable
+    public fn pfcount(_ keys: String[]) -> RedisRequest<Int> {
+        return reading(RedisCommand("PFCOUNT").with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// Counts what was counted in the others in the first too.
+    @discardable
+    public fn pfmerge(into key: String, _ keys: String[]) -> RedisRequest<()> {
+        return request(RedisCommand("PFMERGE", key).with(all: keys)) { Answer.done($0) }
+    }
+}

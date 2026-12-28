@@ -83,8 +83,10 @@ public struct RedisCommand: Sendable, Debug {
 
     /// The shortest text that is read as the same number, and `inf` and `-inf`.
     public mutating fn add(_ argument: F64) {
-        add(argument.isInfinite ? (argument < 0 ? "-inf" : "inf") : "\(argument)")
+        add(Self.text(of: argument))
     }
+
+    static fn text(of number: F64) -> String => number.isInfinite ? (number < 0 ? "-inf" : "inf") : "\(number)"
 
     /// Writes it as it is sent, after what the buffer has: several are sent
     /// together, and answered in their order.

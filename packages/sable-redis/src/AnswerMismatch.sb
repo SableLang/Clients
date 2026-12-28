@@ -1,0 +1,4 @@
+module Redis
+
+// An answer is not of its form. 'RedisRequest' says of which command.
+struct AnswerMismatch: Error { }

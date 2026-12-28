@@ -1,0 +1,114 @@
+module Redis
+
+// Sets.
+extension RedisRequests {
+    /// Adds the members: how many of them are new.
+    @discardable
+    public fn sadd<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("SADD", key).with(all: members)) { try Answer.integer($0) }
+    }
+
+    /// How many members there are.
+    @discardable
+    public fn scard(_ key: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("SCARD", key)) { try Answer.integer($0) }
+    }
+
+    /// The members of the first set that are in none of the others.
+    @discardable
+    public fn sdiff<V: RedisReadable>(_ keys: String[], as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SDIFF").with(all: keys)) { try Answer.all($0) }
+    }
+
+    /// As `sdiff`, into a set: how many there are.
+    @discardable
+    public fn sdiffstore(into key: String, _ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("SDIFFSTORE", key).with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// The members that are in all of the sets.
+    @discardable
+    public fn sinter<V: RedisReadable>(_ keys: String[], as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SINTER").with(all: keys)) { try Answer.all($0) }
+    }
+
+    /// How many members are in all of the sets, counted up to the limit, 0
+    /// being without one.
+    @discardable
+    public fn sintercard(_ keys: String[], limit: Int = 0) -> RedisRequest<Int> {
+        return reading(RedisCommand("SINTERCARD").with(counted: keys).with("LIMIT").with(limit)) { try Answer.integer($0) }
+    }
+
+    /// As `sinter`, into a set: how many there are.
+    @discardable
+    public fn sinterstore(into key: String, _ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("SINTERSTORE", key).with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// Whether it is a member.
+    @discardable
+    public fn sismember<A: RedisArgument>(_ key: String, _ member: A) -> RedisRequest<Bool> {
+        return reading(RedisCommand("SISMEMBER", key).with(member)) { try Answer.isDone($0) }
+    }
+
+    /// All members, in no order.
+    @discardable
+    public fn smembers<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SMEMBERS", key)) { try Answer.all($0) }
+    }
+
+    /// Whether each of them is a member.
+    @discardable
+    public fn smismember<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<Bool[]> {
+        return reading(RedisCommand("SMISMEMBER", key).with(all: members)) { try Answer.each($0) { (one) throws(AnswerMismatch) in try Answer.isDone(one) } }
+    }
+
+    /// Moves the member to another set: whether there was one.
+    @discardable
+    public fn smove<A: RedisArgument>(_ key: String, to other: String, _ member: A) -> RedisRequest<Bool> {
+        return request(RedisCommand("SMOVE", key, other).with(member)) { try Answer.isDone($0) }
+    }
+
+    /// Takes any member; none where there are none.
+    @discardable
+    public fn spop<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V?> {
+        return request(RedisCommand("SPOP", key)) { try Answer.optional($0) }
+    }
+
+    /// Takes any members, up to the count.
+    @discardable
+    public fn spop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<V[]> {
+        return request(RedisCommand("SPOP", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// Any member; none where there are none.
+    @discardable
+    public fn srandmember<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V?> {
+        return reading(RedisCommand("SRANDMEMBER", key)) { try Answer.optional($0) }
+    }
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    @discardable
+    public fn srandmember<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SRANDMEMBER", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// Removes the members: how many there were.
+    @discardable
+    public fn srem<A: RedisArgument>(_ key: String, _ members: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("SREM", key).with(all: members)) { try Answer.integer($0) }
+    }
+
+    /// The members that are in any of the sets.
+    @discardable
+    public fn sunion<V: RedisReadable>(_ keys: String[], as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("SUNION").with(all: keys)) { try Answer.all($0) }
+    }
+
+    /// As `sunion`, into a set: how many there are.
+    @discardable
+    public fn sunionstore(into key: String, _ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("SUNIONSTORE", key).with(all: keys)) { try Answer.integer($0) }
+    }
+}

@@ -1,0 +1,29 @@
+module Redis
+
+/// An end of a range of members of a sorted set in which all have the same
+/// score, so that they are in the order of their bytes.
+///
+/// ```sable
+/// fn names(_ redis: RedisConnection) async throws -> String[] {
+///     return try await redis.zrange("names", .Members(.Including("a"), .Excluding("b")))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union MemberBound: Sendable {
+    /// Before every member.
+    First
+    Including(String)
+    Excluding(String)
+
+    /// After every member.
+    Last
+
+    fn add(to command: inout RedisCommand) {
+        match self {
+            case .First                 => command.add("-")
+            case .Last                  => command.add("+")
+            case .Including(let member) => command.add("[\(member)")
+            case .Excluding(let member) => command.add("(\(member)")
+        }
+    }
+}

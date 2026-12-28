@@ -1,0 +1,73 @@
+module RedisScanTests
+
+import ClientTesting
+import Redis
+import Sable.Testing
+import Sable.Text
+
+@test
+async fn aRealServerIsGoneThroughWhole() throws {
+    let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+        let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(address.port)))
+        return (try await redis.execute(RedisCommand("PING"))).text == "PONG"
+    }
+
+    let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(server.address.port)))
+    let batch = redis.batch()
+    for i in 0..<1000 {
+        batch.set("key:\(i)", i)
+        batch.hset("hash", ["f\(i)": i])
+        batch.sadd("set", [i])
+        batch.zadd("sorted", ["m\(i)": F64(i)])
+    }
+
+    try await batch.send()
+    var keys: [String: Bool] = [:]
+    for try await key in redis.scan(matching: "key:*", type: "string", count: 50) {
+        keys[key] = true
+    }
+
+    expect(keys.count == 1000 && keys["key:999"] == true)
+    var types: [String: Bool] = [:]
+    for try await key in redis.scan(type: "hash") {
+        types[key] = true
+    }
+
+    expect(types == ["hash": true])
+    var fields: [String: Int] = [:]
+    for try await field in redis.hscan("hash", as: Int.self) {
+        fields[field.name] = field.value
+    }
+
+    expect(fields.count == 1000 && fields["f7"] == 7)
+    var members: [Int: Bool] = [:]
+    for try await member in redis.sscan("set", count: 100, as: Int.self) {
+        members[member] = true
+    }
+
+    expect(members.count == 1000)
+    var scores: [String: F64] = [:]
+    for try await one in redis.zscan("sorted", as: String.self) {
+        scores[one.member] = one.score
+    }
+
+    expect(scores.count == 1000 && scores["m7"] == 7)
+
+    // As texts, of a pattern; and of nothing.
+    var texts = 0
+    for try await field in redis.hscan("hash", matching: "f99*") {
+        texts += field.value.hasPrefix("99") ? 1 : 0
+    }
+
+    for try await member in redis.sscan("set", matching: "99*") {
+        texts += member.hasPrefix("99") ? 1 : 0
+    }
+
+    for try await one in redis.zscan("sorted", matching: "m99*") {
+        texts += one.score >= 99 ? 1 : 0
+    }
+
+    expect(texts == 33)
+    var iterator = redis.sscan("none").makeAsyncIterator()
+    expect((try await iterator.next()) == none && (try await iterator.next()) == none)
+}

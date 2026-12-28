@@ -1,0 +1,11 @@
+module Redis
+
+extension Dictionary where Key == String, Value: RedisArgument {
+    // Each name and its value.
+    fn addPairs(to command: inout RedisCommand) {
+        for (name, value) in self {
+            command.add(name)
+            value.add(to: &command)
+        }
+    }
+}

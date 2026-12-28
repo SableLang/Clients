@@ -1,0 +1,137 @@
+module Redis
+
+// Lists.
+extension RedisRequests {
+    /// The element at the place, 0 being the first and -1 the last; none where
+    /// there is none.
+    @discardable
+    public fn lindex<V: RedisReadable>(_ key: String, _ index: Int, as type: V.Type) -> RedisRequest<V?> {
+        return reading(RedisCommand("LINDEX", key).with(index)) { try Answer.optional($0) }
+    }
+
+    /// Puts the value before the first element that is the pivot: how long the
+    /// list is now; -1 where there is no such element, 0 where there is no
+    /// list.
+    @discardable
+    public fn linsert<A: RedisArgument>(_ key: String, _ value: A, before pivot: A) -> RedisRequest<Int> {
+        return request(RedisCommand("LINSERT", key).with("BEFORE").with(pivot).with(value)) { try Answer.integer($0) }
+    }
+
+    /// Puts the value after the first element that is the pivot, as the other
+    /// does before it.
+    @discardable
+    public fn linsert<A: RedisArgument>(_ key: String, _ value: A, after pivot: A) -> RedisRequest<Int> {
+        return request(RedisCommand("LINSERT", key).with("AFTER").with(pivot).with(value)) { try Answer.integer($0) }
+    }
+
+    /// How many elements there are.
+    @discardable
+    public fn llen(_ key: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("LLEN", key)) { try Answer.integer($0) }
+    }
+
+    /// Moves an element from an end of a list to one of another, or the same:
+    /// which; none where there is none.
+    @discardable
+    public fn lmove<V: RedisReadable>(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd, as type: V.Type) -> RedisRequest<V?> {
+        return request(RedisCommand("LMOVE", key, other, end.word, otherEnd.word)) { try Answer.optional($0) }
+    }
+
+    /// Takes elements, up to the count, from the first of the lists that has
+    /// any.
+    @discardable
+    public fn lmpop<V: RedisReadable>(_ keys: String[], _ end: ListEnd, count: Int = 1, as type: V.Type) -> RedisRequest<(key: String, values: V[])?> {
+        return request(RedisCommand("LMPOP").with(counted: keys).with(end.word).with("COUNT").with(count)) { try Answer.poppedAll($0) }
+    }
+
+    /// Takes the first element; none where there is none.
+    @discardable
+    public fn lpop<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V?> {
+        return request(RedisCommand("LPOP", key)) { try Answer.optional($0) }
+    }
+
+    /// Takes the first elements, up to the count.
+    @discardable
+    public fn lpop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<V[]> {
+        return request(RedisCommand("LPOP", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// Where the element is first; with a rank, where it is for that time,
+    /// counted from the end where that is below 0. It looks at `within`
+    /// elements, 0 being all.
+    @discardable
+    public fn lpos<A: RedisArgument>(_ key: String, _ element: A, rank: Int = 1, within: Int = 0) -> RedisRequest<Int?> {
+        return reading(RedisCommand("LPOS", key).with(element).with("RANK").with(rank).with("MAXLEN").with(within)) { try Answer.optionalInteger($0) }
+    }
+
+    /// All places the element is at, up to the count, 0 being without one.
+    @discardable
+    public fn lposAll<A: RedisArgument>(_ key: String, _ element: A, count: Int = 0, rank: Int = 1, within: Int = 0) -> RedisRequest<Int[]> {
+        return reading(RedisCommand("LPOS", key).with(element).with("RANK").with(rank).with("COUNT").with(count).with("MAXLEN").with(within)) { try Answer.all($0) }
+    }
+
+    /// Puts the values before the first element, one after another, so that the
+    /// last of them is first: how long the list is now.
+    @discardable
+    public fn lpush<A: RedisArgument>(_ key: String, _ values: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("LPUSH", key).with(all: values)) { try Answer.integer($0) }
+    }
+
+    /// As `lpush`, where there is a list: 0 where there is none.
+    @discardable
+    public fn lpushx<A: RedisArgument>(_ key: String, _ values: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("LPUSHX", key).with(all: values)) { try Answer.integer($0) }
+    }
+
+    /// The elements from one place to another, both of them included; -1 is the
+    /// last.
+    @discardable
+    public fn lrange<V: RedisReadable>(_ key: String, from first: Int = 0, to last: Int = -1, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("LRANGE", key).with(first).with(last)) { try Answer.all($0) }
+    }
+
+    /// Removes the elements that are the value: so many from the first, or from
+    /// the last where the count is below 0, or all where it is 0. How many it
+    /// was.
+    @discardable
+    public fn lrem<A: RedisArgument>(_ key: String, _ value: A, count: Int = 0) -> RedisRequest<Int> {
+        return request(RedisCommand("LREM", key).with(count).with(value)) { try Answer.integer($0) }
+    }
+
+    /// Sets the element at the place, where there is one.
+    @discardable
+    public fn lset<A: RedisArgument>(_ key: String, _ index: Int, _ value: A) -> RedisRequest<()> {
+        return request(RedisCommand("LSET", key).with(index).with(value)) { Answer.done($0) }
+    }
+
+    /// Keeps the elements from one place to another, both of them included, and
+    /// no more.
+    @discardable
+    public fn ltrim(_ key: String, from first: Int, to last: Int) -> RedisRequest<()> {
+        return request(RedisCommand("LTRIM", key).with(first).with(last)) { Answer.done($0) }
+    }
+
+    /// Takes the last element; none where there is none.
+    @discardable
+    public fn rpop<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V?> {
+        return request(RedisCommand("RPOP", key)) { try Answer.optional($0) }
+    }
+
+    /// Takes the last elements, up to the count, the last first.
+    @discardable
+    public fn rpop<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<V[]> {
+        return request(RedisCommand("RPOP", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// Puts the values after the last element: how long the list is now.
+    @discardable
+    public fn rpush<A: RedisArgument>(_ key: String, _ values: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("RPUSH", key).with(all: values)) { try Answer.integer($0) }
+    }
+
+    /// As `rpush`, where there is a list: 0 where there is none.
+    @discardable
+    public fn rpushx<A: RedisArgument>(_ key: String, _ values: A[]) -> RedisRequest<Int> {
+        return request(RedisCommand("RPUSHX", key).with(all: values)) { try Answer.integer($0) }
+    }
+}

@@ -1,0 +1,152 @@
+module Redis
+
+import Sable.Time
+
+// Hashes: fields by their names.
+extension RedisRequests {
+    /// Deletes the fields: how many there were.
+    @discardable
+    public fn hdel(_ key: String, _ fields: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("HDEL", key).with(all: fields)) { try Answer.integer($0) }
+    }
+
+    /// Whether there is the field.
+    @discardable
+    public fn hexists(_ key: String, _ field: String) -> RedisRequest<Bool> {
+        return reading(RedisCommand("HEXISTS", key, field)) { try Answer.isDone($0) }
+    }
+
+    /// Has the fields end after the time: what became of each.
+    @discardable
+    public fn hexpire(_ key: String, _ fields: String[], in time: Duration, when condition: ExpiryCondition? = none) -> RedisRequest<FieldExpiry[]> {
+        return request(RedisCommand("HPEXPIRE", key).with(time.wholeMilliseconds).with(all: (condition.map { [$0.word] } ?? [])).with("FIELDS").with(counted: fields)) { try Answer.fieldExpiries($0) }
+    }
+
+    /// Has the fields end at the time: what became of each.
+    @discardable
+    public fn hexpire(_ key: String, _ fields: String[], at time: UtcDateTime, when condition: ExpiryCondition? = none) -> RedisRequest<FieldExpiry[]> {
+        return request(RedisCommand("HPEXPIREAT", key).with(time.unixMilliseconds).with(all: (condition.map { [$0.word] } ?? [])).with("FIELDS").with(counted: fields)) { try Answer.fieldExpiries($0) }
+    }
+
+    /// When each of the fields ends.
+    @discardable
+    public fn hexpiretime(_ key: String, _ fields: String[]) -> RedisRequest<RedisLifetime[]> {
+        return reading(RedisCommand("HPEXPIRETIME", key).with("FIELDS").with(counted: fields)) { try Answer.ends($0) }
+    }
+
+    /// The value of the field; none where there is none.
+    @discardable
+    public fn hget<V: RedisReadable>(_ key: String, _ field: String, as type: V.Type) -> RedisRequest<V?> {
+        return reading(RedisCommand("HGET", key, field)) { try Answer.optional($0) }
+    }
+
+    /// All fields; none where there is no key.
+    @discardable
+    public fn hgetall<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<[String: V]> {
+        return reading(RedisCommand("HGETALL", key)) { try Answer.dictionary($0) }
+    }
+
+    /// The values of the fields, which are deleted.
+    @discardable
+    public fn hgetdel<V: RedisReadable>(_ key: String, _ fields: String[], as type: V.Type) -> RedisRequest<V?[]> {
+        return request(RedisCommand("HGETDEL", key).with("FIELDS").with(counted: fields)) { try Answer.allOptional($0) }
+    }
+
+    /// The values of the fields, which end then from now on.
+    @discardable
+    public fn hgetex<V: RedisReadable>(_ key: String, _ fields: String[], expires: RedisExpiry, as type: V.Type) -> RedisRequest<V?[]> {
+        return request(RedisCommand("HGETEX", key).with { expires.addChange(to: &$0) }.with("FIELDS").with(counted: fields)) { try Answer.allOptional($0) }
+    }
+
+    /// So much more in the field: what it is now.
+    @discardable
+    public fn hincrby(_ key: String, _ field: String, _ amount: Int) -> RedisRequest<Int> {
+        return request(RedisCommand("HINCRBY", key, field).with(amount)) { try Answer.integer($0) }
+    }
+
+    /// So much more in the field: what it is now.
+    @discardable
+    public fn hincrbyfloat(_ key: String, _ field: String, _ amount: F64) -> RedisRequest<F64> {
+        return request(RedisCommand("HINCRBYFLOAT", key, field).with(amount)) { try Answer.double($0) }
+    }
+
+    /// The names of all fields.
+    @discardable
+    public fn hkeys(_ key: String) -> RedisRequest<String[]> {
+        return reading(RedisCommand("HKEYS", key)) { try Answer.all($0) }
+    }
+
+    /// How many fields there are.
+    @discardable
+    public fn hlen(_ key: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("HLEN", key)) { try Answer.integer($0) }
+    }
+
+    /// The values of the fields, in their order.
+    @discardable
+    public fn hmget<V: RedisReadable>(_ key: String, _ fields: String[], as type: V.Type) -> RedisRequest<V?[]> {
+        return reading(RedisCommand("HMGET", key).with(all: fields)) { try Answer.allOptional($0) }
+    }
+
+    /// Has the fields not end: whether each had an end.
+    @discardable
+    public fn hpersist(_ key: String, _ fields: String[]) -> RedisRequest<Bool[]> {
+        return request(RedisCommand("HPERSIST", key).with("FIELDS").with(counted: fields)) { try Answer.each($0) { (one) throws(AnswerMismatch) in (try Answer.integer(one)) == 1 } }
+    }
+
+    /// Any field; none where there are none.
+    @discardable
+    public fn hrandfield(_ key: String) -> RedisRequest<String?> {
+        return reading(RedisCommand("HRANDFIELD", key)) { try Answer.optional($0) }
+    }
+
+    /// So many fields, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    @discardable
+    public fn hrandfield(_ key: String, count: Int) -> RedisRequest<String[]> {
+        return reading(RedisCommand("HRANDFIELD", key).with(count)) { try Answer.all($0) }
+    }
+
+    /// As `hrandfield`, with their values.
+    @discardable
+    public fn hrandfieldWithValues<V: RedisReadable>(_ key: String, count: Int, as type: V.Type) -> RedisRequest<(name: String, value: V)[]> {
+        return reading(RedisCommand("HRANDFIELD", key).with(count).with("WITHVALUES")) { try Answer.fields($0) }
+    }
+
+    /// Sets the fields: how many of them are new.
+    @discardable
+    public fn hset<A: RedisArgument>(_ key: String, _ fields: [String: A]) -> RedisRequest<Int> {
+        return request(RedisCommand("HSET", key).with { fields.addPairs(to: &$0) }) { try Answer.integer($0) }
+    }
+
+    /// Sets the fields, all with the same end; with a condition, where all or
+    /// none of them are there: whether it did.
+    @discardable
+    public fn hsetex<A: RedisArgument>(_ key: String, _ fields: [String: A], when condition: SetCondition? = none, expires: RedisExpiry) -> RedisRequest<Bool> {
+        return request(RedisCommand("HSETEX", key).with(all: condition.map { ["F" + $0.word] } ?? []).with { expires.add(to: &$0) }.with("FIELDS").with(fields.count).with { fields.addPairs(to: &$0) }) { try Answer.isDone($0) }
+    }
+
+    /// Sets the field where there is none: whether it did.
+    @discardable
+    public fn hsetnx<A: RedisArgument>(_ key: String, _ field: String, _ value: A) -> RedisRequest<Bool> {
+        return request(RedisCommand("HSETNX", key, field).with(value)) { try Answer.isDone($0) }
+    }
+
+    /// How many bytes the value of the field has; 0 where there is none.
+    @discardable
+    public fn hstrlen(_ key: String, _ field: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("HSTRLEN", key, field)) { try Answer.integer($0) }
+    }
+
+    /// How long each of the fields is there yet.
+    @discardable
+    public fn httl(_ key: String, _ fields: String[]) -> RedisRequest<RedisLifetime[]> {
+        return reading(RedisCommand("HPTTL", key).with("FIELDS").with(counted: fields)) { try Answer.lifetimes($0) }
+    }
+
+    /// The values of all fields.
+    @discardable
+    public fn hvals<V: RedisReadable>(_ key: String, as type: V.Type) -> RedisRequest<V[]> {
+        return reading(RedisCommand("HVALS", key)) { try Answer.all($0) }
+    }
+}

@@ -1,0 +1,25 @@
+module Redis
+
+/// A place on the earth, in degrees. The server keeps it to within less than a
+/// meter, and none nearer to the poles than 85 degrees of latitude.
+///
+/// ```sable
+/// fn place(_ redis: RedisConnection) async throws {
+///     try await redis.geoadd("cities", ["Brno": GeoPosition(longitude: 16.6068, latitude: 49.1951)])
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct GeoPosition: Sendable {
+    public let longitude: F64
+    public let latitude: F64
+
+    public init(longitude: F64, latitude: F64) {
+        self.longitude = longitude
+        self.latitude = latitude
+    }
+
+    fn add(to command: inout RedisCommand) {
+        command.add(longitude)
+        command.add(latitude)
+    }
+}

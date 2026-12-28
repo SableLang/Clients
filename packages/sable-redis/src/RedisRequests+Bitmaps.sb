@@ -1,0 +1,72 @@
+module Redis
+
+// Bits of a string, the first being the highest of its first byte.
+extension RedisRequests {
+    /// How many bits are set.
+    @discardable
+    public fn bitcount(_ key: String) -> RedisRequest<Int> {
+        return reading(RedisCommand("BITCOUNT", key)) { try Answer.integer($0) }
+    }
+
+    /// How many bits are set from one place to another, both of them included;
+    /// -1 is the last.
+    @discardable
+    public fn bitcount(_ key: String, from first: Int, to last: Int, _ unit: BitUnit = .Byte) -> RedisRequest<Int> {
+        return reading(RedisCommand("BITCOUNT", key).with(first).with(last).with(all: unit == .Byte ? [] : [unit.word])) { try Answer.integer($0) }
+    }
+
+    /// Reads and writes numbers of some bits, one after another: an answer for
+    /// each but `.Overflow`, which is none for a sum that did not fit and was
+    /// not to.
+    @discardable
+    public fn bitfield(_ key: String, _ steps: BitField[]) -> RedisRequest<Int?[]> {
+        return request(RedisCommand("BITFIELD", key).with { (command) in
+            for step in steps {
+                step.add(to: &command)
+            }
+        }) { try Answer.allOptional($0) }
+    }
+
+    /// Reads numbers of some bits, on a replica too. Each has a type and an
+    /// offset, as `BitField` says.
+    @discardable
+    public fn bitfieldRo(_ key: String, _ places: (type: String, offset: String)[]) -> RedisRequest<Int[]> {
+        return reading(RedisCommand("BITFIELD_RO", key).with { (command) in
+            for place in places {
+                BitField.Get(place.type, place.offset).add(to: &command)
+            }
+        }) { try Answer.all($0) }
+    }
+
+    /// Makes a value of the bits of others, as long as the longest: how many
+    /// bytes that is.
+    @discardable
+    public fn bitop(_ operation: BitOperation, into key: String, _ keys: String[]) -> RedisRequest<Int> {
+        return request(RedisCommand("BITOP", operation.word, key).with(all: keys)) { try Answer.integer($0) }
+    }
+
+    /// The first bit that is so; -1 where there is none.
+    @discardable
+    public fn bitpos(_ key: String, _ isSet: Bool) -> RedisRequest<Int> {
+        return reading(RedisCommand("BITPOS", key).with(isSet ? 1 : 0)) { try Answer.integer($0) }
+    }
+
+    /// The first bit that is so from one place to another, both of them
+    /// included, counted from the first of all; -1 where there is none.
+    @discardable
+    public fn bitpos(_ key: String, _ isSet: Bool, from first: Int, to last: Int = -1, _ unit: BitUnit = .Byte) -> RedisRequest<Int> {
+        return reading(RedisCommand("BITPOS", key).with(isSet ? 1 : 0).with(first).with(last).with(all: unit == .Byte ? [] : [unit.word])) { try Answer.integer($0) }
+    }
+
+    /// Whether the bit is set; it is not beyond the end.
+    @discardable
+    public fn getbit(_ key: String, _ offset: Int) -> RedisRequest<Bool> {
+        return reading(RedisCommand("GETBIT", key).with(offset)) { try Answer.isDone($0) }
+    }
+
+    /// Sets the bit, or clears it: whether it was set.
+    @discardable
+    public fn setbit(_ key: String, _ offset: Int, _ isSet: Bool) -> RedisRequest<Bool> {
+        return request(RedisCommand("SETBIT", key).with(offset).with(isSet ? 1 : 0)) { try Answer.isDone($0) }
+    }
+}

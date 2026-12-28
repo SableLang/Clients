@@ -1,0 +1,26 @@
+module Redis
+
+/// What a place in a value counts.
+///
+/// ```sable
+/// fn first(_ redis: RedisConnection) async throws -> Int {
+///     return try await redis.bitcount("days", from: 0, to: 6, .Bit)
+/// }
+/// ```
+@derive(Equatable, Debug)
+public enum BitUnit: Sendable {
+    /// Bytes.
+    Byte
+
+    /// Bits, from Redis 7.0 on.
+    Bit
+
+    var word: String {
+        get {
+            return match self {
+                case .Byte => "BYTE"
+                case .Bit  => "BIT"
+            }
+        }
+    }
+}

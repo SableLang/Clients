@@ -1,0 +1,34 @@
+module Redis
+
+// Made by tools/make-redis-commands.py from RedisRequests+Geography.sb: change that, and run it.
+extension RedisCommands {
+    /// Adds the members, or gives them another place: how many of them are new.
+    @discardable
+    public async fn geoadd<A: RedisArgument & Hashable>(_ key: String, _ members: [A: GeoPosition], when condition: SetCondition? = none) throws -> Int => try await run(SingleRequests().geoadd(key, members, when: condition))
+
+    /// How far it is between two members; none where one is none.
+    public async fn geodist<A: RedisArgument>(_ key: String, _ member: A, _ other: A, _ unit: GeoUnit = .Meters) throws -> F64? => try await run(SingleRequests().geodist(key, member, other, unit))
+
+    /// The Geohash of each, of 11 characters; none for what is no member.
+    public async fn geohash<A: RedisArgument>(_ key: String, _ members: A[]) throws -> String?[] => try await run(SingleRequests().geohash(key, members))
+
+    /// Where each is; none for what is no member.
+    public async fn geopos<A: RedisArgument>(_ key: String, _ members: A[]) throws -> GeoPosition?[] => try await run(SingleRequests().geopos(key, members))
+
+    /// The members within the shape, up to the count, which are the nearest.
+    public async fn geosearch<V: RedisReadable>(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, as type: V.Type) throws -> V[] => try await run(SingleRequests().geosearch(key, around: center, within: shape, order: order, count: count, as: type))
+
+    /// The members within the shape, up to the count, which are the nearest.
+    public async fn geosearch(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none) throws -> String[] => try await run(SingleRequests().geosearch(key, around: center, within: shape, order: order, count: count))
+
+    /// As `geosearch`, with how far each is, and where.
+    public async fn geosearchWithPositions<V: RedisReadable>(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, as type: V.Type) throws -> GeoMatch<V>[] => try await run(SingleRequests().geosearchWithPositions(key, around: center, within: shape, order: order, count: count, as: type))
+
+    /// As `geosearch`, with how far each is, and where.
+    public async fn geosearchWithPositions(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none) throws -> GeoMatch<String>[] => try await run(SingleRequests().geosearchWithPositions(key, around: center, within: shape, order: order, count: count))
+
+    /// As `geosearch`, into a sorted set, whose scores are how far each is
+    /// where it `storesDistances`: how many there are.
+    @discardable
+    public async fn geosearchstore(into other: String, _ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none, storesDistances: Bool = false) throws -> Int => try await run(SingleRequests().geosearchstore(into: other, key, around: center, within: shape, order: order, count: count, storesDistances: storesDistances))
+}

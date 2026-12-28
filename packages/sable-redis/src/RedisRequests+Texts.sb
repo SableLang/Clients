@@ -1,0 +1,252 @@
+module Redis
+
+import Sable.Time
+
+// Made by tools/make-redis-commands.py from the other files of RedisRequests: change that, and run it.
+extension RedisRequests {
+    /// The members within the shape, up to the count, which are the nearest.
+    @discardable
+    public fn geosearch(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none) -> RedisRequest<String[]> => geosearch(key, around: center, within: shape, order: order, count: count, as: String.self)
+
+    /// As `geosearch`, with how far each is, and where.
+    @discardable
+    public fn geosearchWithPositions(_ key: String, around center: GeoCenter, within shape: GeoShape, order: SortOrder? = none, count: Int? = none) -> RedisRequest<GeoMatch<String>[]> => geosearchWithPositions(key, around: center, within: shape, order: order, count: count, as: String.self)
+
+    /// The value of the field; none where there is none.
+    @discardable
+    public fn hget(_ key: String, _ field: String) -> RedisRequest<String?> => hget(key, field, as: String.self)
+
+    /// All fields; none where there is no key.
+    @discardable
+    public fn hgetall(_ key: String) -> RedisRequest<[String: String]> => hgetall(key, as: String.self)
+
+    /// The values of the fields, which are deleted.
+    @discardable
+    public fn hgetdel(_ key: String, _ fields: String[]) -> RedisRequest<String?[]> => hgetdel(key, fields, as: String.self)
+
+    /// The values of the fields, which end then from now on.
+    @discardable
+    public fn hgetex(_ key: String, _ fields: String[], expires: RedisExpiry) -> RedisRequest<String?[]> => hgetex(key, fields, expires: expires, as: String.self)
+
+    /// The values of the fields, in their order.
+    @discardable
+    public fn hmget(_ key: String, _ fields: String[]) -> RedisRequest<String?[]> => hmget(key, fields, as: String.self)
+
+    /// As `hrandfield`, with their values.
+    @discardable
+    public fn hrandfieldWithValues(_ key: String, count: Int) -> RedisRequest<(name: String, value: String)[]> => hrandfieldWithValues(key, count: count, as: String.self)
+
+    /// The values of all fields.
+    @discardable
+    public fn hvals(_ key: String) -> RedisRequest<String[]> => hvals(key, as: String.self)
+
+    /// The elements of a list, a set or a sorted set in order: of the numbers
+    /// they are, or of their texts; or by the value of the key each makes of
+    /// the pattern `by`, whose `*` it takes the place of.
+    @discardable
+    public fn sort(_ key: String, by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false) -> RedisRequest<String[]> => sort(key, by: pattern, limit: limit, order: order, isText: isText, as: String.self)
+
+    /// As `sort`, on a replica too.
+    @discardable
+    public fn sortRo(_ key: String, by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false) -> RedisRequest<String[]> => sortRo(key, by: pattern, limit: limit, order: order, isText: isText, as: String.self)
+
+    /// As `sort`, but for each element the values of the keys it makes of the
+    /// patterns, one after another; `#` is the element, and `key->field` a
+    /// field of a hash.
+    @discardable
+    public fn sortGet(_ key: String, _ patterns: String[], by pattern: String? = none, limit: Slice? = none, order: SortOrder = .Ascending, isText: Bool = false) -> RedisRequest<String?[]> => sortGet(key, patterns, by: pattern, limit: limit, order: order, isText: isText, as: String.self)
+
+    /// The element at the place, 0 being the first and -1 the last; none where
+    /// there is none.
+    @discardable
+    public fn lindex(_ key: String, _ index: Int) -> RedisRequest<String?> => lindex(key, index, as: String.self)
+
+    /// Moves an element from an end of a list to one of another, or the same:
+    /// which; none where there is none.
+    @discardable
+    public fn lmove(_ key: String, to other: String, from end: ListEnd, at otherEnd: ListEnd) -> RedisRequest<String?> => lmove(key, to: other, from: end, at: otherEnd, as: String.self)
+
+    /// Takes elements, up to the count, from the first of the lists that has
+    /// any.
+    @discardable
+    public fn lmpop(_ keys: String[], _ end: ListEnd, count: Int = 1) -> RedisRequest<(key: String, values: String[])?> => lmpop(keys, end, count: count, as: String.self)
+
+    /// Takes the first element; none where there is none.
+    @discardable
+    public fn lpop(_ key: String) -> RedisRequest<String?> => lpop(key, as: String.self)
+
+    /// Takes the first elements, up to the count.
+    @discardable
+    public fn lpop(_ key: String, count: Int) -> RedisRequest<String[]> => lpop(key, count: count, as: String.self)
+
+    /// The elements from one place to another, both of them included; -1 is the
+    /// last.
+    @discardable
+    public fn lrange(_ key: String, from first: Int = 0, to last: Int = -1) -> RedisRequest<String[]> => lrange(key, from: first, to: last, as: String.self)
+
+    /// Takes the last element; none where there is none.
+    @discardable
+    public fn rpop(_ key: String) -> RedisRequest<String?> => rpop(key, as: String.self)
+
+    /// Takes the last elements, up to the count, the last first.
+    @discardable
+    public fn rpop(_ key: String, count: Int) -> RedisRequest<String[]> => rpop(key, count: count, as: String.self)
+
+    /// The members of the first set that are in none of the others.
+    @discardable
+    public fn sdiff(_ keys: String[]) -> RedisRequest<String[]> => sdiff(keys, as: String.self)
+
+    /// The members that are in all of the sets.
+    @discardable
+    public fn sinter(_ keys: String[]) -> RedisRequest<String[]> => sinter(keys, as: String.self)
+
+    /// All members, in no order.
+    @discardable
+    public fn smembers(_ key: String) -> RedisRequest<String[]> => smembers(key, as: String.self)
+
+    /// Takes any member; none where there are none.
+    @discardable
+    public fn spop(_ key: String) -> RedisRequest<String?> => spop(key, as: String.self)
+
+    /// Takes any members, up to the count.
+    @discardable
+    public fn spop(_ key: String, count: Int) -> RedisRequest<String[]> => spop(key, count: count, as: String.self)
+
+    /// Any member; none where there are none.
+    @discardable
+    public fn srandmember(_ key: String) -> RedisRequest<String?> => srandmember(key, as: String.self)
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    @discardable
+    public fn srandmember(_ key: String, count: Int) -> RedisRequest<String[]> => srandmember(key, count: count, as: String.self)
+
+    /// The members that are in any of the sets.
+    @discardable
+    public fn sunion(_ keys: String[]) -> RedisRequest<String[]> => sunion(keys, as: String.self)
+
+    /// The members of the first that are in none of the others.
+    @discardable
+    public fn zdiff(_ keys: String[]) -> RedisRequest<String[]> => zdiff(keys, as: String.self)
+
+    /// As `zdiff`, with their scores.
+    @discardable
+    public fn zdiffWithScores(_ keys: String[]) -> RedisRequest<ScoredMember<String>[]> => zdiffWithScores(keys, as: String.self)
+
+    /// The members that are in all of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    @discardable
+    public fn zinter(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<String[]> => zinter(keys, weights: weights, aggregate: aggregate, as: String.self)
+
+    /// As `zinter`, with their scores.
+    @discardable
+    public fn zinterWithScores(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<ScoredMember<String>[]> => zinterWithScores(keys, weights: weights, aggregate: aggregate, as: String.self)
+
+    /// Takes members, up to the count, from an end of the first of them that
+    /// has any.
+    @discardable
+    public fn zmpop(_ keys: String[], _ end: ScoreEnd, count: Int = 1) -> RedisRequest<(key: String, members: ScoredMember<String>[])?> => zmpop(keys, end, count: count, as: String.self)
+
+    /// Takes the members with the highest scores, up to the count, the highest
+    /// first.
+    @discardable
+    public fn zpopmax(_ key: String, count: Int = 1) -> RedisRequest<ScoredMember<String>[]> => zpopmax(key, count: count, as: String.self)
+
+    /// Takes the members with the lowest scores, up to the count, the lowest
+    /// first.
+    @discardable
+    public fn zpopmin(_ key: String, count: Int = 1) -> RedisRequest<ScoredMember<String>[]> => zpopmin(key, count: count, as: String.self)
+
+    /// Any member; none where there are none.
+    @discardable
+    public fn zrandmember(_ key: String) -> RedisRequest<String?> => zrandmember(key, as: String.self)
+
+    /// So many members, each once; where the count is below 0, that many of
+    /// which some may be the same.
+    @discardable
+    public fn zrandmember(_ key: String, count: Int) -> RedisRequest<String[]> => zrandmember(key, count: count, as: String.self)
+
+    /// As `zrandmember`, with their scores.
+    @discardable
+    public fn zrandmemberWithScores(_ key: String, count: Int) -> RedisRequest<ScoredMember<String>[]> => zrandmemberWithScores(key, count: count, as: String.self)
+
+    /// The members of the range, the lowest first, or the highest where it is
+    /// reversed. A limit is for scores and members alone.
+    @discardable
+    public fn zrange(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) -> RedisRequest<String[]> => zrange(key, range, isReversed: isReversed, limit: limit, as: String.self)
+
+    /// As `zrange`, with their scores, which a range of members does not have.
+    @discardable
+    public fn zrangeWithScores(_ key: String, _ range: SortedRange, isReversed: Bool = false, limit: Slice? = none) -> RedisRequest<ScoredMember<String>[]> => zrangeWithScores(key, range, isReversed: isReversed, limit: limit, as: String.self)
+
+    /// The members that are in any of them, which may be sets too, in the order
+    /// of what becomes of their scores, each times its weight.
+    @discardable
+    public fn zunion(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<String[]> => zunion(keys, weights: weights, aggregate: aggregate, as: String.self)
+
+    /// As `zunion`, with their scores.
+    @discardable
+    public fn zunionWithScores(_ keys: String[], weights: F64[] = [], aggregate: ScoreAggregate = .Sum) -> RedisRequest<ScoredMember<String>[]> => zunionWithScores(keys, weights: weights, aggregate: aggregate, as: String.self)
+
+    /// Gives the consumer entries that were given to others, and are pending
+    /// for at least so long.
+    @discardable
+    public fn xautoclaim(_ key: String, group: String, consumer: String, idle: Duration, from start: String = "0-0", count: Int? = none) -> RedisRequest<ClaimedEntries<String>> => xautoclaim(key, group: group, consumer: consumer, idle: idle, from: start, count: count, as: String.self)
+
+    /// Gives the consumer the entries, where they are pending for at least so
+    /// long: those it was given.
+    @discardable
+    public fn xclaim(_ key: String, group: String, consumer: String, idle: Duration, _ ids: String[]) -> RedisRequest<StreamEntry<String>[]> => xclaim(key, group: group, consumer: consumer, idle: idle, ids, as: String.self)
+
+    /// The entries from one id to another, both of them included; `(` before an
+    /// id leaves it out.
+    @discardable
+    public fn xrange(_ key: String, from first: String = "-", to last: String = "+", count: Int? = none) -> RedisRequest<StreamEntry<String>[]> => xrange(key, from: first, to: last, count: count, as: String.self)
+
+    /// The entries after the ids given for each of the streams. A stream
+    /// without any is not in the answer.
+    @discardable
+    public fn xread(_ streams: [String: String], count: Int? = none) -> RedisRequest<(stream: String, entries: StreamEntry<String>[])[]> => xread(streams, count: count, as: String.self)
+
+    /// Gives the consumer entries of the streams, which are pending until
+    /// `xack`: those no other of the group was given for the id `>`, and its
+    /// own that are pending after any other. `isAcknowledged` says that none is
+    /// to be pending.
+    @discardable
+    public fn xreadgroup(_ streams: [String: String], group: String, consumer: String, count: Int? = none, isAcknowledged: Bool = false) -> RedisRequest<(stream: String, entries: StreamEntry<String>[])[]> => xreadgroup(streams, group: group, consumer: consumer, count: count, isAcknowledged: isAcknowledged, as: String.self)
+
+    /// As `xrange`, the last first.
+    @discardable
+    public fn xrevrange(_ key: String, from last: String = "+", to first: String = "-", count: Int? = none) -> RedisRequest<StreamEntry<String>[]> => xrevrange(key, from: last, to: first, count: count, as: String.self)
+
+    /// The value; none where there is no key.
+    @discardable
+    public fn get(_ key: String) -> RedisRequest<String?> => get(key, as: String.self)
+
+    /// The value, whose key is deleted.
+    @discardable
+    public fn getdel(_ key: String) -> RedisRequest<String?> => getdel(key, as: String.self)
+
+    /// The value, whose key ends then from now on.
+    @discardable
+    public fn getex(_ key: String, expires: RedisExpiry) -> RedisRequest<String?> => getex(key, expires: expires, as: String.self)
+
+    /// The bytes from one place to another, both of them included; -1 is the
+    /// last.
+    @discardable
+    public fn getrange(_ key: String, from first: Int, to last: Int) -> RedisRequest<String> => getrange(key, from: first, to: last, as: String.self)
+
+    /// The longest text that is within both values in its order, though not in
+    /// one piece.
+    @discardable
+    public fn lcs(_ key: String, _ other: String) -> RedisRequest<String> => lcs(key, other, as: String.self)
+
+    /// The values of the keys, in their order.
+    @discardable
+    public fn mget(_ keys: String[]) -> RedisRequest<String?[]> => mget(keys, as: String.self)
+
+    /// Sets the value: what there was before. With a condition, from Redis 7.0
+    /// on, that says whether it was met.
+    @discardable
+    public fn setGet<A: RedisArgument>(_ key: String, _ value: A, when condition: SetCondition? = none, expires: RedisExpiry = .Never) -> RedisRequest<String?> => setGet(key, value, when: condition, expires: expires, as: String.self)
+}

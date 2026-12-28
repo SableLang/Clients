@@ -1,0 +1,39 @@
+module Redis
+
+/// What a command can be given as a value: a text, bytes, or a number, which is
+/// sent in decimal.
+///
+/// ```sable
+/// var command = RedisCommand("RPUSH", "scores")
+/// 12.add(to: &command)
+/// "a text".add(to: &command)
+/// assert(command.argumentCount == 3)
+/// ```
+public protocol RedisArgument {
+    /// Adds it to the command, as one argument.
+    fn add(to command: inout RedisCommand)
+}
+
+extension String: RedisArgument {
+    public fn add(to command: inout RedisCommand) {
+        command.add(self)
+    }
+}
+
+extension U8[]: RedisArgument {
+    public fn add(to command: inout RedisCommand) {
+        command.add(self[0...])
+    }
+}
+
+extension Int: RedisArgument {
+    public fn add(to command: inout RedisCommand) {
+        command.add(self)
+    }
+}
+
+extension F64: RedisArgument {
+    public fn add(to command: inout RedisCommand) {
+        command.add(self)
+    }
+}

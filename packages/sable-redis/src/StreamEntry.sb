@@ -1,0 +1,26 @@
+module Redis
+
+/// An entry of a stream: its id, and its fields in their order. One that was
+/// deleted after a consumer was given it has none.
+///
+/// ```sable
+/// fn last(_ redis: RedisConnection) async throws -> String? {
+///     return try await redis.xrevrange("orders", count: 1).first?["number"]
+/// }
+/// ```
+public struct StreamEntry<V: Sendable>: Sendable {
+    public let id: String
+    public let fields: (name: String, value: V)[]
+
+    init(id: String, fields: (name: String, value: V)[]) {
+        self.id = id
+        self.fields = fields
+    }
+
+    /// The value of the first field of the name.
+    public subscript(name: String) -> V? {
+        get {
+            return fields.first { $0.name == name }?.value
+        }
+    }
+}

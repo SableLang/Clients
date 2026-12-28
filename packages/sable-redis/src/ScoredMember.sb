@@ -1,0 +1,19 @@
+module Redis
+
+/// A member of a sorted set and its score.
+///
+/// ```sable
+/// fn best(_ redis: RedisConnection) async throws -> ScoredMember<String>? {
+///     return try await redis.zrangeWithScores("scores", .Rank(0, 0), isReversed: true).first
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct ScoredMember<V: Sendable>: Sendable {
+    public let member: V
+    public let score: F64
+
+    public init(_ member: V, _ score: F64) {
+        self.member = member
+        self.score = score
+    }
+}

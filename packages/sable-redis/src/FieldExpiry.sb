@@ -1,0 +1,23 @@
+module Redis
+
+/// What became of a field of a hash that was given another end.
+///
+/// ```sable
+/// fn shorten(_ redis: RedisConnection) async throws -> Bool {
+///     return try await redis.hexpire("user:1", ["code"], in: .minutes(5)) == [.Set]
+/// }
+/// ```
+@derive(Equatable, Debug)
+public enum FieldExpiry: Sendable {
+    /// There is no such field, or no such hash.
+    Missing
+
+    /// The condition was not met.
+    NotMet
+
+    /// It has the end.
+    Set
+
+    /// The end is past, and it was deleted.
+    Deleted
+}

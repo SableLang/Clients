@@ -1,0 +1,114 @@
+module RedisAnswerErrorTests
+
+import Redis
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+/// Gives every command the same answer, whatever it is.
+struct Parrot: RedisCommands {
+    let answer: RedisValue
+
+    async fn execute(_ _command: RedisCommand) throws -> RedisValue => answer
+
+    async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => commands.map { _ in .Ok(self.answer) }
+}
+
+fn bulk(_ text: String) -> RedisValue => .Bulk(text.utf8Bytes())
+
+fn list(_ texts: String...) -> RedisValue => .Array(texts.map { bulk($0) })
+
+/// What the error says, or nothing.
+async fn failure<T>(_ run: async () throws -> T) -> String {
+    do {
+        _ = try await run()
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+async fn anAnswerOfAnotherFormIsAnError() {
+    // One of three is no pair, no place and no page; and no number is in it.
+    let three = Parrot(answer: .Array([list("a", "b", "c")]))
+    let one = Parrot(answer: list("a"))
+    let text = Parrot(answer: bulk("a"))
+    let wrong = " is not of the type asked for"
+    expect(await failure { try await text.incr("a") } == "the answer to INCR\(wrong)")
+    expect(await failure { try await text.ttl("a") } == "the answer to PTTL\(wrong)")
+    expect(await failure { try await text.expiretime("a") } == "the answer to PEXPIRETIME\(wrong)")
+    expect(await failure { try await text.zscore("a", "b") } == "the answer to ZSCORE\(wrong)")
+    expect(await failure { try await text.exists(["a"]) } == "the answer to EXISTS\(wrong)")
+    expect(await failure { try await text.smembers("a") } == "the answer to SMEMBERS\(wrong)")
+    expect(await failure { try await text.hgetall("a") } == "the answer to HGETALL\(wrong)")
+    expect(await failure { try await text.sismember("a", "b") } == "the answer to SISMEMBER\(wrong)")
+    expect(await failure { try await text.xinfoStream("a") } == "the answer to XINFO\(wrong)")
+    expect(await failure { try await one.hgetall("a") } != "")
+    expect(await failure { try await one.lmpop(["a"], .Left) } != "")
+    expect(await failure { try await one.zmpop(["a"], .Lowest) } != "")
+    expect(await failure { try await one.blpop(["a"], timeout: none) } != "")
+    expect(await failure { try await one.bzpopmin(["a"], timeout: none) } != "")
+    expect(await failure { try await one.zrankWithScore("a", "b") } != "")
+    expect(await failure { try await one.xpending("a", group: "g") } != "")
+    expect(await failure { try await one.xautoclaim("a", group: "g", consumer: "c", idle: .zero) } != "")
+    expect(await failure { try await one.xrange("a") } != "")
+    expect(await failure { try await three.geopos("a", ["b"]) } != "")
+    expect(await failure { try await three.xpendingEntries("a", group: "g", count: 1) } != "")
+    expect(await failure { try await Parrot(answer: .Array([list("a", "b")])).geosearchWithPositions("a", around: .Member("b"), within: .Radius(1, .Meters)) } != "")
+    expect(await failure { try await Parrot(answer: .Array([list("a", "b"), list("a")])).hrandfieldWithValues("a", count: 2) } != "")
+    expect(await failure { try await Parrot(answer: .Array([.Map([])])).xinfoGroups("a") } != "")
+    expect(await failure { try await Parrot(answer: .Array([.Integer(7)])).hexpire("a", ["b"], in: .zero) } != "")
+    expect(await failure {
+        for try await _ in one.scan() { }
+    } == "the answer to SCAN\(wrong)")
+}
+
+// As a server without RESP3 has them: pairs one after another, numbers as
+// texts, nothing where there is none.
+@test
+async fn theOlderFormsAreReadToo() throws {
+    let flat = Parrot(answer: list("a", "1", "b", "2.5"))
+    expect((try await flat.hgetall("k")) == ["a": "1", "b": "2.5"])
+    expect((try await flat.zrangeWithScores("k", .Rank(0, -1))) == [ScoredMember("a", 1), ScoredMember("b", 2.5)])
+    let nothing = Parrot(answer: .Null)
+    expect((try await nothing.smembers("k")).isEmpty && (try await nothing.xread(["s": "0"])).isEmpty && (try await nothing.zrankWithScore("k", "a")) == none)
+    let entry: RedisValue = .Array([bulk("1-0"), list("n", "1")])
+    let streams = Parrot(answer: .Array([.Array([bulk("s"), .Array([entry])])]))
+    let read = try await streams.xread(["s": "0"], as: Int.self)
+    expect(read[0].stream == "s" && read[0].entries[0]["n"] == 1)
+
+    // Before Redis 7: nothing for one that is gone, and no list of them.
+    let claimed = try await Parrot(answer: .Array([bulk("0-0"), .Array([entry, .Null])])).xautoclaim("s", group: "g", consumer: "c", idle: .zero)
+    expect(claimed.entries.count == 1 && claimed.deleted.isEmpty)
+    let batch = flat.batch()
+    let all = batch.lrange("k")
+    try await batch.send()
+    expect((try all.get()).count == 4)
+    expect(flat.batch().execute(RedisCommand("GET")).command.name == "GET")
+}
+
+/// Has the last command it was given.
+@immutable
+final class Recorder: RedisCommands {
+    let last: Mutex<RedisCommand?> = Mutex(none)
+
+    async fn execute(_ command: RedisCommand) throws -> RedisValue {
+        last.withLock { $0 = command }
+        return .Integer(1)
+    }
+
+    async fn execute(_ _commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => []
+}
+
+@test
+async fn onlyWhatReadsIsSentAgain() throws {
+    let redis = Recorder()
+    _ = try await redis.exists(["a"])
+    expect(redis.last.withLock { $0?.isRepeatable } == true)
+    try await redis.set("a", "b")
+    expect(redis.last.withLock { $0?.isRepeatable } == false)
+    try await redis.incr("a")
+    expect(redis.last.withLock { $0?.isRepeatable } == false)
+}

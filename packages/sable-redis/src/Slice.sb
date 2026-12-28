@@ -1,0 +1,25 @@
+module Redis
+
+/// Some of what was found: so many, after so many.
+///
+/// ```sable
+/// fn page(_ redis: RedisConnection) async throws -> String[] {
+///     return try await redis.zrange("scores", .Scores(.Lowest, .Highest), limit: Slice(10, after: 20))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct Slice: Sendable {
+    public let count: Int
+    public let offset: Int
+
+    public init(_ count: Int, after offset: Int = 0) {
+        self.count = count
+        self.offset = offset
+    }
+
+    fn add(to command: inout RedisCommand) {
+        command.add("LIMIT")
+        command.add(offset)
+        command.add(count)
+    }
+}
