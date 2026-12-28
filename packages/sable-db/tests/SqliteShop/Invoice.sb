@@ -12,6 +12,7 @@ public struct Invoice {
     public var orderId: Int
 
     @belongsTo("orderId")
+    @expressionOnly("load it beside the row")
     public var order: Order => inQuery()
 
     public init(

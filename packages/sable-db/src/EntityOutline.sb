@@ -86,6 +86,7 @@ struct EntityOutline {
     mutating fn relate(_ attribute: String, _ name: String, _ type: String) {
         let free = EntityNames.free(EntityNames.reserved.contains(name) ? "\(name)Value" : name, &taken)
         relations.appendLine("    @\(attribute)")
+        relations.appendLine("    @expressionOnly(\"load it beside the row\")")
         relations.appendLine("    public var \(free): \(type) => inQuery()")
         relations.appendLine("")
     }

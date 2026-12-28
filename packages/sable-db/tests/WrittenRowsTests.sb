@@ -41,6 +41,7 @@ struct Order {
     var doubled: Int
 
     @belongsTo("customerId")
+    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 }
 
@@ -56,6 +57,7 @@ struct Line {
     var part: String
 
     @belongsTo("orderId")
+    @expressionOnly("load it beside the row")
     var order: Order => inQuery()
 }
 
@@ -70,6 +72,7 @@ struct Folder {
     var name: String
 
     @belongsTo("parentId")
+    @expressionOnly("load it beside the row")
     var parent: Folder? => inQuery()
 }
 

@@ -24,6 +24,7 @@ public struct Parcel {
     public var amount: Decimal?
 
     @belongsTo("linePlace", "lineOrder")
+    @expressionOnly("load it beside the row")
     public var orderLine: OrderLine? => inQuery()
 
     public init(

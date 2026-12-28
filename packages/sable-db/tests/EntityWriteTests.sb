@@ -33,9 +33,11 @@ struct Part {
     var boxId: Int
 
     @belongsTo("boxId")
+    @expressionOnly("load it beside the row")
     var box: Box => inQuery()
 
     @hasMany("partId")
+    @expressionOnly("load it beside the row")
     var marks: Many<Mark> => inQuery()
 }
 

@@ -14,27 +14,35 @@ struct Customer {
     var id: Int
 
     @hasMany("customer")
+    @expressionOnly("load it beside the row")
     var noField: Many<Order> => inQuery()
 
     @hasMany("name")
+    @expressionOnly("load it beside the row")
     var wrongType: Many<Order> => inQuery()
 
     @hasMany("customerId")
+    @expressionOnly("load it beside the row")
     var notMany: Order => inQuery()
 
     @hasOne("customerId")
+    @expressionOnly("load it beside the row")
     var notOptional: Order => inQuery()
 
     @hasOne("customerId")
+    @expressionOnly("load it beside the row")
     var many: Many<Order> => inQuery()
 
     @hasMany(through: Plain.self, "customerId", "orderId")
+    @expressionOnly("load it beside the row")
     var throughNone: Many<Order> => inQuery()
 
     @hasMany(through: Between.self, "customerId", "orderId")
+    @expressionOnly("load it beside the row")
     var throughWrong: Many<Order> => inQuery()
 
     @hasMany(through: Between.self, "customerId")
+    @expressionOnly("load it beside the row")
     var throughHalf: Many<Order> => inQuery()
 }
 
@@ -59,27 +67,35 @@ struct Order {
     var name: String
 
     @belongsTo("customerId")
+    @expressionOnly("load it beside the row")
     var notOptional: Customer => inQuery()
 
     @belongsTo("otherId")
+    @expressionOnly("load it beside the row")
     var optional: Customer? => inQuery()
 
     @belongsTo("missing")
+    @expressionOnly("load it beside the row")
     var missing: Customer? => inQuery()
 
     @belongsTo
+    @expressionOnly("load it beside the row")
     var unnamed: Customer? => inQuery()
 
     @belongsTo(otherId)
+    @expressionOnly("load it beside the row")
     var noText: Customer => inQuery()
 
     @belongsTo("name")
+    @expressionOnly("load it beside the row")
     var text: Customer => inQuery()
 
     @belongsTo("otherId")
+    @expressionOnly("load it beside the row")
     var half: Between => inQuery()
 
     @belongsTo("otherId")
+    @expressionOnly("load it beside the row")
     var plain: Plain => inQuery()
 
     @belongsTo("otherId")

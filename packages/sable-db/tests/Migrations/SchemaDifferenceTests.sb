@@ -87,6 +87,7 @@ struct Node {
     var parentId: Int?
 
     @belongsTo("parentId")
+    @expressionOnly("load it beside the row")
     var parent: Node? => inQuery()
 }
 
@@ -106,6 +107,7 @@ struct Leaf {
     var nodeId: Int
 
     @belongsTo("nodeId")
+    @expressionOnly("load it beside the row")
     var node: Node => inQuery()
 }
 

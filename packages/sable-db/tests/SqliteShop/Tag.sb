@@ -12,9 +12,11 @@ public struct Tag {
     public var name: String
 
     @hasMany("tagId")
+    @expressionOnly("load it beside the row")
     public var orderTags: Many<OrderTag> => inQuery()
 
     @hasMany(through: OrderTag.self, "tagId", "orderId")
+    @expressionOnly("load it beside the row")
     public var orders: Many<Order> => inQuery()
 
     public init(

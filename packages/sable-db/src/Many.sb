@@ -22,6 +22,7 @@ module Db
 ///     var id: Int
 ///
 ///     @hasMany("orderId")
+///     @expressionOnly("load it beside the row")
 ///     var lines: Many<Line> => inQuery()
 /// }
 ///
@@ -58,7 +59,9 @@ public struct Many<T> {
     public fn average<V>(_ _of: (T) -> V) -> F64? => inQuery()
 }
 
-/// What a relationship's property is outside of a query: nothing, so asking
-/// for it ends the program. The rows of a relationship are no part of an
-/// entity's value, and are loaded beside it.
+/// What a relationship's property gives: nothing, as it is there in a query's
+/// closures alone. The property needs `@expressionOnly`, so that its use
+/// elsewhere is an error: the rows of a relationship are no part of an entity's
+/// value, and are loaded beside it.
+@expressionOnly("put @expressionOnly(\"load it beside the row\") on the relationship")
 public fn inQuery<T>() -> T => fatalError("a relationship is there in a query's closures alone: load its rows beside the entity")

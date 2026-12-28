@@ -126,9 +126,11 @@ struct Order {
     var isPaid: Bool
 
     @belongsTo("customerId")
+    @expressionOnly("load it beside the row")
     var customer: Customer? => inQuery()
 
     @hasMany("orderId")
+    @expressionOnly("load it beside the row")
     var lines: Many<Line> => inQuery()
 }
 ```
@@ -157,10 +159,9 @@ value has its columns only, and what was loaded with it is beside it in the
 result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
 `decodeGroups` give too. "Loading relationships" says how.
 
-**What it costs.** `order.customer` on a value compiles, and traps with a
-message. `@expressionOnly("load it beside the order")` on the property makes
-that an error while compiling. What a `Many` has, such as `order.lines.count()`,
-is one always.
+**`order.customer` on a value is a compile error,** with the text that
+`@expressionOnly` has. A relationship without the attribute is an error too, as
+`inQuery()` may be used in no other.
 
 A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 `JOIN`. A relationship named twice in a query is joined once.

@@ -19,9 +19,11 @@ public struct OrderLine {
     public var part: U8[]?
 
     @belongsTo("orderId")
+    @expressionOnly("load it beside the row")
     public var order: Order => inQuery()
 
     @hasMany("linePlace", "lineOrder")
+    @expressionOnly("load it beside the row")
     public var parcels: Many<Parcel> => inQuery()
 
     public init(
