@@ -1,0 +1,46 @@
+module RedisCommandTests
+
+import Redis
+import Sable.Testing
+import Sable.Text
+
+fn sent(_ command: RedisCommand) -> String {
+    var buffer = ByteBuffer()
+    command.encode(into: &buffer)
+    return .fromUtf8Lossy(buffer.bytes)
+}
+
+@test
+fn whatIsSent() {
+    expect(sent(RedisCommand("PING")) == "*1\r\n$4\r\nPING\r\n")
+    var command = RedisCommand("SET", "hé", "")
+    command.add(-15)
+    command.add(1.5)
+    command.add(-F64.infinity)
+    command.add([13, 10])
+    expect(sent(command) == "*7\r\n$3\r\nSET\r\n$3\r\nhé\r\n$0\r\n\r\n$3\r\n-15\r\n$3\r\n1.5\r\n$4\r\n-inf\r\n$2\r\n\r\n\r\n")
+    expect(command.argumentCount == 6)
+}
+
+/// Counts of one, two and more digits.
+@test
+fn lengthsAreInDecimal() {
+    for count in [0, 9, 10, 99, 100, 12_345] {
+        expect(sent(RedisCommand("X", "a".repeated(count))).contains("\r\n$\(count)\r\n"))
+    }
+}
+
+@test
+fn severalAreSentTogether() {
+    var buffer = ByteBuffer()
+    RedisCommand("PING").encode(into: &buffer)
+    RedisCommand("PING").encode(into: &buffer)
+    expect(buffer.count == 28)
+}
+
+/// An argument may be a password.
+@test
+fn itsDescriptionHasNoArguments() {
+    expect(RedisCommand("AUTH", "user", "secret").description() == "AUTH and 2 arguments")
+    expect(RedisCommand("GET", "key").description() == "GET and 1 argument")
+}

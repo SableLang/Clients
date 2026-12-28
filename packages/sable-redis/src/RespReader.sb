@@ -1,0 +1,51 @@
+module Redis
+
+import Sable.IO
+import Wire
+
+/// Replies read off a stream, one after another.
+///
+/// The texts of a reply are slices of the buffer it was read into. One still
+/// kept when the next is read costs a copy of that buffer: decode it first, or
+/// keep `copied()`.
+///
+/// A read that was cancelled may be made again, and loses nothing.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// // Everything that is not a push, which comes when it likes.
+/// fn answer<R: AsyncReader>(_ replies: RespReader<R>) async throws -> RedisValue {
+///     while true {
+///         let value = try await replies.next()
+///         if case .Push(_) = value {
+///             continue
+///         }
+///
+///         return value
+///     }
+/// }
+/// ```
+public final class RespReader<R: AsyncReader> {
+    let source: WireReader<R>
+    var decoder: RespDecoder
+
+    /// Reads the source, which has to take as many bytes as the limits allow.
+    public init(_ source: WireReader<R>, _ limits: RespLimits = RespLimits()) {
+        precondition(source.maximumByteCount >= limits.maximumByteCount, "a reader of \(source.maximumByteCount) bytes for replies of \(limits.maximumByteCount)")
+        self.source = source
+        decoder = RespDecoder(limits)
+    }
+
+    /// The next reply, or push; `ClosedMidway` where the connection ends first.
+    public fn next() async throws(WireError) -> RedisValue {
+        while true {
+            let held = source.bufferedByteCount.min(other: source.maximumByteCount)
+            let bytes = try await source.peekBytes(decoder.neededByteCount.max(other: held))
+            if let (value, count) = try decoder.next(bytes) {
+                _ = try await source.readBytes(count)
+                return value
+            }
+        }
+    }
+}

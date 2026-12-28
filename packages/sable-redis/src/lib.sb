@@ -3,9 +3,16 @@ module Redis
 // A Redis client over RESP3, and RESP2 for servers without it. Valkey uses the
 // same protocol.
 //
-// Planned in #39 to #45 and #47. The DistributedCache for Sable.Caching (#46) does not
-// belong here: it is a package of its own, so that this one does not need
-// Sable.Caching. StackExchange.Redis is the .NET counterpart.
+// The protocol is here (#39): `RedisCommand` writes what is sent, `RespDecoder`
+// takes replies out of bytes, and `RespReader` off a stream. It was written
+// from the specification (https://redis.io/docs/latest/develop/reference/protocol-spec).
+// The RESP3 types no server sends yet, strings in pieces and arrays without a
+// count, are read as well.
+//
+// Planned in #40 to #45 and #47: the connection, commands, transactions and the
+// rest. The DistributedCache for Sable.Caching (#46) does not belong here: it is
+// a package of its own, so that this one does not need Sable.Caching.
+// StackExchange.Redis is the .NET counterpart.
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

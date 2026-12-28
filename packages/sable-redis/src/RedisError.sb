@@ -1,0 +1,31 @@
+module Redis
+
+import Sable.Text
+
+/// An error the server answered with: its code, the word its text begins with,
+/// and the rest.
+///
+/// The text is the server's, and may repeat what it was sent: a server that
+/// does not know a command names its arguments.
+///
+/// ```sable
+/// let error = RedisError("WRONGTYPE Operation against a key holding the wrong kind of value")
+/// assert(error.code == "WRONGTYPE" && error.message.hasPrefix("Operation"))
+/// assert(RedisError("no code").code == "")
+/// ```
+@derive(Equatable, Debug)
+public struct RedisError: Error {
+    /// `ERR`, `WRONGTYPE`, `MOVED`; empty where the text has none.
+    public let code: String
+    public let message: String
+
+    /// The error of the whole text, as the server sent it.
+    public init(_ text: String) {
+        let word = text.split(" ").first?.toString() ?? ""
+        let isCode = !word.isEmpty && word.utf8Bytes().allSatisfy { $0 >= 0x41 && $0 <= 0x5A || $0 >= 0x30 && $0 <= 0x39 || $0 == 0x5F }
+        code = isCode ? word : ""
+        message = isCode ? text.dropFirst(word.count).toString().trimmed() : text
+    }
+
+    public fn description() -> String => code.isEmpty ? message : "\(code) \(message)"
+}

@@ -1,0 +1,166 @@
+module Redis
+
+import Sable.Math
+import Sable.Text
+import Wire
+
+// Makes the value of a whole reply, which `RespDecoder` has looked through: its
+// lines and lengths are right, and it is no deeper than the limit. What a line
+// says is looked at here.
+struct RespParser {
+    let bytes: U8[:]
+    var at = 0
+
+    init(_ bytes: U8[:]) {
+        self.bytes = bytes
+    }
+
+    // What the next line has after its first byte.
+    mutating fn line() -> U8[:] {
+        let start = at + 1
+        while bytes[at] != 13 {
+            at += 1
+        }
+
+        let end = at
+        at += 2
+        return bytes[start..<end]
+    }
+
+    mutating fn string(_ count: Int) -> U8[:] {
+        let start = at
+        at += count + 2
+        return bytes[start..<start + count]
+    }
+
+    mutating fn value() throws(WireError) -> RedisValue {
+        let kind = bytes[at]
+        let text = line()
+        match kind {
+            case RespKind.simple => return .Simple(text)
+            case RespKind.error  => return .Error(RedisError(.fromUtf8Lossy(text)))
+            case RespKind.integer => {
+                guard let value = try? Int.parse(utf8: text) else {
+                    throw .Malformed(what: "an integer that is none of 64 bits")
+                }
+
+                return .Integer(value)
+            }
+            case RespKind.double => {
+                guard let value = RespNumber.double(text) else {
+                    throw .Malformed(what: "a float that is no number")
+                }
+
+                return .Double(value)
+            }
+            case RespKind.bigNumber => {
+                guard let value = try? BigInt.parse(utf8: text) else {
+                    throw .Malformed(what: "a big number that is none")
+                }
+
+                return .BigNumber(value)
+            }
+            case RespKind.boolean => {
+                if text != [0x74] && text != [0x66] {
+                    throw .Malformed(what: "a Boolean that is neither")
+                }
+
+                return .Boolean(text == [0x74])
+            }
+            case RespKind.null => {
+                if !text.isEmpty {
+                    throw .Malformed(what: "a null of something")
+                }
+
+                return .Null
+            }
+            case RespKind.bulk => {
+                if text == [0x2D, 0x31] {
+                    return .Null
+                }
+
+                return .Bulk(text == [0x3F] ? pieces() : string(try RespNumber.count(text)))
+            }
+            case RespKind.bulkError => return .Error(RedisError(.fromUtf8Lossy(string(try RespNumber.count(text)))))
+            case RespKind.verbatim => {
+                let whole = string(try RespNumber.count(text))
+                guard whole.count >= 4, whole[3] == 0x3A, let format = try? String.fromUtf8(whole[0..<3]) else {
+                    throw .Malformed(what: "a verbatim string without its format")
+                }
+
+                return .Verbatim(format: format, whole[4...])
+            }
+            case RespKind.array => return text == [0x2D, 0x31] ? .Null : .Array(try values(text))
+            case RespKind.set   => return .Set(try values(text))
+            case RespKind.push  => return .Push(try values(text))
+            case RespKind.map   => return .Map(try entries(text))
+            default => {
+                let attributes = try entries(text)
+                return .Attributed(attributes, try value())
+            }
+        }
+    }
+
+    // Whether another value follows, and not the end of those of no said count.
+    mutating fn hasMore() -> Bool {
+        if bytes[at] != RespKind.end {
+            return true
+        }
+
+        _ = line()
+        return false
+    }
+
+    mutating fn values(_ text: U8[:]) throws(WireError) -> RedisValue[] {
+        var all: RedisValue[] = []
+        if text == [0x3F] {
+            while hasMore() {
+                all.append(try value())
+            }
+
+            return all
+        }
+
+        let count = try RespNumber.count(text)
+        all.reserveCapacity(count)
+        for _ in 0..<count {
+            all.append(try value())
+        }
+
+        return all
+    }
+
+    mutating fn entries(_ text: U8[:]) throws(WireError) -> RedisEntry[] {
+        var all: RedisEntry[] = []
+        if text == [0x3F] {
+            while hasMore() {
+                let key = try value()
+                all.append(RedisEntry(key, try value()))
+            }
+
+            return all
+        }
+
+        let count = try RespNumber.count(text)
+        all.reserveCapacity(count)
+        for _ in 0..<count {
+            let key = try value()
+            all.append(RedisEntry(key, try value()))
+        }
+
+        return all
+    }
+
+    // A string that came in pieces, put together.
+    mutating fn pieces() -> U8[:] {
+        var all: U8[] = []
+        while true {
+            let count = (try? RespNumber.count(line())) ?? 0
+            if count == 0 {
+                return all[0...]
+            }
+
+            all.append(contentsOf: string(count))
+        }
+    }
+}

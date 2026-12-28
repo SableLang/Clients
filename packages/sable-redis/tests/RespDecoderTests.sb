@@ -1,0 +1,317 @@
+module RespDecoderTests
+
+import ClientTesting
+import Redis
+import Sable.Math
+import Sable.Testing
+import Sable.Text
+import Wire
+
+/// A value and the bytes it is sent as.
+struct Sample {
+    let sent: String
+    let value: RedisValue
+}
+
+fn text(_ text: String) -> RedisValue => .Bulk(text.utf8Bytes()[0...])
+
+/// Every type of RESP3, and what RESP2 has beside.
+fn samples() -> Sample[] {
+    return [
+        Sample(sent: "+OK\r\n", value: .Simple("OK".utf8Bytes()[0...])),
+        Sample(sent: "+\r\n", value: .Simple([])),
+        Sample(sent: "-ERR unknown thing\r\n", value: .Error(RedisError("ERR unknown thing"))),
+        Sample(sent: ":-42\r\n", value: .Integer(-42)),
+        Sample(sent: ":9223372036854775807\r\n", value: .Integer(.max)),
+        Sample(sent: "$5\r\nhe\r\no\r\n", value: text("he\r\no")),
+        Sample(sent: "$0\r\n\r\n", value: text("")),
+        Sample(sent: "$-1\r\n", value: .Null),
+        Sample(sent: "*-1\r\n", value: .Null),
+        Sample(sent: "_\r\n", value: .Null),
+        Sample(sent: "#t\r\n", value: .Boolean(true)),
+        Sample(sent: "#f\r\n", value: .Boolean(false)),
+        Sample(sent: ",1.5\r\n", value: .Double(1.5)),
+        Sample(sent: ",10\r\n", value: .Double(10)),
+        Sample(sent: ",-2.5e-3\r\n", value: .Double(-0.0025)),
+        Sample(sent: ",inf\r\n", value: .Double(.infinity)),
+        Sample(sent: ",-inf\r\n", value: .Double(-F64.infinity)),
+        Sample(sent: "(-3492890328409238509324850943850943825024385\r\n", value: .BigNumber(try! BigInt.parse("-3492890328409238509324850943850943825024385"))),
+        Sample(sent: "!21\r\nSYNTAX invalid syntax\r\n", value: .Error(RedisError("SYNTAX invalid syntax"))),
+        Sample(sent: "=15\r\ntxt:Some string\r\n", value: .Verbatim(format: "txt", "Some string".utf8Bytes()[0...])),
+        Sample(sent: "*0\r\n", value: .Array([])),
+        Sample(sent: "*3\r\n:1\r\n*2\r\n$1\r\na\r\n_\r\n-ERR x\r\n", value: .Array([.Integer(1), .Array([text("a"), .Null]), .Error(RedisError("ERR x"))])),
+        Sample(sent: "~2\r\n+a\r\n#t\r\n", value: .Set([.Simple("a".utf8Bytes()[0...]), .Boolean(true)])),
+        Sample(sent: "%2\r\n+a\r\n:1\r\n:2\r\n*0\r\n", value: .Map([RedisEntry(.Simple("a".utf8Bytes()[0...]), .Integer(1)), RedisEntry(.Integer(2), .Array([]))])),
+        Sample(sent: ">2\r\n$7\r\nmessage\r\n:5\r\n", value: .Push([text("message"), .Integer(5)])),
+        Sample(sent: "|1\r\n+ttl\r\n:3600\r\n$1\r\nv\r\n", value: .Attributed([RedisEntry(.Simple("ttl".utf8Bytes()[0...]), .Integer(3600))], text("v"))),
+        Sample(sent: "|0\r\n:1\r\n", value: .Attributed([], .Integer(1))),
+        Sample(sent: "*2\r\n|1\r\n:1\r\n*1\r\n:2\r\n:3\r\n:4\r\n", value: .Array([.Attributed([RedisEntry(.Integer(1), .Array([.Integer(2)]))], .Integer(3)), .Integer(4)])),
+        Sample(sent: "$?\r\n;4\r\nHell\r\n;6\r\no worl\r\n;1\r\nd\r\n;0\r\n", value: text("Hello world")),
+        Sample(sent: "$?\r\n;0\r\n", value: text("")),
+        Sample(sent: "*?\r\n:1\r\n*?\r\n.\r\n$?\r\n;1\r\na\r\n;0\r\n.\r\n", value: .Array([.Integer(1), .Array([]), text("a")])),
+        Sample(sent: "~?\r\n:1\r\n.\r\n", value: .Set([.Integer(1)])),
+        Sample(sent: "%?\r\n+a\r\n:1\r\n.\r\n", value: .Map([RedisEntry(.Simple("a".utf8Bytes()[0...]), .Integer(1))])),
+    ]
+}
+
+/// The value the bytes are, given a piece at a time.
+fn decode(_ bytes: U8[], pieces: Int[], _ limits: RespLimits = RespLimits()) throws(WireError) -> RedisValue? {
+    var decoder = RespDecoder(limits)
+    for count in pieces {
+        if count < bytes.count {
+            let early = try decoder.next(bytes[0..<count])
+            expect(early == none, "a value of \(count) bytes of \(bytes.count)")
+            expect(decoder.neededByteCount > count && decoder.neededByteCount <= bytes.count, "\(decoder.neededByteCount) are needed after \(count) of \(bytes.count)")
+        }
+    }
+
+    guard let (value, count) = try decoder.next(bytes[0...]) else {
+        return none
+    }
+
+    expect(count == bytes.count)
+    return value
+}
+
+@test
+fn everyTypeSplitAtEveryPosition() throws {
+    for sample in samples() {
+        let bytes = sample.sent.utf8Bytes()
+        for split in 0..<bytes.count {
+            expect(try decode(bytes, pieces: [split]) == sample.value, "\(sample.sent) split at \(split)")
+        }
+
+        expect(try decode(bytes, pieces: (0..<bytes.count).toArray()) == sample.value, "\(sample.sent) a byte at a time")
+    }
+}
+
+/// One after another in the same bytes, as commands sent together are answered.
+@test
+fn repliesOneAfterAnother() throws {
+    var bytes: U8[] = []
+    for sample in samples() {
+        bytes.append(contentsOf: sample.sent.utf8Bytes())
+    }
+
+    var decoder = RespDecoder()
+    var at = 0
+    for sample in samples() {
+        let (value, count) = require(try decoder.next(bytes[at...]))
+        expect(value == sample.value)
+        at += count
+    }
+
+    expect(at == bytes.count)
+    expect(try decoder.next(bytes[at...]) == none)
+}
+
+@test
+fn nanIsReadAsOne() throws {
+    for sent in [",nan\r\n", ",-nan\r\n"] {
+        expect(try decode(sent.utf8Bytes(), pieces: [])?.double?.isNaN == true)
+    }
+}
+
+@test(arguments: [
+    "OK\r\n", "\r\n", "+a\nb\r\n", "+a\rb\r\n", ":\r\n", ":1a\r\n", ":9223372036854775808\r\n", "$-2\r\n", "$+1\r\na\r\n", "$1x\r\na\r\n", "$1\r\nab\r\n", "$\r\n",
+    "*-2\r\n", "*x\r\n", "%-1\r\n", "#x\r\n", "#\r\n", "_x\r\n", ",x\r\n", ",\r\n", ",infinity\r\n", ",1e\r\n", "(1.5\r\n", "(\r\n", "=3\r\ntxt\r\n",
+    "=5\r\ntxt-a\r\n", ".\r\n", "*1\r\n.\r\n", "*?\r\n.x\r\n", ";1\r\na\r\n", "$?\r\n:1\r\n", "$?\r\n;-1\r\n", "%?\r\n:1\r\n.\r\n", "|?\r\n", ">?\r\n", "*1\r\n>1\r\n:1\r\n",
+    "|0\r\n|0\r\n:1\r\n", "*?\r\n|0\r\n.\r\n", "$99999999999999999999\r\n",
+])
+fn whatIsNoReplyIsRefused(_ sent: String) {
+    let error = expectThrows(WireError.self) { _ = try decode(sent.utf8Bytes(), pieces: []) }
+    if case .Malformed(_) = error ?? .ClosedMidway {
+        return
+    }
+
+    fail("\(sent): \(error?.description() ?? "no error")")
+}
+
+/// What a server announces is refused before any of it comes, and no room is
+/// made for it.
+@test
+fn lengthsHaveLimits() {
+    var limits = RespLimits()
+    limits.maximumByteCount = 1000
+    limits.maximumLineByteCount = 100
+    limits.maximumDepth = 3
+    for sent in [
+        "$1001\r\n", "$999\r\n", "*1000000000\r\n", "%400\r\n", "|9223372036854775807\r\n", "!5000\r\n", "$?\r\n;2000\r\n", "+\("a".repeated(101))",
+        "*?\r\n\("+a\r\n".repeated(250))",
+    ] {
+        let error = expectThrows(WireError.self) { _ = try decode(sent.utf8Bytes(), pieces: [], limits) }
+        if case .TooLong(_, let maximum) = error ?? .ClosedMidway {
+            expect(maximum <= 1000)
+        } else {
+            fail("\(sent.prefix(20)): \(error?.description() ?? "no error")")
+        }
+    }
+
+    expect((try? decode("*1\r\n*1\r\n*1\r\n:1\r\n".utf8Bytes(), pieces: [], limits)) != none)
+    let deep = expectThrows(WireError.self) { _ = try decode("*1\r\n*1\r\n%1\r\n:1\r\n*1\r\n".utf8Bytes(), pieces: [], limits) }
+    expect(deep?.description().contains("more than 3 deep") == true)
+}
+
+/// A long array in small pieces is looked through once, and not once a piece.
+@test
+fn aLongReplyInPieces() throws {
+    let count = 20_000
+    var bytes = "*\(count)\r\n".utf8Bytes()
+    for i in 0..<count {
+        bytes.append(contentsOf: "$5\r\n\(10_000 + i)\r\n".utf8Bytes())
+    }
+
+    var decoder = RespDecoder()
+    var given = 0
+    var value: RedisValue? = none
+    while value == none {
+        given = (given + 16).min(other: bytes.count)
+        value = (try decoder.next(bytes[0..<given]))?.0
+    }
+
+    expect(given == bytes.count && value?.elements?.count == count && value?.elements?.last?.integer == 10_000 + count - 1)
+}
+
+// ---- Any value, there and back ------------------------------------------------
+
+fn line(_ kind: String, _ text: String) -> U8[] => "\(kind)\(text)\r\n".utf8Bytes()
+
+fn sized(_ kind: String, _ bytes: U8[]) -> U8[] {
+    var all = line(kind, "\(bytes.count)")
+    all.append(contentsOf: bytes)
+    all.append(contentsOf: [13, 10])
+    return all
+}
+
+/// The value as a server would send it.
+fn encoded(_ value: RedisValue) -> U8[] {
+    fn all(_ kind: String, _ values: RedisValue[]) -> U8[] {
+        var bytes = line(kind, "\(values.count)")
+        for one in values {
+            bytes.append(contentsOf: encoded(one))
+        }
+
+        return bytes
+    }
+
+    fn entries(_ kind: String, _ entries: RedisEntry[]) -> U8[] {
+        var bytes = line(kind, "\(entries.count)")
+        for one in entries {
+            bytes.append(contentsOf: encoded(one.key))
+            bytes.append(contentsOf: encoded(one.value))
+        }
+
+        return bytes
+    }
+
+    match value {
+        case .Null              => return line("_", "")
+        case .Simple(let bytes) => return line("+", .fromUtf8Lossy(bytes))
+        case .Bulk(let bytes)   => return sized("$", bytes.toArray())
+        case .Verbatim(let format, let bytes) => {
+            var whole = "\(format):".utf8Bytes()
+            whole.append(contentsOf: bytes)
+            return sized("=", whole)
+        }
+        case .Integer(let one)   => return line(":", "\(one)")
+        case .BigNumber(let one) => return line("(", "\(one)")
+        case .Double(let one)    => return line(",", one.isNaN ? "nan" : one.isInfinite ? (one < 0 ? "-inf" : "inf") : "\(one)")
+        case .Boolean(let one)   => return line("#", one ? "t" : "f")
+        case .Error(let error)   => return sized("!", error.description().utf8Bytes())
+        case .Array(let values)  => return all("*", values)
+        case .Set(let values)    => return all("~", values)
+        case .Push(let values)   => return all(">", values)
+        case .Map(let pairs)     => return entries("%", pairs)
+        case .Attributed(let pairs, let one) => {
+            var bytes = entries("|", pairs)
+            bytes.append(contentsOf: encoded(one))
+            return bytes
+        }
+    }
+}
+
+fn anyValue(_ depth: Int) -> Gen<RedisValue> {
+    let bytes = Gen.arbitrary(U8[].self)
+    let plain: Gen<RedisValue>[] = [
+        .always(.Null), Gen.arbitrary(Int.self).map { .Integer($0) }, Gen.arbitrary(Bool.self).map { .Boolean($0) }, Gen.finite().map { .Double($0) },
+        bytes.map { .Bulk($0[0...]) }, bytes.map { .Verbatim(format: "mkd", $0[0...]) }, Gen.arbitrary(Int.self).map { .BigNumber(BigInt($0) * BigInt($0)) },
+        Gen.arbitrary(Int.self).map { .Error(RedisError("ERR number \($0)")) },
+    ]
+    if depth == 0 {
+        return .oneOf(plain)
+    }
+
+    let inner = anyValue(depth - 1)
+    let entries = inner.zip(inner).map { RedisEntry($0.0, $0.1) }.array(count: 0...3)
+    var all = plain
+    all.append(inner.array(count: 0...4).map { RedisValue.Array($0) })
+    all.append(inner.array(count: 0...4).map { RedisValue.Set($0) })
+    all.append(entries.map { RedisValue.Map($0) })
+    all.append(entries.zip(Gen.oneOf(plain)).map { RedisValue.Attributed($0.0, $0.1) })
+    return .oneOf(all)
+}
+
+@test
+fn anyValueThereAndBack() {
+    forAll(anyValue(3)) { value in
+        let bytes = encoded(value)
+        expect(try decode(bytes, pieces: [bytes.count / 3, bytes.count / 2]) == value)
+        expect(value.copied() == value)
+    }
+}
+
+// ---- Any bytes ------------------------------------------------------------------
+
+/// Whatever comes is a value or an error, the same whole or in pieces, and a
+/// value is itself when it is sent again.
+@fuzz
+fn anyBytes(_ bytes: U8[:]) {
+    var limits = RespLimits()
+    limits.maximumByteCount = 1 << 20
+    var whole = RespDecoder(limits)
+    var value: (RedisValue, Int)? = none
+    var isWrong = false
+    do {
+        value = try whole.next(bytes)
+    } catch {
+        isWrong = true
+    }
+
+    var pieces = RespDecoder(limits)
+    var other: (RedisValue, Int)? = none
+    var isOtherWrong = false
+    for count in 0...bytes.count {
+        do {
+            other = try pieces.next(bytes[0..<count])
+        } catch {
+            isOtherWrong = true
+        }
+
+        if other != none || isOtherWrong {
+            break
+        }
+    }
+
+    precondition(isWrong == isOtherWrong && (value == none) == (other == none), "in pieces it is another")
+    guard let (one, count) = value else {
+        return
+    }
+
+    let sent = encoded(one)
+    precondition(count == other!.1 && encoded(other!.0) == sent, "in pieces it is another value")
+    var again = RespDecoder(limits)
+    precondition(encoded((try! again.next(sent))!.0) == sent, "it is another when it is sent again")
+}
+
+@test
+fn anyBytesAreAValueOrAnError() {
+    forAll { (bytes: U8[]) in
+        anyBytes(bytes)
+    }
+
+    // Bytes of the protocol's own come further.
+    let marks = "+-:$*_#,(!=%|~>;.?0123tf\r\n\r\n\r\n".utf8Bytes()
+    forAll(Gen.element(of: marks).array(count: 0...40)) { bytes in
+        anyBytes(bytes)
+    }
+}

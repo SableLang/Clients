@@ -1,0 +1,56 @@
+module RespBench
+
+import Redis
+import Sable.Testing
+import Sable.Text
+
+// Replies out of bytes that are all there, and commands into them.
+
+fn decodeAll(_ b: Bencher, _ bytes: U8[], _ count: Int) {
+    b.itemsPerIteration = count
+    b.bytesPerIteration = bytes.count
+    b.iterate {
+        var decoder = RespDecoder()
+        var at = 0
+        var values = 0
+        while at < bytes.count {
+            let (_, length) = (try! decoder.next(bytes[at...]))!
+            at += length
+            values += 1
+        }
+
+        return values
+    }
+}
+
+/// 1,000 answers of a string each, as GETs sent together have.
+@bench
+fn strings(_ b: Bencher) {
+    decodeAll(b, "$16\r\n0123456789abcdef\r\n".repeated(1000).utf8Bytes(), 1000)
+}
+
+/// One answer of 1,000 strings, as MGET has.
+@bench
+fn array(_ b: Bencher) {
+    decodeAll(b, "*1000\r\n\("$16\r\n0123456789abcdef\r\n".repeated(1000))".utf8Bytes(), 1000)
+}
+
+/// A string of a megabyte.
+@bench
+fn long(_ b: Bencher) {
+    decodeAll(b, "$1048576\r\n\("0123456789abcdef".repeated(65_536))\r\n".utf8Bytes(), 1)
+}
+
+@bench
+fn commands(_ b: Bencher) {
+    var buffer = ByteBuffer()
+    b.itemsPerIteration = 1000
+    b.iterate {
+        buffer.clear()
+        for _ in 0..<1000 {
+            RedisCommand("SET", "a key", "0123456789abcdef").encode(into: &buffer)
+        }
+
+        return buffer.count
+    }
+}

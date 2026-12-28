@@ -1,0 +1,40 @@
+module RespReaderTests
+
+import ClientTesting
+import Redis
+import Sable.Testing
+import Sable.Text
+import Wire
+
+let sent: String = "+OK\r\n>1\r\n:7\r\n*2\r\n$5\r\nhello\r\n:1\r\n$40\r\n0123456789012345678901234567890123456789\r\n"
+
+@test(arguments: [1, 2, 3, 7, 16, 1000])
+async fn repliesInPiecesOfAnySize(_ fragment: Int) throws {
+    let peer = ScriptedPeer([.Send(sent.utf8Bytes())], fragment: fragment)
+    var limits = RespLimits()
+    limits.maximumByteCount = 64
+    let replies = RespReader(WireReader(peer, maximumByteCount: 64, capacity: 16), limits)
+    expect((try await replies.next()).text == "OK")
+    expect((try await replies.next()) == .Push([.Integer(7)]))
+    let both = try await replies.next()
+
+    // One kept while others are read stays as it is.
+    expect((try await replies.next()).text?.count == 40)
+    expect(both.elements?[0].text == "hello" && both.elements?[1].integer == 1)
+    let end = await expectThrows(WireError.self) { _ = try await replies.next() }
+    if case .ClosedMidway = end ?? .TlsRefused { } else {
+        fail("the end of the connection is \(end?.description() ?? "nothing")")
+    }
+}
+
+/// More replies in the buffer than one may be long are no reply too long.
+@test
+async fn manyShortRepliesAtOnce() throws {
+    let peer = ScriptedPeer([.Send(":1\r\n".repeated(500).utf8Bytes())])
+    var limits = RespLimits()
+    limits.maximumByteCount = 32
+    let replies = RespReader(WireReader(peer, maximumByteCount: 32), limits)
+    for _ in 0..<500 {
+        expect((try await replies.next()).integer == 1)
+    }
+}

@@ -1,0 +1,23 @@
+module Redis
+
+/// How much of a reply is taken. A server that sends more is not read on, and
+/// its connection is of no more use.
+///
+/// ```sable
+/// var limits = RespLimits()
+/// limits.maximumByteCount = 1024 * 1024
+/// assert(limits.maximumDepth == 128)
+/// ```
+public struct RespLimits: Sendable {
+    /// Of a whole reply, with all that is in it. 512 MiB, the most Redis has in
+    /// one string unless it is set up for more.
+    public var maximumByteCount: Int = 512 * 1024 * 1024
+
+    /// Of a line: a simple string, an error, or a number.
+    public var maximumLineByteCount: Int = 64 * 1024
+
+    /// How deep arrays, maps and the like may be within each other.
+    public var maximumDepth: Int = 128
+
+    public init() { }
+}

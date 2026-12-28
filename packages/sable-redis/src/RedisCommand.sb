@@ -1,0 +1,100 @@
+module Redis
+
+import Sable.Text
+
+/// A command and its arguments, as they are sent: any bytes, with nothing to
+/// escape.
+///
+/// Its description has the name alone, as an argument may be a password.
+///
+/// ```sable
+/// var command = RedisCommand("SET", "key")
+/// command.add([0, 1, 2])
+/// command.add("EX")
+/// command.add(60)
+/// assert(command.description() == "SET and 4 arguments")
+///
+/// var buffer = ByteBuffer()
+/// RedisCommand("GET", "key").encode(into: &buffer)
+/// assert(buffer.bytes == "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n".utf8Bytes())
+/// ```
+public struct RedisCommand: Sendable {
+    public let name: String
+
+    /// How many arguments it has after its name.
+    public var argumentCount: Int => count
+
+    var count = 0
+
+    // The name and the arguments, as they are sent.
+    var parts: ByteBuffer = ByteBuffer()
+
+    public init(_ name: String, _ arguments: String...) {
+        self.name = name
+        Self.write(name, into: &parts)
+        for argument in arguments {
+            add(argument)
+        }
+    }
+
+    public mutating fn add(_ argument: U8[:]) {
+        Self.write(argument, into: &parts)
+        count += 1
+    }
+
+    public mutating fn add(_ argument: String) {
+        Self.write(argument, into: &parts)
+        count += 1
+    }
+
+    public mutating fn add(_ argument: Int) {
+        add("\(argument)")
+    }
+
+    /// The shortest text that is read as the same number, and `inf` and `-inf`.
+    public mutating fn add(_ argument: F64) {
+        add(argument.isInfinite ? (argument < 0 ? "-inf" : "inf") : "\(argument)")
+    }
+
+    /// Writes it as it is sent, after what the buffer has: several are sent
+    /// together, and answered in their order.
+    public fn encode(into buffer: inout ByteBuffer) {
+        buffer.writeU8(RespKind.array)
+        Self.write(count + 1, into: &buffer)
+        buffer.write(bytes: parts.bytes)
+    }
+
+    public fn description() -> String => "\(name) and \(count) argument\(count == 1 ? "" : "s")"
+
+    static fn write(_ argument: U8[:], into buffer: inout ByteBuffer) {
+        buffer.writeU8(RespKind.bulk)
+        write(argument.count, into: &buffer)
+        buffer.write(bytes: argument)
+        buffer.writeU8(13)
+        buffer.writeU8(10)
+    }
+
+    static fn write(_ argument: String, into buffer: inout ByteBuffer) {
+        buffer.writeU8(RespKind.bulk)
+        write(argument.utf8Count, into: &buffer)
+        buffer.writeUtf8(argument)
+        buffer.writeU8(13)
+        buffer.writeU8(10)
+    }
+
+    // A count and the end of its line.
+    static fn write(_ count: Int, into buffer: inout ByteBuffer) {
+        var unit = 1
+        while count / unit >= 10 {
+            unit *= 10
+        }
+
+        while unit > 0 {
+            buffer.writeU8(U8(0x30 + count / unit % 10))
+            unit /= 10
+        }
+
+        buffer.writeU8(13)
+        buffer.writeU8(10)
+    }
+}

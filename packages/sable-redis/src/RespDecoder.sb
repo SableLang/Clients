@@ -1,0 +1,290 @@
+module Redis
+
+import Sable.Text
+import Wire
+
+/// Takes replies out of bytes, which may end anywhere within one.
+///
+/// It is given what has come so far, and says when that has a whole reply. It
+/// keeps its place from one call to the next, so that a long reply that comes
+/// in many pieces is not looked through again for each.
+///
+/// Nothing is made before the whole reply is there, and has been found within
+/// the limits: a length is the server's to say, and no room is made for one.
+///
+/// ```sable
+/// var decoder = RespDecoder()
+/// let all: U8[] = [0x3A, 0x34, 0x32, 13, 10, 0x2B]
+/// assert((try! decoder.next(all[0..<3])) == none)
+/// let (value, count) = (try! decoder.next(all))!
+/// assert(value == .Integer(42) && count == 5)
+/// ```
+public struct RespDecoder {
+    public let limits: RespLimits
+
+    // Of the reply begun: where what is not looked at yet begins, how far its
+    // line was searched for an end, and what is open around it.
+    var position = 0
+    var searched = 0
+    var open: OpenReply[] = []
+
+    // An attribute was read, and what it is of was not.
+    var isAttributed = false
+
+    /// How many bytes there have to be before another call can say more.
+    public var neededByteCount: Int => needed
+
+    var needed = 1
+
+    public init(_ limits: RespLimits = RespLimits()) {
+        self.limits = limits
+    }
+
+    /// The reply the bytes begin with and how many of them it is; none where
+    /// they end before it does. Then call again with the same bytes and those
+    /// that came after them, and once there was a reply, with what follows it.
+    ///
+    /// After an error no more can be read, as no one knows where the next reply
+    /// begins.
+    public mutating fn next(_ bytes: U8[:]) throws(WireError) -> (RedisValue, Int)? {
+        if !(try scan(bytes)) {
+            return none
+        }
+
+        let count = position
+        position = 0
+        searched = 0
+        needed = 1
+        var parser = RespParser(bytes[0..<count])
+        return (try parser.value(), count)
+    }
+
+    // ---- Where it ends -------------------------------------------------------
+
+    // Goes on to the end of the reply: false where the bytes end before.
+    mutating fn scan(_ bytes: U8[:]) throws(WireError) -> Bool {
+        while true {
+            guard let end = try line(bytes) else {
+                return false
+            }
+
+            let kind = bytes[position]
+            let text = bytes[position + 1..<end]
+            let after = end + 2
+            if let last = open.last, last.kind == RespKind.bulk {
+                guard kind == RespKind.chunk else {
+                    throw .Malformed(what: "a string in pieces with something else in it")
+                }
+
+                let count = try RespNumber.count(text)
+                if count > 0 {
+                    if !(try has(after, count, bytes)) {
+                        return false
+                    }
+
+                    move(after + count + 2)
+                    continue
+                }
+
+                move(after)
+                open.removeLast()
+                if close() {
+                    return true
+                }
+
+                continue
+            }
+
+            if isAttributed && (kind == RespKind.attribute || kind == RespKind.end) {
+                throw .Malformed(what: "an attribute of nothing")
+            }
+
+            match kind {
+                case RespKind.simple, RespKind.error, RespKind.integer, RespKind.double, RespKind.boolean, RespKind.bigNumber, RespKind.null => {
+                    move(after)
+                }
+                case RespKind.bulk, RespKind.bulkError, RespKind.verbatim => {
+                    if kind == RespKind.bulk && text == [0x3F] {
+                        try begin(kind, -1)
+                        move(after)
+                        continue
+                    }
+
+                    if kind == RespKind.bulk && text == [0x2D, 0x31] {
+                        move(after)
+                    } else {
+                        let count = try RespNumber.count(text)
+                        if !(try has(after, count, bytes)) {
+                            return false
+                        }
+
+                        move(after + count + 2)
+                    }
+                }
+                case RespKind.array, RespKind.set, RespKind.map, RespKind.push, RespKind.attribute => {
+                    if kind == RespKind.push && !open.isEmpty {
+                        throw .Malformed(what: "a push within a reply")
+                    }
+
+                    if kind == RespKind.array && text == [0x2D, 0x31] {
+                        move(after)
+                    } else if text == [0x3F] && kind != RespKind.push && kind != RespKind.attribute {
+                        try begin(kind, -1)
+                        move(after)
+                        continue
+                    } else {
+                        let count = try elements(kind, text)
+                        if count > 0 {
+                            try begin(kind, count)
+                            move(after)
+                            continue
+                        }
+
+                        move(after)
+                        if kind == RespKind.attribute {
+                            isAttributed = true
+                            continue
+                        }
+                    }
+                }
+                case RespKind.end => {
+                    guard let last = open.last, last.remaining < 0, text.isEmpty else {
+                        throw .Malformed(what: "an end of nothing")
+                    }
+
+                    if last.kind == RespKind.map && last.count % 2 != 0 {
+                        throw .Malformed(what: "a map with a key without a value")
+                    }
+
+                    move(after)
+                    open.removeLast()
+                }
+                default => throw .Malformed(what: "a reply of no known type")
+            }
+
+            if close() {
+                return true
+            }
+        }
+    }
+
+    // The end of the line that begins at the position, its carriage return;
+    // none where it has not come.
+    mutating fn line(_ bytes: U8[:]) throws(WireError) -> Int? {
+        if searched < position {
+            searched = position
+        }
+
+        while searched < bytes.count {
+            let byte = bytes[searched]
+            if byte == 10 {
+                throw .Malformed(what: "a line that ends within itself")
+            }
+
+            if byte == 13 {
+                if searched + 1 == bytes.count {
+                    break
+                }
+
+                if bytes[searched + 1] != 10 || searched == position {
+                    throw .Malformed(what: "a line that ends within itself")
+                }
+
+                return searched
+            }
+
+            searched += 1
+            if searched - position > limits.maximumLineByteCount {
+                throw .TooLong(byteCount: searched - position, maximum: limits.maximumLineByteCount)
+            }
+        }
+
+        try need(bytes.count + 1)
+        return none
+    }
+
+    // Whether so many bytes and the end of a line are there.
+    mutating fn has(_ start: Int, _ count: Int, _ bytes: U8[:]) throws(WireError) -> Bool {
+        if count > limits.maximumByteCount {
+            throw .TooLong(byteCount: count, maximum: limits.maximumByteCount)
+        }
+
+        let end = start + count + 2
+        if bytes.count < end {
+            try need(end)
+            return false
+        }
+
+        if bytes[end - 2] != 13 || bytes[end - 1] != 10 {
+            throw .Malformed(what: "a string of another length than it says")
+        }
+
+        return true
+    }
+
+    mutating fn need(_ count: Int) throws(WireError) {
+        if count > limits.maximumByteCount {
+            throw .TooLong(byteCount: count, maximum: limits.maximumByteCount)
+        }
+
+        needed = count
+    }
+
+    mutating fn move(_ to: Int) {
+        position = to
+        isAttributed = false
+    }
+
+    // How many values follow. None is of less than three bytes.
+    fn elements(_ kind: U8, _ text: U8[:]) throws(WireError) -> Int {
+        let count = try RespNumber.count(text)
+        if count > limits.maximumByteCount / 3 {
+            throw .TooLong(byteCount: count, maximum: limits.maximumByteCount / 3)
+        }
+
+        return kind == RespKind.map || kind == RespKind.attribute ? 2 * count : count
+    }
+
+    mutating fn begin(_ kind: U8, _ count: Int) throws(WireError) {
+        if open.count >= limits.maximumDepth {
+            throw .Malformed(what: "values more than \(limits.maximumDepth) deep")
+        }
+
+        open.append(OpenReply(kind: kind, remaining: count))
+    }
+
+    // A value ended, and with it those it was the last of: true where the reply
+    // is one of them.
+    mutating fn close() -> Bool {
+        while !open.isEmpty {
+            let i = open.count - 1
+            open[i].count += 1
+            if open[i].remaining < 0 {
+                return false
+            }
+
+            open[i].remaining -= 1
+            if open[i].remaining > 0 {
+                return false
+            }
+
+            let kind = open[i].kind
+            open.removeLast()
+            if kind == RespKind.attribute {
+                isAttributed = true
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+// An array or the like whose values are not all read.
+private struct OpenReply {
+    let kind: U8
+
+    // How many are to come, or less than none where an end says so.
+    var remaining: Int
+    var count: Int = 0
+}

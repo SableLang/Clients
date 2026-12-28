@@ -1,0 +1,101 @@
+module RespServerTests
+
+import ClientTesting
+import Redis
+import Sable.Math
+import Sable.Net
+import Sable.Testing
+import Sable.Text
+import Wire
+
+// The protocol with a real server, which has a command that answers with each
+// type there is.
+
+async fn ask(_ connection: WireConnection<TcpStream>, _ replies: RespReader<WireStream<TcpStream>>, _ command: RedisCommand) throws -> RedisValue {
+    var buffer = ByteBuffer()
+    command.encode(into: &buffer)
+    try await connection.write(draining: &buffer)
+    return try await replies.next()
+}
+
+@test
+async fn everyTypeOfARealServer() throws {
+    var image = TestServerImage("redis:8.12", port: 6379)
+    image.arguments = ["redis-server", "--save", "", "--enable-debug-command", "yes"]
+    let server = try await TestServer.start(image) { address in
+        let connection = try await TcpStream.connect(address)
+        try await connection.write("PING\r\n".utf8Bytes())
+        return try await connection.read(upTo: 7) == "+PONG\r\n".utf8Bytes()
+    }
+
+    let limits = RespLimits()
+    let connection = WireConnection(try await TcpStream.connect(server.address), maximumByteCount: limits.maximumByteCount)
+    let replies = RespReader(connection.reader, limits)
+
+    // RESP2 first, as each connection begins.
+    expect((try await ask(connection, replies, RedisCommand("SET", "key", "a value"))).text == "OK")
+    expect((try await ask(connection, replies, RedisCommand("GET", "key"))).text == "a value")
+    expect((try await ask(connection, replies, RedisCommand("GET", "other"))).isNull)
+    expect((try await ask(connection, replies, RedisCommand("INCR", "key"))).error?.code == "ERR")
+    _ = try await ask(connection, replies, RedisCommand("HSET", "hash", "a", "1"))
+    expect((try await ask(connection, replies, RedisCommand("HGETALL", "hash"))).entries?[0].value.integer == 1)
+
+    let hello = try await ask(connection, replies, RedisCommand("HELLO", "3"))
+    let version = hello.entries?.first { $0.key.text == "proto" }
+    expect(version?.value.integer == 3)
+    if case .Map(_) = hello { } else {
+        fail("HELLO 3 is answered with no map")
+    }
+
+    for kind in ["string", "integer", "double", "null", "array", "set", "map", "attrib", "verbatim", "true", "false", "bignum"] {
+        let value = try await ask(connection, replies, RedisCommand("DEBUG", "PROTOCOL", kind))
+        let isRight = match value {
+            case .Bulk(_)                 => kind == "string" && value.text == "Hello World"
+            case .Integer(let one)        => kind == "integer" && one == 12345
+            case .Double(let one)         => kind == "double" && one == 3.141
+            case .Null                    => kind == "null"
+            case .Array(let all)          => kind == "array" && all.map { $0.integer } == [0, 1, 2]
+            case .Set(let all)            => kind == "set" && all.count == 3
+            case .Map(let all)            => kind == "map" && all.map { $0.value.boolean } == [false, true, false]
+            case .Attributed(let all, _)  => kind == "attrib" && all.count == 1 && value.text?.hasPrefix("Some real reply") == true
+            case .Verbatim(let format, _) => kind == "verbatim" && format == "txt" && value.text == "This is a verbatim\nstring"
+            case .Boolean(let one)        => kind == "\(one)"
+            case .BigNumber(let one)      => kind == "bignum" && "\(one)" == "1234567999999999999999999999999999999"
+            case _                        => false
+        }
+
+        expect(isRight, "\(kind) is \(value)")
+    }
+
+    // A push, and the command's own answer, whichever is first.
+    var pushed = 0
+    for value in [try await ask(connection, replies, RedisCommand("DEBUG", "PROTOCOL", "push")), try await replies.next()] {
+        if case .Push(let all) = value {
+            expect(all.map { $0.text } == ["server-cpu-usage", none] && all[1].integer == 42)
+            pushed += 1
+        } else {
+            expect(value.text == "Some real reply following the push reply")
+        }
+    }
+
+    expect(pushed == 1)
+
+    // Several sent together, and one of a megabyte.
+    var buffer = ByteBuffer()
+    let long = "0123456789abcdef".repeated(65_536)
+    RedisCommand("SET", "long", long).encode(into: &buffer)
+    for _ in 0..<100 {
+        RedisCommand("INCR", "count").encode(into: &buffer)
+    }
+
+    RedisCommand("GET", "long").encode(into: &buffer)
+    try await connection.write(draining: &buffer)
+    expect((try await replies.next()).text == "OK")
+    for i in 1...100 {
+        expect((try await replies.next()).integer == i)
+    }
+
+    expect((try await replies.next()).text == long)
+    connection.transport.close()
+    await server.stop()
+}

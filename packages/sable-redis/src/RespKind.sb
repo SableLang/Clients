@@ -1,0 +1,25 @@
+module Redis
+
+// The byte each reply begins with.
+struct RespKind {
+    static const simple: U8 = 0x2B
+    static const error: U8 = 0x2D
+    static const integer: U8 = 0x3A
+    static const bulk: U8 = 0x24
+    static const array: U8 = 0x2A
+    static const null: U8 = 0x5F
+    static const boolean: U8 = 0x23
+    static const double: U8 = 0x2C
+    static const bigNumber: U8 = 0x28
+    static const bulkError: U8 = 0x21
+    static const verbatim: U8 = 0x3D
+    static const map: U8 = 0x25
+    static const attribute: U8 = 0x7C
+    static const set: U8 = 0x7E
+    static const push: U8 = 0x3E
+
+    // A piece of a string whose length was not said, and the end of an array or
+    // the like whose count was not.
+    static const chunk: U8 = 0x3B
+    static const end: U8 = 0x2E
+}

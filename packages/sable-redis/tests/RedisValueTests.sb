@@ -1,0 +1,47 @@
+module RedisValueTests
+
+import Redis
+import Sable.Testing
+import Sable.Text
+
+fn bulk(_ text: String) -> RedisValue => .Bulk(text.utf8Bytes()[0...])
+
+/// The same answer, as RESP3 has it and as RESP2 does.
+@test
+fn eitherProtocolReadsAsOne() {
+    expect(RedisValue.Double(1.5).double == 1.5 && bulk("1.5").double == 1.5 && bulk("inf").double == F64.infinity && RedisValue.Integer(2).double == 2)
+    expect(RedisValue.Boolean(true).boolean == true && RedisValue.Integer(1).boolean == true && RedisValue.Integer(0).boolean == false)
+    expect(RedisValue.Integer(5).integer == 5 && bulk("5").integer == 5)
+    let entries = [RedisEntry(bulk("a"), .Integer(1)), RedisEntry(bulk("b"), .Integer(2))]
+    expect(RedisValue.Map(entries).entries == entries)
+    expect(RedisValue.Array([bulk("a"), .Integer(1), bulk("b"), .Integer(2)]).entries == entries)
+    for set in [RedisValue.Set([.Null]), .Array([.Null]), .Push([.Null])] {
+        expect(set.elements == [.Null])
+    }
+}
+
+@test
+fn whatItIsNotIsNone() {
+    expect(bulk("x").integer == none && bulk("x").double == none && bulk("").double == none && bulk("1").boolean == none && RedisValue.Integer(2).boolean == none)
+    expect(RedisValue.Null.text == none && RedisValue.Integer(1).bytes == none && RedisValue.Bulk([0xFF]).text == none && RedisValue.Bulk([0xFF]).bytes == [0xFF])
+    expect(RedisValue.Array([.Null]).entries == none && RedisValue.Set([]).entries == none && RedisValue.Map([]).elements == none)
+    expect(RedisValue.Null.isNull && !bulk("").isNull && RedisValue.Null.error == none)
+}
+
+/// What is said about a value does not change how it is read.
+@test
+fn attributesAreLookedPast() {
+    let said = [RedisEntry(bulk("ttl"), .Integer(1))]
+    expect(RedisValue.Attributed(said, .Integer(3)).integer == 3 && RedisValue.Attributed(said, .Null).isNull)
+    expect(RedisValue.Attributed(said, .Error(RedisError("ERR x"))).error?.code == "ERR")
+    expect(RedisValue.Attributed(said, .Attributed([], bulk("a"))).bare == bulk("a"))
+}
+
+@test
+fn aCopyIsTheSame() {
+    let slice = "abcdef".utf8Bytes()[2..<4]
+    let all: RedisValue = .Attributed(
+        [RedisEntry(.Simple(slice), .Null)], .Array([.Bulk(slice), .Set([.Verbatim(format: "txt", slice)]), .Map([RedisEntry(.Bulk(slice), .Integer(1))]), .Push([.Bulk(slice)])])
+    )
+    expect(all.copied() == all)
+}

@@ -1,0 +1,187 @@
+module Redis
+
+import Sable.Math
+import Sable.Text
+
+/// What the server answers with: a value of RESP3, or of RESP2, which has some
+/// of its types.
+///
+/// Texts are slices of the bytes they came in, without a copy, and so keep all
+/// of those: `copied()` has bytes of its own.
+///
+/// RESP2 has no maps, sets, Booleans or floats, and sends arrays, integers and
+/// text for them. The properties read a value whichever it was sent as.
+///
+/// ```sable
+/// let three: RedisValue = .Map([RedisEntry(.Bulk([0x61]), .Double(1.5))])
+/// let two: RedisValue = .Array([.Bulk([0x61]), .Bulk([0x31, 0x2E, 0x35])])
+/// assert(three.entries![0].value.double == 1.5 && two.entries![0].value.double == 1.5)
+/// assert(two.entries![0].key.text == "a")
+/// ```
+@frozen
+@derive(Equatable, Debug)
+public union RedisValue {
+    /// Nothing: no such key, or RESP2's null string and null array.
+    Null
+
+    /// A short text such as `OK`.
+    Simple(U8[:])
+
+    /// A string of any bytes.
+    Bulk(U8[:])
+
+    /// A text for people to read, and how it is written: `txt` or `mkd`.
+    Verbatim(format: String, U8[:])
+    Integer(Int)
+    BigNumber(BigInt)
+    Double(F64)
+    Boolean(Bool)
+
+    /// An error, which may also be one element of others.
+    Error(RedisError)
+    Array(RedisValue[])
+    Set(RedisValue[])
+    Map(RedisEntry[])
+
+    /// What no command asked for: a message, or a key that changed.
+    Push(RedisValue[])
+
+    /// A value with what the server says about it.
+    Attributed(RedisEntry[], RedisValue)
+
+    // ---- As a type -----------------------------------------------------------
+
+    /// The value without what was said about it.
+    public var bare: RedisValue {
+        get {
+            if case .Attributed(_, let value) = self {
+                return value.bare
+            }
+
+            return self
+        }
+    }
+
+    public var isNull: Bool {
+        get {
+            if case .Null = bare {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    /// The error, where it is one.
+    public var error: RedisError? {
+        get {
+            if case .Error(let error) = bare {
+                return error
+            }
+
+            return none
+        }
+    }
+
+    /// The bytes of a text; none for what is no text.
+    public var bytes: U8[:]? {
+        get {
+            return match bare {
+                case .Simple(let bytes)      => bytes
+                case .Bulk(let bytes)        => bytes
+                case .Verbatim(_, let bytes) => bytes
+                case _                       => none
+            }
+        }
+    }
+
+    /// The text; none for what is no text, or is not UTF-8.
+    public var text: String? => bytes.flatMap { try? String.fromUtf8($0) }
+
+    /// The whole number, also where it was sent as text.
+    public var integer: Int? {
+        get {
+            if case .Integer(let value) = bare {
+                return value
+            }
+
+            return bytes.flatMap { try? Int.parse(utf8: $0) }
+        }
+    }
+
+    /// The number, also where it was sent as text.
+    public var double: F64? {
+        get {
+            return match bare {
+                case .Double(let value)  => value
+                case .Integer(let value) => F64(value)
+                case _                   => bytes.flatMap { RespNumber.double($0) }
+            }
+        }
+    }
+
+    /// The Boolean, which RESP2 sends as 1 or 0.
+    public var boolean: Bool? {
+        get {
+            return match bare {
+                case .Boolean(let value) => value
+                case .Integer(let value) => value == 0 ? false : value == 1 ? true : none
+                case _                   => none
+            }
+        }
+    }
+
+    /// The elements of an array, a set or a push.
+    public var elements: RedisValue[]? {
+        get {
+            return match bare {
+                case .Array(let all) => all
+                case .Set(let all)   => all
+                case .Push(let all)  => all
+                case _               => none
+            }
+        }
+    }
+
+    /// The entries of a map, which RESP2 sends as an array of keys and values
+    /// by turns; none for an array of an odd number.
+    public var entries: RedisEntry[]? {
+        get {
+            if case .Map(let all) = bare {
+                return all
+            }
+
+            guard case .Array(let all) = bare, all.count % 2 == 0 else {
+                return none
+            }
+
+            var entries: RedisEntry[] = []
+            entries.reserveCapacity(all.count / 2)
+            for i in 0..<all.count / 2 {
+                entries.append(RedisEntry(all[2 * i], all[2 * i + 1]))
+            }
+
+            return entries
+        }
+    }
+
+    // ---- Bytes of its own ----------------------------------------------------
+
+    /// The same value with bytes of its own, to keep for long or beside a few of
+    /// many: a slice keeps all that was read with it.
+    public fn copied() -> RedisValue {
+        return match self {
+            case .Simple(let bytes)               => .Simple(bytes.toArray()[0...])
+            case .Bulk(let bytes)                 => .Bulk(bytes.toArray()[0...])
+            case .Verbatim(let format, let bytes) => .Verbatim(format: format, bytes.toArray()[0...])
+            case .Array(let all)                  => .Array(all.map { $0.copied() })
+            case .Set(let all)                    => .Set(all.map { $0.copied() })
+            case .Push(let all)                   => .Push(all.map { $0.copied() })
+            case .Map(let all)                    => .Map(Self.copied(all))
+            case .Attributed(let all, let value)  => .Attributed(Self.copied(all), value.copied())
+            case _                                => self
+        }
+    }
+
+    static fn copied(_ all: RedisEntry[]) -> RedisEntry[] => all.map { RedisEntry($0.key.copied(), $0.value.copied()) }
+}

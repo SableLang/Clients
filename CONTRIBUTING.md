@@ -14,6 +14,7 @@
 | `packages/<package>/generators/` | its source generators, and under `tests/` a case for each thing they write or refuse: read what `sable test --bless` writes before committing it |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
+| `packages/<package>/fuzz/<Module.function>/` | the inputs a `@fuzz` function begins with. In the package's directory `sable fuzz` runs it, with a clang that has libFuzzer (`CC=/opt/homebrew/opt/llvm/bin/clang` on macOS); CI does for a minute |
 | `tools/make-saslprep-tables.py` | writes the tables of SASLprep in `sable-wire` |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |

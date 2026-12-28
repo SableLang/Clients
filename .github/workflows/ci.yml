@@ -6,7 +6,8 @@
 # A pull request tests only the packages its change reaches
 # (tools/members.py), and in those only the tests and doc examples it reaches
 # (sable test --affected), so that a change to one client does not run the
-# server tests of the others. master tests everything.
+# server tests of the others. master tests everything. What reads a server's
+# bytes is fuzzed for a minute in each.
 name: CI
 
 on:
@@ -161,4 +162,42 @@ jobs:
         with:
           name: coverage
           path: target/coverage/lcov.info
+          if-no-files-found: ignore
+
+  # Each @fuzz target of the packages the change reaches, for a minute, from the
+  # inputs under the package's fuzz/.
+  fuzz:
+    name: fuzz
+    needs: select
+    if: needs.select.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    env:
+      MEMBERS: ${{ needs.select.outputs.members }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Rikarin/Sable@v0.28.0
+
+      - name: install clang with libFuzzer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libclang-rt-18-dev
+
+      - name: fuzz
+        run: |
+          for seeds in packages/*/fuzz; do
+            package=$(basename "$(dirname "$seeds")")
+            if [ -z "$MEMBERS" ] || [[ " $MEMBERS " == *" $package "* ]]; then
+              echo "== $package"
+              (cd "packages/$package" && sable fuzz --duration 60s)
+            fi
+          done
+
+      # Run one again with 'sable fuzz <target> --replay <input>'.
+      - name: the inputs that fail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: target/fuzz/*/crashes
           if-no-files-found: ignore

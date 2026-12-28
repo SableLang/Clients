@@ -1,0 +1,43 @@
+module Redis
+
+import Sable.Text
+import Wire
+
+// Numbers as the protocol writes them.
+struct RespNumber {
+    // A float: also `inf`, `-inf` and `nan`, by those names alone.
+    static fn double(_ bytes: U8[:]) -> F64? {
+        guard let first = bytes.first else {
+            return none
+        }
+
+        if bytes == [0x69, 0x6E, 0x66] || bytes == [0x2B, 0x69, 0x6E, 0x66] {
+            return .infinity
+        }
+
+        if bytes == [0x2D, 0x69, 0x6E, 0x66] {
+            return -.infinity
+        }
+
+        if bytes == [0x6E, 0x61, 0x6E] || bytes == [0x2D, 0x6E, 0x61, 0x6E] {
+            return .nan
+        }
+
+        let isNumber = (isDigit(first) || first == 0x2B || first == 0x2D || first == 0x2E) && bytes.allSatisfy { one in
+            isDigit(one) || one == 0x2B || one == 0x2D || one == 0x2E || one == 0x65 || one == 0x45
+        }
+
+        return isNumber ? try? F64.parse(utf8: bytes) : none
+    }
+
+    // How many there are of what follows: digits alone.
+    static fn count(_ bytes: U8[:]) throws(WireError) -> Int {
+        guard let first = bytes.first, isDigit(first), let count = try? Int.parse(utf8: bytes) else {
+            throw .Malformed(what: "a length that is no number")
+        }
+
+        return count
+    }
+
+    static fn isDigit(_ byte: U8) -> Bool => byte >= 0x30 && byte <= 0x39
+}
