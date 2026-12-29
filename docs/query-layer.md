@@ -157,10 +157,7 @@ value has its columns only, and what was loaded with it is beside it in the
 result: `(Order, Customer?)`, or `(Order, Line[])`, as `RowStream.decode` and
 `decodeGroups` give too. "Loading relationships" says how.
 
-**What it costs.** `order.customer` on a value compiles, and traps with a
-message, until Sable lets `@belongsTo` say that it is for a query alone
-([#100](https://github.com/SableLang/Clients/issues/100)). What a `Many` has, such
-as `order.lines.count()`, is a compile error already.
+`order.customer` on a value, and `order.lines`, are compile errors that say so.
 
 A nullable key gives an optional relationship and a `LEFT JOIN`, any other a
 `JOIN`. A relationship named twice in a query is joined once.
@@ -520,6 +517,6 @@ second set of names for the columns.
 
 ## Gaps in Sable
 
-- Rikarin/Sable#6550: a constant query that holds a closure is built when it
-  runs. Worked around with values of a protocol
+- Rikarin/Sable#6625: a constant query that holds closures is not all built while
+  compiling, where they capture what its steps make. Worked around with values of a protocol
   ([#99](https://github.com/SableLang/Clients/issues/99)).

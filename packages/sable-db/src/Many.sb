@@ -58,10 +58,8 @@ public struct Many<T> {
     public fn average<V>(_ _of: (T) -> V) -> F64? => inQuery()
 }
 
-// Not `@expressionOnly`, as every relationship would have to be too (#100, a
-// workaround).
-
-/// What a relationship's property is outside of a query: nothing, so asking
-/// for it ends the program. The rows of a relationship are no part of an
-/// entity's value, and are loaded beside it.
+/// The body of a relationship's property, which has a meaning in a query's
+/// closures alone: to ask for it elsewhere is a compile error. The rows of a
+/// relationship are no part of an entity's value, and are loaded beside it.
+@expressionOnly("it is there in a query's closures alone")
 public fn inQuery<T>() -> T => fatalError("a relationship is there in a query's closures alone: load its rows beside the entity")

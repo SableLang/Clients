@@ -5,7 +5,8 @@ import Sable.Text
 
 /// Writes the conformance to `Entity`, and says at a field what is wrong
 /// with it. What needs the other entities too is checked by `entityChecks`.
-@generator("entity", members: ["key", "column", "generated", "version", "belongsTo", "hasOne", "hasMany"])
+@generator("entity", members: ["key", "column", "generated", "version", "belongsTo", "hasOne", "hasMany"],
+    expressionOnly: ["belongsTo": "load it beside the row", "hasOne": "load it beside the row", "hasMany": "load them beside the row"])
 fn entity(_ declaration: Declaration, into output: inout Output) {
     guard isPlainStruct(declaration, &output) else {
         return
