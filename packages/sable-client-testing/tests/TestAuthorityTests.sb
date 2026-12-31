@@ -13,6 +13,7 @@ fn issuesWhatItSigned() throws {
     expect(server.isSigned(by: key))
     let (client, _) = authority.issue(client: "ada")
     expect(client.isSigned(by: key) && client.purposes == [.clientAuth])
+    expect(server.purposes == [.serverAuth] && authority.issue(host: "a", isClientToo: true).0.purposes == [.serverAuth, .clientAuth])
 }
 
 @test

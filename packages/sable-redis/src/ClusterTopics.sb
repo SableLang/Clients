@@ -1,0 +1,23 @@
+module Redis
+
+import Sable.Text
+
+// Some topics of a subscriber that belong to the same servers.
+struct ClusterTopics: Sendable {
+    let place: TopicPlace
+    var topics: SubscriptionTopic[]
+
+    static fn groups(_ topics: SubscriptionTopic[]) -> ClusterTopics[] {
+        var groups: ClusterTopics[] = []
+        for topic in topics {
+            let place = TopicPlace.of(topic)
+            if let i = groups.firstIndex(where: { $0.place == place }) {
+                groups[i].topics.append(topic)
+            } else {
+                groups.append(ClusterTopics { place: place, topics: [topic] })
+            }
+        }
+
+        return groups
+    }
+}

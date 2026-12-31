@@ -1,0 +1,107 @@
+module Redis
+
+// A command as what the servers of a cluster are to do for it, and how their
+// answers become one.
+struct ClusterPlan {
+    let parts: ClusterPart[]
+    let merge: ClusterMerge
+
+    // Without 'whole' the parts are for each shard of the map.
+    static fn of(_ command: RedisCommand, _ map: () -> SlotMap) throws(RedisConnectionError) -> ClusterPlan {
+        let route = ClusterRoute.of(command)
+        match route {
+            case .Scan      => throw .NotInCluster(command: command.name, why: "its cursor is for one server after another, and so for no batch")
+            case .OneServer => throw .NotInCluster(command: command.name, why: ofOneServer)
+            case .Every(let merge) => {
+                let slots = map().slotOfEach
+                if slots.isEmpty {
+                    throw .NotConnected(why: "no server of the cluster has any slot")
+                }
+
+                return ClusterPlan { parts: slots.map { ClusterPart { command: command, place: .Slot($0), keys: [] } }, merge: merge }
+            }
+            case .Split(let merge) => return ClusterPlan { parts: split(command), merge: merge }
+            default                => return ClusterPlan { parts: [ClusterPart { command: command, place: .of(route.slot(of: command)), keys: [] }], merge: .Same }
+        }
+    }
+
+    // The command for the keys of each slot.
+    static fn split(_ command: RedisCommand) -> ClusterPart[] {
+        let keys = command.arguments
+        var numbers: [Int: Int] = [:]
+        var slots: Int[] = []
+        var places: Int[][] = []
+        for i in 0..<keys.count {
+            let slot = HashSlot.of(keys[i])
+            if let number = numbers[slot] {
+                places[number].append(i)
+            } else {
+                numbers[slot] = slots.count
+                slots.append(slot)
+                places.append([i])
+            }
+        }
+
+        if slots.count < 2 {
+            return [ClusterPart { command: command, place: .of(slots.first), keys: [] }]
+        }
+
+        return slots.indices.map { i in
+            var part = RedisCommand(command.name)
+            for place in places[i] {
+                part.add(keys[place])
+            }
+
+            part.isRepeatable = command.isRepeatable
+            return ClusterPart { command: part, place: .Slot(slots[i]), keys: places[i] }
+        }
+    }
+
+    // The answer of the whole: the first error, if a part has one.
+    fn merged(_ outcomes: Outcome<RedisValue, any Error>[:]) -> Outcome<RedisValue, any Error> {
+        if outcomes.count == 1 {
+            return outcomes[outcomes.startIndex]
+        }
+
+        var values: RedisValue[] = []
+        for outcome in outcomes {
+            guard let value = outcome.ok else {
+                return outcome
+            }
+
+            values.append(value)
+        }
+
+        return .Ok(merge.merge(values, parts.map { $0.keys }))
+    }
+
+    // The slot of a transaction's keys, or of those that are watched: all in
+    // one, as the server would say too, if it had them all.
+    static fn slot(of commands: RedisCommand[]) throws -> ClusterPlace {
+        var slot: Int? = none
+        for command in commands {
+            let route = ClusterRoute.of(command)
+            match route {
+                case .Scan      => throw RedisConnectionError.NotInCluster(command: command.name, why: ofTransaction)
+                case .Every(_)  => throw RedisConnectionError.NotInCluster(command: command.name, why: ofTransaction)
+                case .OneServer => throw RedisConnectionError.NotInCluster(command: command.name, why: ofOneServer)
+                default         => { }
+            }
+
+            guard let own = route.slot(of: command) else {
+                continue
+            }
+
+            if slot != none && slot != own {
+                throw RedisError("CROSSSLOT Keys in request don't hash to the same slot")
+            }
+
+            slot = own
+        }
+
+        return .of(slot)
+    }
+
+    static const ofOneServer: String = "it is about one server, and is for a RedisConnection to that one"
+    static const ofTransaction: String = "it is about all servers, and a transaction is run on one"
+}

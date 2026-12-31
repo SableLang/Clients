@@ -1,0 +1,537 @@
+module RedisClusterTests
+
+import FakeCluster
+import Redis
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+// A key of each third of the slots: "b" is of slot 3300, "c" of 7365, "a" of
+// 15495. With three servers they are of s0, s1 and s2.
+
+@test(arguments: [
+    ("123456789", 12739), ("foo", 12182), ("a", 15495), ("b", 3300), ("c", 7365), ("", 0), ("{foo}.bar", 12182), ("x{foo}{a}", 12182), ("foo{}{bar}", 8363), ("{", 4092),
+])
+fn slotsOfKeys(_ key: String, _ slot: Int) {
+    expect(RedisCluster.slot(of: key) == slot, "\(key): \(RedisCluster.slot(of: key))")
+}
+
+@test
+async fn commandsGoWhereTheirKeysAre() throws {
+    let servers = FakeServers(3)
+    let redis = try await servers.connect()
+    expect((try await redis.get("b")) == "s0:1" && (try await redis.get("c")) == "s1:1" && (try await redis.get("a")) == "s2:1")
+    expect((try await redis.get("{b}x")) == "s0:1")
+
+    // One batch, whose commands reach each server together and in order.
+    servers.takeLog()
+    let batch = redis.batch()
+    let answers = ["a", "b", "c", "a"].map { batch.get($0) }
+    try await batch.send()
+    expect((try answers.map { try $0.get() }) == ["s2:1", "s0:1", "s1:1", "s2:1"])
+    expect(servers.takeLog().filter { $0.hasPrefix("s2") } == ["s2:1 GET a", "s2:1 GET a"])
+}
+
+@test
+async fn commandsOfManySlotsAreSplitWhereThatIsSafe() throws {
+    let servers = FakeServers(3) { (_, words) in words[0] == "MSET" ? "-CROSSSLOT Keys in request don't hash to the same slot\r\n" : none }
+    let redis = try await servers.connect()
+    expect((try await redis.mget(["a", "b", "{a}2", "c"])) == ["s2:1 a", "s0:1 b", "s2:1 {a}2", "s1:1 c"])
+    expect(servers.takeLog().sorted() == ["s0:1 MGET b", "s1:1 MGET c", "s2:1 MGET a {a}2"])
+    expect((try await redis.del(["a", "b", "c", "{c}2"])) == 4)
+    let error = await expectThrows(RedisError.self) { try await redis.mset(["a": 1, "b": 2]) }
+    expect(error?.code == "CROSSSLOT")
+
+    // A transaction is one server's, and says so before anything is sent.
+    servers.takeLog()
+    let transaction = redis.transaction()
+    transaction.set("a", 1)
+    transaction.set("b", 1)
+    let other = await expectThrows(RedisError.self) { try await transaction.send() }
+    expect(other?.code == "CROSSSLOT")
+    expect(servers.takeLog().isEmpty)
+}
+
+@test
+async fn whatIsAboutAllAsksEveryPrimary() throws {
+    let servers = FakeServers(3) { (server, words) in
+        return match words[0] {
+            case "DBSIZE"    => ":5\r\n"
+            case "KEYS"      => "*1\r\n\(bulk("key of \(server)"))"
+            case "RANDOMKEY" => server == "s1:1" ? bulk("one") : "_\r\n"
+            case "FLUSHALL"  => server == "s2:1" ? "-ERR not here\r\n" : "+OK\r\n"
+            case "SCRIPT"    => server == "s2:1" ? "*2\r\n:1\r\n:0\r\n" : "*2\r\n:1\r\n:1\r\n"
+            case "PUBSUB"    => words[1] == "NUMSUB" ? "*4\r\n\(bulk("n")):1\r\n\(bulk("m")):2\r\n" : "*2\r\n\(bulk("n"))\(bulk(server))"
+            default          => none
+        }
+    }
+
+    let redis = try await servers.connect()
+    expect((try await redis.execute(RedisCommand("DBSIZE"))).integer == 15)
+    expect((try await redis.keys("*")).sorted() == ["key of s0:1", "key of s1:1", "key of s2:1"])
+    expect((try await redis.randomkey()) == "one")
+    expect((try await redis.scriptExists([RedisScript("a"), RedisScript("b")])) == [true, false])
+    expect((try await redis.pubsubNumsub(["n", "m"])) == ["n": 3, "m": 6])
+    expect((try await redis.pubsubChannels()).sorted() == ["n", "s0:1", "s1:1", "s2:1"])
+    let error = await expectThrows(RedisError.self) { _ = try await redis.execute(RedisCommand("FLUSHALL")) }
+    expect(error?.message == "not here")
+
+    // The same within a batch.
+    let batch = redis.batch()
+    let size = batch.execute(RedisCommand("DBSIZE"))
+    let name = batch.get("a")
+    try await batch.send()
+    expect((try size.get()).integer == 15 && (try name.get()) == "s2:1")
+}
+
+@test(arguments: [
+    (["INFO"], "INFO is not for a cluster: it is about one server, and is for a RedisConnection to that one"),
+    (["config", "SET", "a", "b"], "config is not for a cluster: it is about one server, and is for a RedisConnection to that one"),
+    (["SCAN", "17"], "SCAN is not for a cluster: the cursor is not one a scan of a cluster gave"),
+    (["SCAN", "17@a:1/0-99999/"], "SCAN is not for a cluster"),
+])
+async fn whatIsRefused(_ words: String[], _ why: String) throws {
+    let servers = FakeServers(1)
+    let redis = try await servers.connect()
+    var command = RedisCommand(words[0])
+    for word in words[1...] {
+        command.add(word)
+    }
+
+    if words.count > 1 && words[1].contains("@") {
+        // A cursor in the right form is taken, whatever slots it names.
+        _ = try? await redis.execute(command)
+        return
+    }
+
+    let error = await expectThrows(RedisConnectionError.self) { _ = try await redis.execute(command) }
+    expect(error?.description() == why && error?.mayHaveRun == false)
+    let batch = redis.batch()
+    batch.execute(command)
+    expect((await expectThrows(RedisConnectionError.self) { try await batch.send() }) != none)
+    let transaction = redis.transaction()
+    transaction.execute(command)
+    expect((await expectThrows(RedisConnectionError.self) { try await transaction.send() }) != none)
+    expect(servers.takeLog().isEmpty)
+}
+
+@test
+async fn aSlotThatMovedIsFollowed() throws {
+    let servers = FakeServers(3)
+    let redis = try await servers.connect()
+    _ = try await redis.get("b")
+    servers.give(0...5000, to: "s1:1")
+    servers.takeLog()
+    expect((try await redis.set("b", 1)) == ())
+    expect(servers.takeLog() == ["s0:1 SET b 1", "s1:1 SET b 1"])
+
+    // The slot is known now, and the rest of the map soon after.
+    _ = try await redis.get("b")
+    expect(servers.takeLog() == ["s1:1 GET b"])
+
+    // In a transaction, a batch and a watch as well, each to a server that was
+    // not in the map.
+    servers.give(0...5000, to: "s7:1")
+    let transaction = redis.transaction()
+    let value = transaction.get("b")
+    try await transaction.send()
+    expect((try value.get()) == "s7:1")
+    servers.give(0...5000, to: "s8:1")
+    let batch = redis.batch()
+    let values = [batch.get("b"), batch.get("a"), batch.get("{b}2")]
+    try await batch.send()
+    expect((try values.map { try $0.get() }) == ["s8:1", "s2:1", "s8:1"])
+    servers.give(0...5000, to: "s9:1")
+    expect((try await redis.watch(["b"]) { try await $0.get("b") }) == "s9:1")
+}
+
+@test
+async fn aSlotOnItsWayIsAskedFor() throws {
+    let servers = FakeServers(3) { (server, words) in server == "s0:1" && words.contains("b") ? "-ASK 3300 s1:1\r\n" : none }
+    let redis = try await servers.connect()
+    servers.takeLog()
+    expect((try await redis.get("b")) == "s1:1")
+    let transaction = redis.transaction()
+    let value = transaction.get("b")
+    try await transaction.send()
+    expect((try value.get()) == "s1:1")
+    let batch = redis.batch()
+    let values = [batch.get("b"), batch.get("{b}2"), batch.get("b")]
+    try await batch.send()
+    expect((try values.map { try $0.get() }) == ["s1:1", "s0:1", "s1:1"])
+    expect((try await redis.execute(RedisCommand("BLPOP", "b", "0"))).text == "s1:1")
+
+    // The slot is still the first one's: only the key was elsewhere.
+    expect(servers.takeLog().filter { $0 == "s0:1 GET b" }.count == 4)
+}
+
+@test
+async fn whatCannotBeSaidYetIsAskedAgain() throws {
+    let tries = Mutex(0)
+    let servers = FakeServers(3) { (_, words) in
+        if words[0] != "INCR" {
+            return none
+        }
+
+        return tries.withLock { (tries: inout Int) in
+            tries += 1
+            return match tries {
+                case 1  => "-TRYAGAIN Multiple keys request during rehashing of slot\r\n"
+                case 2  => "-CLUSTERDOWN The cluster is down\r\n"
+                case 3  => "-LOADING Redis is loading the dataset in memory\r\n"
+                case 4  => "-MOVED 3300 ?:1\r\n"
+                case 5  => "-ASK nonsense\r\n"
+                default => ":7\r\n"
+            }
+        }
+    }
+
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let waiting = Task.spawn { try? await redis.incr("b") }
+    for _ in 0..<6 {
+        await clock.advance(by: .milliseconds(1100))
+    }
+
+    expect(await waiting.value == 7)
+    expect(tries.withLock { $0 } == 6)
+}
+
+@test
+async fn itIsNotAskedWithoutEnd() throws {
+    // Two servers that each name the other.
+    let servers = FakeServers(2) { (server, words) in words[0] == "GET" ? "-MOVED 3300 \(server == "s0:1" ? "s1:1" : "s0:1")\r\n" : none }
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let waiting = Task.spawn {
+        do {
+            return (try await redis.get("b")) ?? "none"
+        } catch {
+            return error.description()
+        }
+    }
+
+    await clock.advance(by: .seconds(6))
+    expect((await waiting.value).hasPrefix("MOVED 3300 "))
+    expect(servers.takeLog().count < 20)
+}
+
+@test
+async fn aLostServersPlaceIsTaken() throws {
+    let servers = FakeServers(3)
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    _ = try await redis.get("b")
+    servers.stop("s0:1")
+    let waiting = Task.spawn { try? await redis.get("b") }
+    let writing = Task.spawn {
+        let batch = redis.batch()
+        let one = batch.get("b")
+        let other = batch.get("a")
+        try? await batch.send()
+        return ((try? one.get()) ?? "") + ((try? other.get()) ?? "")
+    }
+
+    await clock.advance(by: .seconds(1))
+    servers.give(0...5460, to: "s5:1")
+    await clock.advance(by: .seconds(4))
+    expect(await waiting.value == "s5:1")
+    expect(await writing.value == "s5:1s2:1")
+
+    // Without another it is an error, once the time is over.
+    servers.stop("s5:1")
+    let failing = Task.spawn {
+        do {
+            return "\(try await redis.incr("b"))"
+        } catch {
+            return error.description()
+        }
+    }
+
+    await clock.advance(by: .seconds(6))
+    expect((await failing.value).contains("connection"))
+    expect((try await redis.get("a")) == "s2:1")
+}
+
+@test
+async fn theFirstServerThatAnswersTellsOfTheOthers() throws {
+    let servers = FakeServers(3)
+    servers.stop("s0:1")
+    let error = await expectThrows(RedisConnectionError.self) { _ = try await servers.connect() }
+    expect(error?.mayHaveRun == false)
+    let redis = try await servers.connect(clock: MonotonicClock()) { $0.otherServers = [.Tcp(host: "s1", port: 1)] }
+    expect((try await redis.get("a")) == "s2:1")
+
+    // Servers that are none of a cluster, or have no slots, or talk nonsense.
+    for said in ["-ERR This instance has cluster support disabled\r\n", "*0\r\n", "*1\r\n*3\r\n:0\r\n:99999\r\n*2\r\n$1\r\na\r\n:1\r\n", "*1\r\n*3\r\n:0\r\n:1\r\n*2\r\n$5\r\n/file\r\n:1\r\n"] {
+        let others = FakeServers(1) { (_, words) in words[0] == "CLUSTER" ? said : none }
+        var isIn = true
+        do {
+            _ = try await others.connect()
+        } catch {
+            isIn = false
+        }
+
+        expect(!isIn, said)
+    }
+}
+
+@test
+async fn theMapIsReadNowAndThen() throws {
+    let servers = FakeServers(2)
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock) { $0.refreshInterval = .seconds(30) }
+    servers.give(0...8191, to: "s4:1")
+    await clock.advance(by: .seconds(31))
+    servers.takeLog()
+    expect((try await redis.get("b")) == "s4:1")
+    expect(servers.takeLog() == ["s4:1 GET b"])
+}
+
+@test
+async fn aWatchIsRunAgainWhereItsSlotWent() throws {
+    let servers = FakeServers(3)
+    let redis = try await servers.connect()
+    let runs = Atomic(0)
+    let body = { (watch: RedisWatch) async throws in
+        if runs.add(1) == 0 {
+            servers.give(0...5460, to: "s1:1")
+        }
+
+        return try await watch.get("b")
+    }
+
+    let error = await expectThrows(RedisError.self) { _ = try await redis.watch(["b"], body) }
+    expect(error?.code == "MOVED" && runs.load() == 1)
+    runs.store(0)
+    servers.give(0...5460, to: "s0:1")
+    expect((try await redis.watch(["b"], attempts: 3, body)) == "s1:1")
+    let other = await expectThrows(RedisError.self) { _ = try await redis.watch(["a", "b"], body) }
+    expect(other?.code == "CROSSSLOT")
+}
+
+@test
+async fn itEndsWithClose() throws {
+    let servers = FakeServers(3) { (_, words) in words[0] == "GET" ? "" : none }
+    let redis = try await servers.connect()
+    let news = try await redis.subscribe(["news"])
+    let waiting = Task.spawn {
+        do {
+            _ = try await redis.get("a")
+            return false
+        } catch {
+            return error is RedisConnectionError
+        }
+    }
+
+    while !servers.takeLog().contains("s2:1 GET a") {
+        await Task.yield()
+    }
+
+    redis.close()
+    expect(await waiting.value)
+    var events = news.makeAsyncIterator()
+    expect((try await events.next()) == none)
+    let error = await expectThrows(RedisConnectionError.self) { _ = try await redis.get("a") }
+    expect(error?.description() == "the connection is closed")
+    expect((await expectThrows(RedisConnectionError.self) { _ = try await redis.subscribe(["news"]) }) != none)
+}
+
+@test
+async fn aCancelledCommandIsNotTriedAgain() throws {
+    let servers = FakeServers(3) { (_, words) in words[0] == "GET" ? "-TRYAGAIN later\r\n" : none }
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let waiting = Task.spawn {
+        do {
+            _ = try await redis.get("a")
+            return false
+        } catch {
+            return error is CancellationError
+        }
+    }
+
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .milliseconds(1))
+    waiting.cancel()
+    expect(await waiting.value)
+}
+
+// ---- Scans -------------------------------------------------------------------------
+
+@test
+async fn aScanGoesThroughAllServers() throws {
+    // Each server has its keys in two parts, and the first loses its slots
+    // while it is gone through.
+    let given = Mutex<FakeServers?>(none)
+    let servers = FakeServers(3) { (server, words) in
+        if words[0] != "SCAN" {
+            return none
+        }
+
+        if server == "s0:1" && words[1] != "0" {
+            given.withLock { $0 }?.give(0...100, to: "s2:1")
+        }
+
+        return words[1] == "0" ? "*2\r\n\(bulk("5"))*1\r\n\(bulk("\(server) 1 \(words.count)"))" : "*2\r\n\(bulk("0"))*1\r\n\(bulk("\(server) 2 \(words.count)"))"
+    }
+
+    given.withLock { $0 = servers }
+    let redis = try await servers.connect()
+    var keys: String[] = []
+    for try await key in redis.scan(matching: "*", count: 5) {
+        keys.append(key)
+    }
+
+    expect(keys == ["s0:1 1 6", "s0:1 2 6", "s2:1 1 6", "s2:1 2 6", "s1:1 1 6", "s1:1 2 6"], "\(keys)")
+    given.withLock { $0 = none }
+}
+
+@test
+async fn aScanOutlivesALostServer() throws {
+    let servers = FakeServers(2) { (server, words) in
+        if words[0] != "SCAN" {
+            return none
+        }
+
+        return words[1] == "0" ? "*2\r\n\(bulk("5"))*1\r\n\(bulk("\(server) 1"))" : "*2\r\n\(bulk("0"))*1\r\n\(bulk("\(server) 2"))"
+    }
+
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    var keys = redis.scan().makeAsyncIterator()
+    expect((try await keys.next()) == "s0:1 1")
+    servers.stop("s0:1")
+    servers.give(0...8191, to: "s3:1")
+    let left = keys
+    let rest = Task.spawn {
+        var all: String[] = []
+        var more = left
+        do {
+            while let key = try await more.next() {
+                all.append(key)
+            }
+        } catch {
+            all.append(error.description())
+        }
+
+        return all
+    }
+
+    await clock.advance(by: .seconds(4))
+    expect((await rest.value) == ["s3:1 1", "s3:1 2", "s1:1 1", "s1:1 2"])
+}
+
+// ---- Subscriptions -----------------------------------------------------------------
+
+/// The next so many events: the texts of messages, and "missed".
+async fn take(_ count: Int, _ subscription: RedisSubscription) throws -> String[] {
+    var events = subscription.makeAsyncIterator()
+    var all: String[] = []
+    while all.count < count {
+        guard let event = try await events.next() else {
+            return all
+        }
+
+        match event {
+            case .Message(let message) => all.append(message.text ?? "?")
+            case .Missed               => all.append("missed")
+        }
+    }
+
+    return all
+}
+
+fn message(_ kind: String, _ channel: String, _ text: String) -> String => ">3\r\n\(bulk(kind))\(bulk(channel))\(bulk(text))"
+
+@test
+async fn aSubscriptionFollowsItsServer() throws {
+    let servers = FakeServers(2)
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let news = try await redis.subscribe(["news", "more"])
+    let log = servers.takeLog()
+    let first = log[0].split(" ")[0].toString()
+    let second = first == "s0:1" ? "s1:1" : "s0:1"
+    expect(log == ["\(first) SUBSCRIBE news", "\(first) SUBSCRIBE more"])
+    servers.push(message("message", "news", "one"), from: first)
+    expect((try await take(1, news)) == ["one"])
+
+    // Any other has the same messages.
+    servers.stop(first)
+    await clock.advance(by: .seconds(1))
+    servers.push(message("message", "more", "two"), from: second)
+    expect((try await take(2, news)) == ["missed", "two"])
+    news.close()
+    await clock.advance(by: .seconds(1))
+    expect(servers.takeLog().suffix(2).toArray() == ["\(second) UNSUBSCRIBE news", "\(second) UNSUBSCRIBE more"])
+}
+
+@test
+async fn aShardedChannelMovesWithItsSlot() throws {
+    let servers = FakeServers(3)
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+
+    // The map is old already as it begins.
+    servers.give(0...5460, to: "s1:1")
+    let news = try await redis.ssubscribe(["b", "a"])
+    expect(servers.takeLog().filter { $0.contains(" SSUB") }.sorted() == ["s0:1 SSUBSCRIBE b", "s1:1 SSUBSCRIBE b", "s2:1 SSUBSCRIBE a"])
+
+    // The server ends it as the slot leaves.
+    servers.give(0...5460, to: "s2:1")
+    servers.push(">3\r\n\(bulk("sunsubscribe"))\(bulk("b")):0\r\n", from: "s1:1")
+    await clock.advance(by: .seconds(1))
+    servers.push(message("smessage", "b", "moved"), from: "s2:1")
+    expect((try await take(2, news)) == ["missed", "moved"])
+}
+
+@test
+async fn eventsOfKeysComeFromEveryPrimary() throws {
+    let servers = FakeServers(2)
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock) { $0.refreshInterval = .seconds(10) }
+    let expired = try await redis.psubscribe(["__keyevent@0__:*"])
+    expect(servers.takeLog().sorted() == ["s0:1 PSUBSCRIBE __keyevent@0__:*", "s1:1 PSUBSCRIBE __keyevent@0__:*"])
+
+    // One that comes later is asked too, and one that has no more slots is not.
+    servers.give(0...8191, to: "s2:1")
+    await clock.advance(by: .seconds(12))
+    expect(servers.takeLog().filter { $0.contains("SUBSCRIBE") } == ["s2:1 PSUBSCRIBE __keyevent@0__:*"])
+    for server in ["s1:1", "s2:1"] {
+        servers.push(">4\r\n\(bulk("pmessage"))\(bulk("__keyevent@0__:*"))\(bulk("__keyevent@0__:expired"))\(bulk(server))", from: server)
+    }
+
+    let events = try await take(3, expired)
+    expect(events[0] == "missed" && events[1...].toArray().sorted() == ["s1:1", "s2:1"])
+}
+
+@test
+async fn aSubscriptionThatIsNoMoreAllowedEnds() throws {
+    let isAllowed = Atomic(true)
+    let servers = FakeServers(2) { (_, words) in words[0] == "SUBSCRIBE" && !isAllowed.load() ? "-NOPERM no\r\n" : none }
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let news = try await redis.subscribe(["news"])
+    isAllowed.store(false)
+    let error = await expectThrows(RedisError.self) { _ = try await redis.subscribe(["other"]) }
+    expect(error?.code == "NOPERM")
+    servers.stop(servers.takeLog()[0].split(" ")[0].toString())
+    await clock.advance(by: .seconds(2))
+    let ended = await expectThrows(RedisError.self) { _ = try await take(1, news) }
+    expect(ended?.code == "NOPERM")
+}
+
+@test
+async fn messagesOfAChannelGoByOneServer() throws {
+    let servers = FakeServers(16) { (_, words) in words[0] == "PUBLISH" ? ":1\r\n" : none }
+    let redis = try await servers.connect()
+    for i in 0..<10 {
+        expect((try await redis.publish("news", i)) == 1)
+    }
+
+    let log = servers.takeLog()
+    expect(log.count == 10 && log.allSatisfy { $0.split(" ")[0] == log[0].split(" ")[0] })
+}

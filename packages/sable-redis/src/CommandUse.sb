@@ -54,6 +54,15 @@ union CommandUse {
         }
     }
 
+    // Throws for one that cannot be sent with others.
+    static fn checkTogether(_ command: RedisCommand) throws(RedisConnectionError) {
+        match of(command) {
+            case .Shared           => { }
+            case .Alone            => throw .NotShared(command: command.name, why: "it would hold up the others it is sent with")
+            case .Refused(let why) => throw .NotShared(command: command.name, why: why)
+        }
+    }
+
     static const transaction: String = "what other tasks send would come into it; transaction() and watch() are for this"
     static const noAnswer: String = "it is not answered as others are, and theirs would go astray"
     static const ofSubscriptions: String = "the connection's subscribe(), psubscribe() and ssubscribe() are for this"

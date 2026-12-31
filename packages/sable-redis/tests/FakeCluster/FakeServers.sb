@@ -1,0 +1,187 @@
+module FakeCluster
+
+import Redis
+import Sable.Concurrency
+import Sable.Text
+import Sable.Time
+import Wire
+
+/// The servers `s0:1`, `s1:1` and so on, which have the slots in equal parts.
+@immutable
+public final class FakeServers {
+    let state: Mutex<FakeState>
+
+    /// What a server says to a command, or none for what one would say anyway:
+    /// its name, once it has the key.
+    let answer: @Sendable (String, String[]) -> String?
+
+    public init(_ count: Int, _ answer: @escaping @Sendable (String, String[]) -> String? = { (_, _) in none }) {
+        state = Mutex(FakeState(count))
+        self.answer = answer
+    }
+
+    // ---- What the test does --------------------------------------------------
+
+    public async fn connect<C: Clock>(clock: C, _ change: (inout RedisClusterSettings) -> () = { _ in }) throws -> RedisCluster {
+        var settings = RedisClusterSettings(RedisSettings(host: "s0", port: 1))
+        settings.server.tls = .init(.Off)
+        settings.refreshInterval = none
+        change(&settings)
+        return try await .connect(settings, clock: clock) { endpoint in try self.open(endpoint.description()) }
+    }
+
+    public async fn connect() throws -> RedisCluster => try await connect(clock: MonotonicClock())
+
+    /// The slots from the first to the last are the server's from now on.
+    public fn give(_ slots: ClosedRange<Int>, to server: String) {
+        state.withLock { (state: inout FakeState) in
+            for slot in slots {
+                state.owners[slot] = server
+            }
+        }
+    }
+
+    public fn addReplica(_ replica: String, of server: String) {
+        state.withLock { (state: inout FakeState) in state.replicas[server, default: []].append(replica) }
+    }
+
+    /// The server is gone, and its connections with it.
+    public fn stop(_ server: String) {
+        let lost = state.withLock { (state: inout FakeState) in
+            state.stopped[server] = true
+            return state.connections[server] ?? []
+        }
+
+        for one in lost {
+            one.close()
+        }
+    }
+
+    public fn owner(of slot: Int) -> String => state.withLock { $0.owners[slot] }
+
+    /// The commands each server was sent, but for those of a login and of the
+    /// map: `s0:1 GET a`.
+    @discardable
+    public fn takeLog() -> String[] {
+        return state.withLock { (state: inout FakeState) in
+            let log = state.log
+            state.log = []
+            return log
+        }
+    }
+
+    /// Sends what no command asked for on the server's connections.
+    public fn push(_ text: String, from server: String) {
+        for one in state.withLock({ $0.connections[server] ?? [] }) {
+            one.send(text)
+        }
+    }
+
+    // ---- What the servers do -------------------------------------------------
+
+    fn open(_ server: String) throws -> RedisSocket {
+        let connection = FakeConnection(self, server)
+        let isStopped = state.withLock { (state: inout FakeState) in
+            if state.stopped[server] == true {
+                return true
+            }
+
+            state.connections[server, default: []].append(connection)
+            return false
+        }
+
+        if isStopped {
+            throw RedisConnectionError.CannotConnect(.Io(.ConnectionRefused(address: server)))
+        }
+
+        return RedisSocket(connection) { connection.close() }
+    }
+
+    fn reply(_ server: String, _ words: String[], isReadOnly: Bool, isAsking: Bool) -> String {
+        let name = words[0]
+        if name != "CLUSTER" && name != "ASKING" {
+            state.withLock { $0.log.append("\(server) \(words.joined(separator: " "))") }
+        }
+
+        if let said = answer(server, words) {
+            return said
+        }
+
+        if name == "CLUSTER" {
+            return slots()
+        }
+
+        if name == "PSUBSCRIBE" || name == "SUBSCRIBE" || name == "SSUBSCRIBE" || name == "UNSUBSCRIBE" || name == "PUNSUBSCRIBE" || name == "SUNSUBSCRIBE" {
+            if name == "SSUBSCRIBE", let moved = moved(server, words[1], isReadOnly: false) {
+                return moved
+            }
+
+            return ">3\r\n\(bulk(name.lowercased()))\(bulk(words[1])):1\r\n"
+        }
+
+        if name == "GET" || name == "SET" || name == "INCR" || name == "MGET" || name == "DEL" || name == "WATCH" || name == "BLPOP" {
+            if !isAsking, let moved = moved(server, words[1], isReadOnly: isReadOnly && name.hasSuffix("GET")) {
+                return moved
+            }
+        }
+
+        return match name {
+            case "DEL"     => ":\(words.count - 1)\r\n"
+            case "MGET"    => "*\(words.count - 1)\r\n" + words[1...].map { bulk("\(server) \($0)") }.joined()
+            case "ASKING"  => "+OK\r\n"
+            case "WATCH"   => "+OK\r\n"
+            case "UNWATCH" => "+OK\r\n"
+            default        => bulk(server)
+        }
+    }
+
+    fn moved(_ server: String, _ key: String, isReadOnly: Bool) -> String? {
+        let slot = RedisCluster.slot(of: key)
+        return state.withLock { (state: inout FakeState) in
+            let owner = state.owners[slot]
+            if owner == server || isReadOnly && (state.replicas[owner] ?? []).contains(server) {
+                return none
+            }
+
+            return "-MOVED \(slot) \(owner)\r\n"
+        }
+    }
+
+    fn slots() -> String {
+        return state.withLock { (state: inout FakeState) in
+            var ranges: String[] = []
+            var first = 0
+            for slot in 1...16384 {
+                if slot < 16384 && state.owners[slot] == state.owners[first] {
+                    continue
+                }
+
+                let owner = state.owners[first]
+                let servers = [[owner], state.replicas[owner] ?? []].flatMap { $0 }
+                let described = servers.map { (one) in
+                    let parts = one.split(":")
+                    return "*3\r\n\(bulk(parts[0].toString())):\(parts[1])\r\n\(bulk("id"))"
+                }
+
+                ranges.append("*\(servers.count + 2)\r\n:\(first)\r\n:\(slot - 1)\r\n" + described.joined())
+                first = slot
+            }
+
+            return "*\(ranges.count)\r\n" + ranges.joined()
+        }
+    }
+}
+
+public fn bulk(_ text: String) -> String => "$\(text.utf8Count)\r\n\(text)\r\n"
+
+struct FakeState {
+    var owners: String[]
+    var replicas: [String: String[]] = [:]
+    var stopped: [String: Bool] = [:]
+    var connections: [String: FakeConnection[]] = [:]
+    var log: String[] = []
+
+    init(_ count: Int) {
+        owners = (0..<16384).map { "s\($0 * count / 16384):1" }.toArray()
+    }
+}

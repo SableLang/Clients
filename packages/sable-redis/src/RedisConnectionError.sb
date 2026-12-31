@@ -41,6 +41,10 @@ public union RedisConnectionError: Error {
     /// The command would change the connection for all who share it.
     NotShared(command: String, why: String)
 
+    /// The command cannot be run on a cluster, whose servers each have a part of
+    /// the data. It was not sent.
+    NotInCluster(command: String, why: String)
+
     /// The connection was closed by the program.
     Closed
 
@@ -65,6 +69,7 @@ public union RedisConnectionError: Error {
             case .Lost(let why)                        => "the connection was lost before the answer came, and the command may have run: \(why)"
             case .TooManyWaiting(let maximum)          => "\(maximum) commands wait already, the most that may"
             case .NotShared(let command, let why)      => "\(command) is not for a connection that is shared: \(why)"
+            case .NotInCluster(let command, let why)   => "\(command) is not for a cluster: \(why)"
             case .Closed                               => "the connection is closed"
         }
     }

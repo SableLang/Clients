@@ -24,10 +24,14 @@ final class ConnectionKeeper {
     // Why there was no connection, as last seen.
     let failure: Mutex<String> = Mutex("")
 
-    init(_ settings: RedisSettings, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ open: @escaping @Sendable async () throws -> RedisSocket) {
+    // Told as the commands that wait fail, since there is no connection.
+    let whenDown: @Sendable () -> ()
+
+    init(_ settings: RedisSettings, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ open: @escaping @Sendable async () throws -> RedisSocket, whenDown: @escaping @Sendable () -> () = { }) {
         self.settings = settings
         self.sleep = sleep
         self.open = open
+        self.whenDown = whenDown
         queue = CommandQueue(settings)
         messageQueue = CommandQueue(settings)
         hub = SubscriptionHub(queue)
@@ -43,6 +47,16 @@ final class ConnectionKeeper {
         running.withLock { $0.shared = Task.detached { await self.keep(self.queue, first) } }
     }
 
+    // As 'start', without waiting for the connection, which there may not be.
+    fn begin() {
+        running.withLock { $0.shared = Task.detached { await self.keep(self.queue, none) } }
+    }
+
+    var isUp: Bool => queue.isUp
+
+    // Whether nobody waits for an answer.
+    var isIdle: Bool => queue.count == 0 && blocking.withLock { $0.all.count == $0.idle.count }
+
     // ---- Connecting ----------------------------------------------------------
 
     async fn connect() throws -> RedisLink {
@@ -50,30 +64,11 @@ final class ConnectionKeeper {
             return try await connectNow()
         }
 
-        // The clock's sleep, and not 'withTimeout', which waits by its own.
-        let isLate = Atomic(false)
-        let connecting = Task.spawn { () -> Outcome<RedisLink, any Error> in
-            do {
-                return .Ok(try await self.connectNow())
-            } catch {
-                return .Err(error)
-            }
-        }
-
-        let timer = Task.spawn {
-            if (try? await self.sleep(timeout)) != none {
-                isLate.store(true)
-                connecting.cancel()
-            }
-        }
-
-        let outcome = await withTaskCancellationHandler(operation: { await connecting.value }, onCancel: { connecting.cancel() })
-        timer.cancel()
-        if !outcome.isSuccess && isLate.load() {
+        guard let link = try await TimeLimit.run(timeout, sleep, { try await self.connectNow() }) else {
             throw RedisConnectionError.TimedOut(timeout)
         }
 
-        return try outcome.get()
+        return link
     }
 
     async fn connectNow() throws -> RedisLink {
@@ -101,6 +96,7 @@ final class ConnectionKeeper {
                 let outage = Task.spawn {
                     if (try? await self.sleep(self.settings.outageTimeout)) != none {
                         queue.fail(.NotConnected(why: self.failure.withLock { $0 }))
+                        self.whenDown()
                     }
                 }
 
@@ -163,14 +159,18 @@ final class ConnectionKeeper {
         }
     }
 
-    async fn subscribe(_ topics: SubscriptionTopic[]) throws -> SubscriptionMailbox {
+    // Returns once the server has it subscribed to all of its topics.
+    async fn subscribe(_ sink: any SubscriptionSink) throws {
         if hub.uses(messageQueue) {
             startMessages()
         }
 
-        let mailbox = SubscriptionMailbox(topics, settings)
-        try await hub.add(mailbox)
-        return mailbox
+        do {
+            try await hub.add(sink)
+        } catch let error as RedisError {
+            _ = try RedisConnection.outcome(.Error(error), of: sink.topics[0].subscribe).get()
+            throw error
+        }
     }
 
     // ---- Connecting again ----------------------------------------------------
@@ -179,7 +179,7 @@ final class ConnectionKeeper {
     async fn reconnect(_ tries: inout Int, atOnce: Bool) -> RedisLink? {
         var hasPause = !atOnce
         while true {
-            if hasPause && (try? await sleep(delay(tries, .random(in: 0...1)))) == none {
+            if hasPause && (try? await sleep(settings.pause(after: tries))) == none {
                 return none
             }
 
@@ -196,21 +196,6 @@ final class ConnectionKeeper {
                 failure.withLock { $0 = error.description() }
             }
         }
-    }
-
-    // Twice as long each time, and a quarter of it either way.
-    fn delay(_ tries: Int, _ random: F64) -> Duration {
-        var delay = settings.reconnectDelay
-        for _ in 0..<tries {
-            if delay >= settings.maximumReconnectDelay {
-                break
-            }
-
-            delay = delay * 2
-        }
-
-        delay = delay < settings.maximumReconnectDelay ? delay : settings.maximumReconnectDelay
-        return delay * (750 + Int(random * 500)) / 1000
     }
 
     // ---- Those beside it -----------------------------------------------------
@@ -298,11 +283,7 @@ final class ConnectionKeeper {
     // connection.
     async fn execute(_ commands: RedisCommand[], on queue: CommandQueue) throws -> Outcome<RedisValue, any Error>[] {
         for command in commands {
-            match CommandUse.of(command) {
-                case .Shared           => { }
-                case .Alone            => throw RedisConnectionError.NotShared(command: command.name, why: "it would hold up the others it is sent with")
-                case .Refused(let why) => throw RedisConnectionError.NotShared(command: command.name, why: why)
-            }
+            try CommandUse.checkTogether(command)
         }
 
         var all: Outcome<RedisValue, any Error>[] = []
@@ -318,7 +299,7 @@ final class ConnectionKeeper {
     }
 
     // The answers to all of a transaction's piece.
-    async fn executePiece(_ commands: RedisCommand[], on queue: CommandQueue) throws -> RedisValue[] {
+    async fn executePiece(_ commands: RedisCommand[], on queue: CommandQueue, isAsking: Bool = false) throws -> RedisValue[] {
         for command in commands {
             // One that blocks does not, within a transaction.
             if case .Refused(let why) = CommandUse.of(command) {
@@ -326,8 +307,32 @@ final class ConnectionKeeper {
             }
         }
 
-        return try await queue.execute(piece: TransactionPiece.commands(commands))
+        let piece = TransactionPiece.commands(commands)
+        if isAsking {
+            var asked = [Self.asking]
+            asked.append(contentsOf: piece)
+            return (try await queue.execute(piece: asked))[1...].toArray()
+        }
+
+        return try await queue.execute(piece: piece)
     }
+
+    // One for a key whose slot is on its way here.
+    async fn executeAsking(_ command: RedisCommand) throws -> RedisValue {
+        let value: RedisValue
+        if case .Alone = CommandUse.of(command) {
+            value = try await withLink { own in
+                _ = try await own.queue.execute(Self.asking)
+                return try await own.queue.execute(command)
+            }
+        } else {
+            value = (try await queue.execute(piece: [Self.asking, command]))[1]
+        }
+
+        return try RedisConnection.outcome(value, of: command).get()
+    }
+
+    static let asking: RedisCommand = RedisCommand("ASKING")
 
     // One that waits for a command, or a new one.
     async fn idle() throws -> BlockingLink {

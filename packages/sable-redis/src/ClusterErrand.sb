@@ -1,0 +1,16 @@
+module Redis
+
+// A part on its way: tried until there is an answer, at one server or another.
+struct ClusterErrand: Sendable {
+    // Which of the parts it is.
+    let index: Int
+    let part: ClusterPart
+
+    // The server another one named, and whether the slot is only on its way
+    // there.
+    var target: ClusterAddress? = none
+    var isAsking: Bool = false
+
+    // Whether a replica may answer.
+    var isForReplica: Bool
+}

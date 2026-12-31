@@ -1,0 +1,44 @@
+module Redis
+
+// What a server of a cluster says in place of an answer, of a command it did
+// not run.
+union Redirect {
+    // Another has the slot; none where it does not know its address.
+    Moved(slot: Int, to: ClusterAddress?)
+
+    // The slot is on its way to another, which has the key already, or is to
+    // get it.
+    Ask(ClusterAddress?)
+
+    // It cannot say now: some of the keys are here and some there, there is no
+    // primary, or it is starting.
+    Later
+
+    static fn of(_ error: RedisError, from address: ClusterAddress) -> Redirect? {
+        match error.code {
+            case "MOVED" => {
+                let (slot, to) = place(error, address)
+                return .Moved(slot: slot, to: to)
+            }
+            case "ASK"         => return .Ask(place(error, address).1)
+            case "TRYAGAIN"    => return .Later
+            case "CLUSTERDOWN" => return .Later
+            case "LOADING"     => return .Later
+            case "MASTERDOWN"  => return .Later
+
+            // One that blocked, on a server that became a replica.
+            case "UNBLOCKED" => return .Later
+            default          => return none
+        }
+    }
+
+    // `3999 127.0.0.1:6381`; -1 for a slot there is not.
+    static fn place(_ error: RedisError, _ address: ClusterAddress) -> (Int, ClusterAddress?) {
+        let parts = error.message.split(" ")
+        guard parts.count >= 2, let slot = try? Int.parse(parts[0].toString()), slot >= 0, slot < HashSlot.count else {
+            return (-1, none)
+        }
+
+        return (slot, .parse(parts[1].toString(), by: address))
+    }
+}

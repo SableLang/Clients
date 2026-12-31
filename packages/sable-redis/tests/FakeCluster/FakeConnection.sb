@@ -1,0 +1,117 @@
+module FakeCluster
+
+import Redis
+import Sable.Concurrency
+import Sable.IO
+import Sable.Text
+
+// One connection to a server of the cluster. What it answers is ready as soon
+// as a command was written.
+@immutable
+final class FakeConnection: AsyncReader, AsyncWriter {
+    let servers: FakeServers
+    let server: String
+    let state: Mutex<FakeConnectionState> = Mutex(FakeConnectionState())
+    let arrived: WaitList = WaitList()
+
+    init(_ servers: FakeServers, _ server: String) {
+        self.servers = servers
+        self.server = server
+    }
+
+    fn close() {
+        state.withLock { $0.isClosed = true }
+        arrived.wakeAll()
+    }
+
+    fn send(_ text: String) {
+        state.withLock { $0.output.append(contentsOf: text.utf8Bytes()) }
+        arrived.wakeAll()
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        while true {
+            let ticket = arrived.ticket
+            let (bytes, isClosed) = state.withLock { (state: inout FakeConnectionState) in
+                let bytes = state.output.prefix(count).toArray()
+                state.output = state.output.dropFirst(bytes.count).toArray()
+                return (bytes, state.isClosed)
+            }
+
+            if !bytes.isEmpty || isClosed {
+                return bytes
+            }
+
+            if Task.isCanceled {
+                throw .Canceled
+            }
+
+            await arrived.parkCancellably(since: ticket)
+        }
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if state.withLock({ $0.isClosed }) {
+            throw .Disconnected
+        }
+
+        var input = state.withLock { $0.input }
+        input.append(contentsOf: bytes)
+        var at = 0
+        while true {
+            var decoder = RespDecoder()
+            guard let (value, count) = try? decoder.next(input[at...]) else {
+                break
+            }
+
+            at += count
+            send(reply((value.elements ?? []).map { $0.text ?? "?" }))
+        }
+
+        let rest = input[at...].toArray()
+        state.withLock { $0.input = rest }
+    }
+
+    // A transaction's commands are answered as they come, and run at its end.
+    fn reply(_ words: String[]) -> String {
+        let (isReadOnly, isAsking, queued) = state.withLock { ($0.isReadOnly, $0.isAsking, $0.queued) }
+        match words[0] {
+            case "HELLO" => return "%1\r\n+proto\r\n:3\r\n"
+            case "READONLY" => {
+                state.withLock { $0.isReadOnly = true }
+                return "+OK\r\n"
+            }
+            case "MULTI" => {
+                state.withLock { $0.queued = [] }
+                return "+OK\r\n"
+            }
+            case "EXEC" => {
+                state.withLock { (state: inout FakeConnectionState) in
+                    state.queued = none
+                    state.isAsking = false
+                }
+
+                let answers = queued ?? []
+                return answers.contains { $0.hasPrefix("-") } ? "-EXECABORT Transaction discarded because of previous errors.\r\n" : "*\(answers.count)\r\n" + answers.joined()
+            }
+            default => { }
+        }
+
+        let said = servers.reply(server, words, isReadOnly: isReadOnly, isAsking: isAsking)
+        state.withLock { (state: inout FakeConnectionState) in
+            state.isAsking = words[0] == "ASKING" || queued != none && isAsking
+            state.queued?.append(said)
+        }
+
+        return queued == none || said.hasPrefix("-") ? said : "+QUEUED\r\n"
+    }
+}
+
+private struct FakeConnectionState {
+    var input: U8[] = []
+    var output: U8[] = []
+    var isClosed: Bool = false
+    var isReadOnly: Bool = false
+    var isAsking: Bool = false
+    var queued: String[]? = none
+}

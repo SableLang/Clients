@@ -1,0 +1,42 @@
+module Redis
+
+// The part of a cluster's keys one belongs to. Those with the same text between
+// their first `{` and the `}` after it are in one: `{user:1}:name` and
+// `{user:1}:mail`.
+struct HashSlot {
+    static const count: Int = 16384
+
+    // CRC16 as XMODEM has it, a byte at a time.
+    static let table: U16[] = (0..<256).map { byte in
+        var crc = U16(byte) << 8
+        for _ in 0..<8 {
+            crc = (crc & 0x8000) != 0 ? crc << 1 ^ 0x1021 : crc << 1
+        }
+
+        return crc
+    }.toArray()
+
+    static fn of(_ key: U8[:]) -> Int {
+        var crc: U16 = 0
+        for byte in tag(key) {
+            crc = crc << 8 ^ table[Int(crc >> 8 ^ U16(byte))]
+        }
+
+        return Int(crc) % count
+    }
+
+    // What of the key says its slot: all of it, where the braces have nothing
+    // between them.
+    static fn tag(_ key: U8[:]) -> U8[:] {
+        guard let open = key.firstIndex(of: 0x7B) else {
+            return key
+        }
+
+        var end = open + 1
+        while end < key.count && key[end] != 0x7D {
+            end += 1
+        }
+
+        return end == key.count || end == open + 1 ? key : key[open + 1..<end]
+    }
+}

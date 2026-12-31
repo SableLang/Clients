@@ -1,0 +1,30 @@
+module Redis
+
+import Sable.Text
+
+// Which servers of a cluster send the messages of a topic.
+@derive(Equatable)
+union TopicPlace: Sendable {
+    // Any: they tell each other what is published.
+    One
+
+    // The one that has the channel's slot.
+    Slot(Int)
+
+    // Each for its own keys, of which it alone tells.
+    EveryPrimary
+
+    static fn of(_ topic: SubscriptionTopic) -> TopicPlace {
+        if topic.kind == .Sharded {
+            return .Slot(HashSlot.of(topic.name.utf8Bytes()[0...]))
+        }
+
+        for prefix in ["__keyspace@", "__keyevent@", "__subkey"] {
+            if topic.name.hasPrefix(prefix) {
+                return .EveryPrimary
+            }
+        }
+
+        return .One
+    }
+}

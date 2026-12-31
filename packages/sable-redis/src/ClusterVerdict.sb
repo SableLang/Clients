@@ -1,0 +1,13 @@
+module Redis
+
+// What to do about a command that failed.
+union ClusterVerdict {
+    // Its caller is told.
+    Final
+
+    // Another server has it, as this one says.
+    At(ClusterAddress, isAsking: Bool)
+
+    // It is tried again after a while.
+    Later
+}

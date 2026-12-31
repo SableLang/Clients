@@ -1,0 +1,10 @@
+module Redis
+
+// What one server is to do of a command.
+struct ClusterPart: Sendable {
+    let command: RedisCommand
+    let place: ClusterPlace
+
+    // Which of the whole command's keys it has, where it has some of them.
+    let keys: Int[]
+}

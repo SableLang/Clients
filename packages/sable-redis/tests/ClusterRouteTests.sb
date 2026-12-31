@@ -1,0 +1,186 @@
+module ClusterRouteTests
+
+import ClientTesting
+import FakeCluster
+import Redis
+import Sable.Testing
+import Sable.Text
+
+// Where the commands of a real server are sent in a cluster, compared with what
+// it says of them itself: a cluster in memory, of 128 servers with a replica
+// each, takes them.
+
+/// A command, or one of its subcommands, as COMMAND has it.
+struct Described {
+    let words: String[]
+    let isRead: Bool
+
+    /// The number of its first key among its arguments, and whether the number
+    /// of keys is there in its place; none without keys.
+    let first: Int?
+    let isCounted: Bool
+
+    /// Where its keys follow a word, or are found in a way it does not say.
+    let isOther: Bool
+}
+
+fn described(_ value: RedisValue) -> Described[] {
+    let parts = value.elements ?? []
+    let subcommands = parts[9].elements ?? []
+    if !subcommands.isEmpty {
+        return subcommands.flatMap { described($0) }
+    }
+
+    let flags = (parts[2].elements ?? []).map { $0.text ?? "" }
+    var first: Int? = none
+    var isCounted = false
+    var isOther = false
+    if let spec = parts[8].elements?.first {
+        let begin = field(spec, "begin_search")
+        let find = field(spec, "find_keys")
+        first = field(field(begin, "spec"), "index").integer.map { $0 - 1 }
+        isCounted = field(find, "type").text == "keynum"
+        isOther = first == none
+    }
+
+    return [Described { words: parts[0].text!.uppercased().split("|").map { $0.toString() }, isRead: flags.contains("readonly"), first: first, isCounted: isCounted, isOther: isOther }]
+}
+
+fn field(_ value: RedisValue, _ name: String) -> RedisValue {
+    for entry in value.entries ?? [] {
+        if entry.key.text == name {
+            return entry.value
+        }
+    }
+
+    return .Null
+}
+
+fn command(_ one: Described) -> RedisCommand {
+    var command = RedisCommand(one.words[0])
+    for word in one.words[1...] {
+        command.add(word)
+    }
+
+    for i in one.words.count - 1..<5 {
+        command.add(one.isCounted && i == one.first ? "1" : "key\(i)")
+    }
+
+    return command
+}
+
+@test
+async fn theyGoWhereTheServerSays() throws {
+    let server = try await TestServer.start(TestServerImage("redis:8.12", port: 6379)) { address in
+        let redis = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(address.port)))
+        return (try await redis.execute(RedisCommand("PING"))).text == "PONG"
+    }
+
+    let real = try await RedisConnection.connect(RedisSettings(host: "127.0.0.1", port: Int(server.address.port)))
+    let all = ((try await real.execute(RedisCommand("COMMAND"))).elements ?? []).flatMap { described($0) }
+    let servers = FakeServers(128) { (server, words) in words[0] == "CLUSTER" ? none : bulk(server) }
+    for i in 0..<128 {
+        servers.addReplica("r\(i):1", of: "s\(i):1")
+    }
+
+    let redis = try await servers.connect()
+    var wrong: String[] = []
+    var count = 0
+    for one in all {
+        let name = one.words.joined(separator: " ")
+
+        // Those of modules, which have a dot or a '_' before their name, are not
+        // known: the first argument is their key, or the server says otherwise.
+        if one.isOther || name.contains(".") || name.hasPrefix("_") || name.hasSuffix(" HELP") || name == "MIGRATE" || name == "RESTORE-ASKING" {
+            continue
+        }
+
+        // PUBLISH goes to one server for each channel, though it is no key.
+        // Subscribing and watching are no commands, and what the servers in
+        // memory are asked about the cluster is not in their log.
+        if name == "PUBLISH" || name == "WATCH" || name.hasSuffix("SUBSCRIBE") || one.words[0] == "CLUSTER" {
+            continue
+        }
+
+        let given = command(one)
+        servers.takeLog()
+        var asked: String[] = []
+        var isRefused = false
+        for _ in 0..<3 {
+            do {
+                _ = try await redis.execute(given)
+            } catch is RedisConnectionError {
+                isRefused = true
+            }
+
+            asked.append(contentsOf: servers.takeLog().map { $0.split(" ")[0].toString() })
+        }
+
+        guard let first = one.first else {
+            // Not to the server of what would be a key.
+            let last = servers.owner(of: RedisCluster.slot(of: "key0"))
+            if !isRefused && asked.allSatisfy({ $0 == last }) {
+                wrong.append("\(name) has no key")
+            }
+
+            continue
+        }
+
+        if isRefused {
+            wrong.append("\(name) is refused")
+            continue
+        }
+
+        count += 1
+        let owner = servers.owner(of: RedisCluster.slot(of: "key\(one.isCounted ? first + 1 : first)"))
+        if !asked.contains(owner) {
+            wrong.append("\(name) is for \(owner), and \(asked[0]) was asked")
+        }
+
+        // By a replica only what reads, but for scans, whose cursor is one
+        // server's.
+        _ = try await redis.replicas.execute(given)
+        let isByReplica = servers.takeLog().contains { $0.hasPrefix("r") }
+        if isByReplica != (one.isRead && !name.hasSuffix("SCAN")) {
+            wrong.append("\(name) is \(isByReplica ? "" : "not ")run by a replica")
+        }
+    }
+
+    expect(wrong.isEmpty, "\(wrong)")
+    expect(count > 200, "\(count)")
+}
+
+@test(arguments: [
+    (["XREAD", "COUNT", "2", "STREAMS", "a", "0"], "a"),
+    (["XREADGROUP", "GROUP", "g", "c", "streams", "a", ">"], "a"),
+    (["bitop", "AND", "a", "b"], "a"),
+    (["EVAL", "return 1", "1", "a", "b"], "a"),
+    (["json.get", "a", "$"], "a"),
+])
+async fn keysBehindWords(_ words: String[], _ key: String) throws {
+    let servers = FakeServers(128) { (server, words) in words[0] == "CLUSTER" ? none : bulk(server) }
+    let redis = try await servers.connect()
+    var command = RedisCommand(words[0])
+    for word in words[1...] {
+        command.add(word)
+    }
+
+    expect((try await redis.execute(command)).text == servers.owner(of: RedisCluster.slot(of: key)))
+}
+
+@test(arguments: [["EVAL", "return 1", "0", "a"], ["XREAD", "COUNT"], ["PING"], ["GET"], ["DEL"], ["BITOP"]])
+async fn withoutAKeyAnyServerIsAsked(_ words: String[]) throws {
+    let servers = FakeServers(128) { (server, words) in words[0] == "CLUSTER" ? none : bulk(server) }
+    let redis = try await servers.connect()
+    var command = RedisCommand(words[0])
+    for word in words[1...] {
+        command.add(word)
+    }
+
+    var found: [String: Bool] = [:]
+    for _ in 0..<8 {
+        found[(try await redis.execute(command)).text ?? ""] = true
+    }
+
+    expect(found.count > 1)
+}

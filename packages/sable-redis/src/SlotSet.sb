@@ -1,0 +1,53 @@
+module Redis
+
+import Sable.Text
+
+// Some of the slots, which are written as `0-5460,7000`.
+struct SlotSet {
+    var has: Bool[] = Bool[](repeating: false, count: HashSlot.count)
+
+    static fn parse(_ text: String) -> SlotSet? {
+        var set = SlotSet()
+        for part in text.split(",", omittingEmpty: true) {
+            let ends = part.split("-")
+            guard ends.count <= 2, let first = try? Int.parse(ends[0].toString()), let last = try? Int.parse(ends[ends.count - 1].toString()) else {
+                return none
+            }
+
+            if first < 0 || first > last || last >= HashSlot.count {
+                return none
+            }
+
+            for slot in first...last {
+                set.has[slot] = true
+            }
+        }
+
+        return set
+    }
+
+    // Those of this one, and those both others have.
+    fn adding(_ one: SlotSet, _ other: SlotSet) -> SlotSet {
+        return SlotSet { has: (0..<HashSlot.count).map { self.has[$0] || one.has[$0] && other.has[$0] }.toArray() }
+    }
+
+    fn description() -> String {
+        var parts: String[] = []
+        var slot = 0
+        while slot < HashSlot.count {
+            if !has[slot] {
+                slot += 1
+                continue
+            }
+
+            let first = slot
+            while slot < HashSlot.count && has[slot] {
+                slot += 1
+            }
+
+            parts.append(first == slot - 1 ? "\(first)" : "\(first)-\(slot - 1)")
+        }
+
+        return parts.joined(separator: ",")
+    }
+}

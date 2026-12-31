@@ -1,0 +1,42 @@
+module Redis
+
+import Sable.Time
+
+// How long something is tried in a cluster: as long as commands wait for a
+// connection.
+struct ClusterPatience {
+    let keeper: ClusterKeeper
+    let start: Duration
+    var tries: Int = 0
+    var redirects: Int = 0
+
+    // A map that is a little old is right after one of these, or two.
+    static const redirectsAtOnce: Int = 3
+
+    init(_ keeper: ClusterKeeper) {
+        self.keeper = keeper
+        start = keeper.now()
+    }
+
+    // Whether to try again, which a redirect may at once; two servers that name
+    // each other are not asked without end.
+    mutating async fn goesOn(isRedirect: Bool) throws -> Bool {
+        if isRedirect {
+            redirects += 1
+            if redirects <= Self.redirectsAtOnce {
+                return true
+            }
+        }
+
+        // The last try is as the time ends.
+        let left = keeper.settings.server.outageTimeout - (keeper.now() - start)
+        if left <= .zero {
+            return false
+        }
+
+        let pause = keeper.pause(after: tries)
+        tries += 1
+        try await keeper.sleep(pause < left ? pause : left)
+        return true
+    }
+}

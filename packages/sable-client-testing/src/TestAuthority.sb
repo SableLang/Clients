@@ -33,10 +33,11 @@ public struct TestAuthority: Sendable {
         certificate = try! builder.selfSigned(with: key)
     }
 
-    /// A certificate for the host, and its key.
-    public fn issue(host: String) -> (Certificate, PrivateKey) {
+    /// A certificate for the host, and its key: for a server that also connects
+    /// to others of its kind, where it `isClientToo`.
+    public fn issue(host: String, isClientToo: Bool = false) -> (Certificate, PrivateKey) {
         var builder = CertificateBuilder(subject: DistinguishedName(commonName: host), host: host)
-        builder.purposes = [.serverAuth]
+        builder.purposes = isClientToo ? [.serverAuth, .clientAuth] : [.serverAuth]
         return issue(builder)
     }
 

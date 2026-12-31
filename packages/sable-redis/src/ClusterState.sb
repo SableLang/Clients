@@ -1,0 +1,22 @@
+module Redis
+
+// What a `ClusterKeeper` knows, under its lock.
+struct ClusterState {
+    var map: SlotMap = SlotMap()
+
+    // By their addresses. A server that changed its part has a connection of the
+    // other kind.
+    var primaries: [ClusterAddress: ClusterNode] = [:]
+    var replicas: [ClusterAddress: ClusterNode] = [:]
+
+    // No more in the map, and still waited for.
+    var retired: ClusterNode[] = []
+
+    // Counts the reads replicas were asked for.
+    var turn: Int = 0
+
+    // Whether the map is to be read again.
+    var isWanted: Bool = false
+    var isClosed: Bool = false
+    var tasks: Task<()>[] = []
+}

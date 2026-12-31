@@ -1,0 +1,167 @@
+module Redis
+
+import Sable.Concurrency
+
+// Subscriptions, each at the servers its messages come from, and moved as those
+// change.
+extension ClusterKeeper {
+    // Returns once the servers have it subscribed to all.
+    async fn subscribe(_ topics: SubscriptionTopic[]) throws -> ClusterSubscriber {
+        let subscriber = ClusterSubscriber(topics, settings.server)
+        do {
+            for i in 0..<subscriber.groups.count {
+                for place in places(of: subscriber.groups[i].place) {
+                    try await on(place, isRepeatable: true) { (node, _) in try await self.attach(subscriber, i, node) }
+                }
+            }
+        } catch {
+            subscriber.end()
+            throw error
+        }
+
+        let isClosed = state.withLock { $0.isClosed }
+        subscribers.withLock { $0[subscriber.id] = subscriber }
+        if isClosed {
+            leave(subscriber)
+            throw RedisConnectionError.Closed
+        }
+
+        // A server may have gone, or come, before it was known here.
+        feedWork.wakeAll()
+        return subscriber
+    }
+
+    fn places(of place: TopicPlace) -> ClusterPlace[] {
+        return match place {
+            case .One            => [.Anywhere]
+            case .Slot(let slot) => [.Slot(slot)]
+            case .EveryPrimary   => state.withLock { $0.map }.slotOfEach.map { .Slot($0) }
+        }
+    }
+
+    async fn attach(_ subscriber: ClusterSubscriber, _ group: Int, _ node: ClusterNode) throws {
+        if subscriber.feeds.contains(where: { $0.group == group && $0.node === node }) {
+            return
+        }
+
+        let feed = ClusterFeed(subscriber.groups[group].topics, group: group, node, subscriber.mailbox) { self.feedWork.wakeAll() }
+        try await node.keeper.subscribe(feed)
+        if !subscriber.add(feed) {
+            node.keeper.hub.remove(feed)
+        }
+    }
+
+    fn leave(_ subscriber: ClusterSubscriber) {
+        subscribers.withLock { (all: inout [Int: ClusterSubscriber]) in all[subscriber.id] = none }
+        subscriber.end()
+        subscriber.mailbox.abandon()
+    }
+
+    // ---- Moving them ---------------------------------------------------------
+
+    async fn settle() {
+        var tries = 0
+        while !Task.isCanceled {
+            let ticket = feedWork.ticket
+            var isSettled = true
+            let all = subscribers.withLock { $0.values.toArray() }
+            if !all.isEmpty {
+                let primaries = self.primaries()
+                for one in all {
+                    isSettled = await settle(one, primaries) && isSettled
+                }
+            }
+
+            if isSettled {
+                tries = 0
+                await feedWork.parkCancellably(since: ticket)
+            } else {
+                want()
+                if (try? await sleep(pause(after: tries))) == none {
+                    return
+                }
+
+                tries += 1
+            }
+        }
+    }
+
+    fn primaries() -> ClusterNode[] {
+        return state.withLock { (state: inout ClusterState) in
+            if state.isClosed {
+                return []
+            }
+
+            let map = state.map
+            return map.slotOfEach.map { self.node(map.shard(of: $0)!.primary, isReplica: false, &state) }
+        }
+    }
+
+    // Whether it is where it belongs now.
+    async fn settle(_ subscriber: ClusterSubscriber, _ primaries: ClusterNode[]) -> Bool {
+        var isSettled = true
+        for i in 0..<subscriber.groups.count {
+            let feeds = subscriber.feeds.filter { $0.group == i }
+            for feed in feeds {
+                if let failure = feed.failure, isOver(subscriber, failure, feed.node) {
+                    return true
+                }
+            }
+
+            let live = feeds.filter { !$0.isEnded }
+            let wanted: ClusterNode[]
+            match subscriber.groups[i].place {
+                case .EveryPrimary   => wanted = primaries
+                case .Slot(let slot) => wanted = (try? node(for: .Slot(slot), isForReplica: false)).map { [$0] } ?? live.map { $0.node }
+                case .One => {
+                    let current = live.first { (feed) in
+                        feed.node.keeper.isUp && primaries.contains { $0 === feed.node }
+                    }
+
+                    wanted = (current?.node ?? (try? node(for: .Anywhere, isForReplica: false))).map { [$0] } ?? []
+                }
+            }
+
+            for feed in feeds {
+                if feed.isEnded || !wanted.contains(where: { $0 === feed.node }) {
+                    subscriber.drop(feed)
+                }
+            }
+
+            for node in wanted {
+                if live.contains(where: { $0.node === node }) {
+                    continue
+                }
+
+                do {
+                    try await attach(subscriber, i, node)
+                    subscriber.mailbox.miss()
+                } catch {
+                    if isOver(subscriber, error, node) {
+                        return true
+                    }
+
+                    isSettled = false
+                }
+            }
+        }
+
+        return isSettled
+    }
+
+    // Whether the error is the subscriber's, and ends it.
+    fn isOver(_ subscriber: ClusterSubscriber, _ error: any Error, _ node: ClusterNode) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+
+        guard case .Final = judge(error, node, isRepeatable: true) else {
+            return false
+        }
+
+        subscribers.withLock { (all: inout [Int: ClusterSubscriber]) in all[subscriber.id] = none }
+        subscriber.end()
+        subscriber.mailbox.end(error)
+        return true
+    }
+}

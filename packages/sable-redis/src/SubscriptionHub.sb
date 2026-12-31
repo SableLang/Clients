@@ -23,7 +23,7 @@ final class SubscriptionHub {
     // ---- The subscribers' side -----------------------------------------------
 
     // Returns once the server has it subscribed to all.
-    async fn add(_ mailbox: SubscriptionMailbox) throws {
+    async fn add(_ mailbox: any SubscriptionSink) throws {
         var answers: Oneshot<Outcome<RedisValue, RedisConnectionError>>[] = []
         do {
             try state.withLock { (state: inout HubState) throws in
@@ -63,18 +63,18 @@ final class SubscriptionHub {
         }
     }
 
-    fn remove(_ mailbox: SubscriptionMailbox) {
+    fn remove(_ mailbox: any SubscriptionSink) {
         mailbox.abandon()
         state.withLock { (state: inout HubState) in SubscriptionHub.remove(mailbox, &state) }
     }
 
-    static fn remove(_ mailbox: SubscriptionMailbox, _ state: inout HubState) {
+    static fn remove(_ mailbox: any SubscriptionSink, _ state: inout HubState) {
         for topic in mailbox.topics {
             guard var entry = state.topics[topic] else {
                 continue
             }
 
-            entry.subscribers = entry.subscribers.filter { $0.mailbox !== mailbox }
+            entry.subscribers = entry.subscribers.filter { ($0.mailbox as AnyObject) !== (mailbox as AnyObject) }
             state.topics[topic] = entry.subscribers.isEmpty ? none : entry
             if entry.subscribers.isEmpty {
                 // Nobody waits for it, and without a connection there is
@@ -176,7 +176,7 @@ final class SubscriptionHub {
 }
 
 private struct TopicSubscriber {
-    let mailbox: SubscriptionMailbox
+    let mailbox: any SubscriptionSink
 
     // Whether it had the topic when the connection was lost.
     var isMissing: Bool = false

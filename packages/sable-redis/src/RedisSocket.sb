@@ -25,6 +25,16 @@ public final class RedisSocket: AsyncReader, AsyncWriter {
         end = close
     }
 
+    // A real one.
+    static async fn connect(to endpoint: WireEndpoint) throws -> RedisSocket {
+        do {
+            let socket = try await WireSocket.connect(to: endpoint)
+            return RedisSocket(socket) { socket.close() }
+        } catch {
+            throw RedisConnectionError.CannotConnect(error)
+        }
+    }
+
     /// How many reads gave something: how it is seen that the server sends.
     var readCount: Int => reads.load()
 

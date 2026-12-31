@@ -1,0 +1,149 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Text
+import Sable.Time
+import Wire
+
+/// A cluster of Redis or Valkey servers, each of which has a part of the keys:
+/// for a whole program to share, as a `RedisConnection` is. It has a connection
+/// to each server, all as that describes.
+///
+/// A command goes to the server that has its key. Where that is another by now,
+/// or none for a while, it is tried again, as long as
+/// `RedisSettings.outageTimeout` says; but not where it may have run, unless
+/// `RedisCommand.isRepeatable`.
+///
+/// Keys are spread by 16,384 slots, and those of one command are to be in one:
+/// keys with the same text in braces are, as `{user:1}:name` and
+/// `{user:1}:mail`. Others are a `RedisError` of the code `CROSSSLOT`. So are
+/// the keys of a transaction, and those of a watch. But `del`, `unlink`,
+/// `touch`, `exists` and `mget` are sent in parts, each server doing its own:
+/// not all at one moment, and where one part fails the others may be done.
+///
+/// What is about all keys or all servers goes to every primary, and the answers
+/// are put together: `keys`, `scan`, `scriptLoad`, `functionLoad`,
+/// `pubsubNumsub` and the like, and `DBSIZE` and `FLUSHALL`. What is about one server, as
+/// `INFO` or `CONFIG`, is refused: it is for a `RedisConnection` to that one.
+///
+/// `scan` goes through one server after another, and again through whoever has
+/// slots that moved meanwhile. What it may miss is a key whose slot is still
+/// half on its way as its server is done; and a scan of one large value may miss
+/// some of it where the value moves while it is gone through.
+///
+/// It is closed by `close()`, or as the last one lets go of it.
+///
+/// ```sable
+/// fn rename(_ user: Int, _ name: String) async throws {
+///     let redis = try await RedisCluster.connect(try RedisClusterSettings.parse("a.example:7000,b.example:7000"))
+///     let transaction = redis.transaction()
+///     transaction.set("{user:\(user)}:name", name)
+///     transaction.incr("{user:\(user)}:changes")
+///     try await transaction.send()
+/// }
+/// ```
+@immutable
+public final class RedisCluster: RedisCommands {
+    let keeper: ClusterKeeper
+
+    init(_ keeper: ClusterKeeper) {
+        self.keeper = keeper
+    }
+
+    deinit {
+        keeper.close()
+    }
+
+    /// The cluster of the servers in the settings. It throws where none of them
+    /// can be connected to, or tells of the others.
+    public static async fn connect(_ settings: RedisClusterSettings) throws -> RedisCluster {
+        return try await connect(settings, clock: MonotonicClock()) { try await RedisSocket.connect(to: $0) }
+    }
+
+    /// One over the streams 'open' gives for a server, and which waits by the
+    /// clock: for a test, or where the servers are elsewhere than they say,
+    /// behind a tunnel or in containers.
+    public static async fn connect<C: Clock>(_ settings: RedisClusterSettings, clock: C, open: @escaping @Sendable async (WireEndpoint) throws -> RedisSocket) throws -> RedisCluster {
+        let start = clock.now()
+        let keeper = ClusterKeeper(settings, { duration in try await clock.sleep(for: duration) }, { clock.now().durationSince(start) }, open)
+        do {
+            try await keeper.start()
+        } catch {
+            keeper.close()
+            throw error
+        }
+
+        return RedisCluster(keeper)
+    }
+
+    /// The slot of the key: keys of the same one can be in one command.
+    ///
+    /// ```sable
+    /// assert(RedisCluster.slot(of: "foo") == 12182)
+    /// assert(RedisCluster.slot(of: "{user:1}:name") == RedisCluster.slot(of: "{user:1}:mail"))
+    /// ```
+    public static fn slot(of key: String) -> Int => HashSlot.of(key.utf8Bytes()[0...])
+
+    /// The same cluster, of which replicas answer what only reads.
+    public var replicas: RedisReplicas => RedisReplicas(self)
+
+    /// As `RedisConnection.execute`, by the servers that have the keys.
+    public async fn execute(_ command: RedisCommand) throws -> RedisValue => try await keeper.execute(command)
+
+    /// The answers to the commands: each its own, or what `execute` would throw
+    /// for it. Those for one server are sent to it together and in their order,
+    /// and all servers are asked at once.
+    public async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => try await keeper.execute(commands)
+
+    /// The answers to the commands, run as a transaction by the server that has
+    /// their keys.
+    public async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] => try await keeper.executeTransaction(commands)
+
+    /// As `RedisConnection.watch`, on the server that has the keys: what the
+    /// function reads and writes is to be in their slot. Where that goes to
+    /// another server meanwhile, the function is run again, as after a conflict,
+    /// if there are attempts left.
+    ///
+    /// ```sable
+    /// fn double(_ redis: RedisCluster) async throws {
+    ///     try await redis.watch(["n"], attempts: 10) { n in
+    ///         let value = (try await n.get("n", as: Int.self)) ?? 0
+    ///         let transaction = n.transaction()
+    ///         transaction.set("n", value * 2)
+    ///         try await transaction.send()
+    ///     }
+    /// }
+    /// ```
+    @discardable
+    public async fn watch<T>(_ keys: String[], attempts: Int = 1, _ body: async (RedisWatch) throws -> T) throws -> T {
+        return try await keeper.watch(keys, attempts: attempts, body)
+    }
+
+    /// What is published to the channels from now on, on any server. One of them
+    /// sends it all, and another where that is lost, of which
+    /// `RedisEvent.Missed` tells.
+    ///
+    /// Of its keys each server tells alone: channels that begin with
+    /// `__keyspace@`, `__keyevent@` or `__subkey` are subscribed to on every
+    /// primary.
+    public async fn subscribe(_ channels: String[]) throws -> RedisSubscription => try await subscribe(.Channel, channels)
+
+    /// What is published to the channels of the patterns, such as `news.*`. Of
+    /// keys only those tell that begin as `subscribe` says.
+    public async fn psubscribe(_ patterns: String[]) throws -> RedisSubscription => try await subscribe(.Pattern, patterns)
+
+    /// What is published to sharded channels, by `spublish`: sent by the server
+    /// that has the channel's slot, and after that by the one it moved to.
+    public async fn ssubscribe(_ channels: String[]) throws -> RedisSubscription => try await subscribe(.Sharded, channels)
+
+    async fn subscribe(_ kind: SubscriptionKind, _ names: String[]) throws -> RedisSubscription {
+        let subscriber = try await keeper.subscribe(SubscriptionTopic.all(kind, names))
+        return RedisSubscription(subscriber.mailbox) { self.keeper.leave(subscriber) }
+    }
+
+    /// Ends the connections at once. The commands that wait fail, as do those
+    /// that come.
+    public fn close() {
+        keeper.close()
+    }
+}

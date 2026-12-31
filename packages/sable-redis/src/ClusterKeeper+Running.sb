@@ -1,0 +1,262 @@
+module Redis
+
+import Sable.Concurrency
+
+// Running commands on whichever servers have their keys, and again where that
+// turns out to be another.
+extension ClusterKeeper {
+    async fn execute(_ command: RedisCommand, fromReplicas: Bool = false) throws -> RedisValue {
+        if case .Scan = ClusterRoute.of(command) {
+            return try await scan(command)
+        }
+
+        let plan = try ClusterPlan.of(command) { self.state.withLock { $0.map } }
+        if plan.parts.count > 1 {
+            return try plan.merged((try await run(plan.parts, fromReplicas: fromReplicas))[0...]).get()
+        }
+
+        return try await on(plan.parts[0].place, isForReplica: fromReplicas && ClusterRoute.isRead(command), isRepeatable: command.isRepeatable) { (node, isAsking) in
+            try await node.execute(command, isAsking: isAsking)
+        }
+    }
+
+    // Together: those for one server in their order.
+    async fn execute(_ commands: RedisCommand[], fromReplicas: Bool = false) throws -> Outcome<RedisValue, any Error>[] {
+        var plans: ClusterPlan[] = []
+        var parts: ClusterPart[] = []
+        for command in commands {
+            try CommandUse.checkTogether(command)
+            let plan = try ClusterPlan.of(command) { self.state.withLock { $0.map } }
+            plans.append(plan)
+            parts.append(contentsOf: plan.parts)
+        }
+
+        let outcomes = try await run(parts, fromReplicas: fromReplicas)
+        var at = 0
+        var all: Outcome<RedisValue, any Error>[] = []
+        for plan in plans {
+            all.append(plan.merged(outcomes[at..<at + plan.parts.count]))
+            at += plan.parts.count
+        }
+
+        return all
+    }
+
+    async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        return try await on(try ClusterPlan.slot(of: commands)) { (node, isAsking) in
+            // One that was not taken for its key's slot had the others fail
+            // too, so that none was run.
+            try TransactionPiece.outcomes(try await node.keeper.executePiece(commands, on: node.keeper.queue, isAsking: isAsking), of: commands)
+        }
+    }
+
+    async fn watch<T>(_ keys: String[], attempts: Int, _ body: async (RedisWatch) throws -> T) throws -> T {
+        let runs = Atomic(0)
+        let place = try ClusterPlan.slot(of: keys.map { RedisCommand("GET", $0) })
+        let outcome = try await on(place) { (node, isAsking) -> Outcome<T, any Error> in
+            // Each command on the way there would have to ask, the function's
+            // too: it is waited for.
+            if isAsking {
+                throw RedisError("TRYAGAIN the slot of the watched keys is on its way to another server")
+            }
+
+            do {
+                return .Ok(try await node.keeper.watch(keys, attempts: attempts - runs.load()) { watch in
+                    runs.add(1)
+                    return try await body(watch)
+                })
+            } catch {
+                // Once the function ran it is run again only as often as was
+                // said, and only where its commands were for another server.
+                let isRedirect = (error as? RedisError).flatMap { Redirect.of($0, from: node.address) } != none
+                if runs.load() == 0 || isRedirect && runs.load() < attempts {
+                    throw error
+                }
+
+                return .Err(error)
+            }
+        }
+
+        return try outcome.get()
+    }
+
+    // ---- Trying --------------------------------------------------------------
+
+    // Does it with the server of the place, and again as long as that fails for
+    // where it was, or for want of a server.
+    async fn on<T>(_ place: ClusterPlace, isForReplica mayBeReplica: Bool = false, isRepeatable: Bool = false, _ work: async (ClusterNode, Bool) throws -> T) throws -> T {
+        var patience = ClusterPatience(self)
+        var isForReplica = mayBeReplica
+        var target: ClusterAddress? = none
+        var isAsking = false
+        while true {
+            var asked: ClusterNode? = none
+            do {
+                let node = if let target { try self.node(at: target) } else { try self.node(for: place, isForReplica: isForReplica) }
+                asked = node
+                return try await work(node, isAsking)
+            } catch {
+                var isRedirect = false
+                match judge(error, asked, isRepeatable: isRepeatable) {
+                    case .Final => throw error
+                    case .At(let address, let asks) => {
+                        target = address
+                        isAsking = asks
+                        isRedirect = true
+                    }
+                    case .Later => {
+                        target = none
+                        isAsking = false
+                    }
+                }
+
+                // What a replica does not have its primary has.
+                if isForReplica {
+                    isForReplica = false
+                } else if !(try await patience.goesOn(isRedirect: isRedirect)) {
+                    throw error
+                }
+            }
+        }
+    }
+
+    // Each part's answer or error. Those of one server are sent together.
+    async fn run(_ parts: ClusterPart[], fromReplicas: Bool) throws -> Outcome<RedisValue, any Error>[] {
+        var outcomes: Outcome<RedisValue, any Error>[] = parts.map { _ in .Err(RedisConnectionError.Closed) }
+        var left = parts.indices.map { ClusterErrand { index: $0, part: parts[$0], isForReplica: fromReplicas && ClusterRoute.isRead(parts[$0].command) } }.toArray()
+        var patience = ClusterPatience(self)
+        while !left.isEmpty {
+            var nodes: ClusterNode[] = []
+            var groups: ClusterErrand[][] = []
+            var again: ClusterErrand[] = []
+            var isAtOnce = true
+            for errand in left {
+                do {
+                    let node = if let target = errand.target { try self.node(at: target) } else { try self.node(for: errand.part.place, isForReplica: errand.isForReplica) }
+                    if let i = nodes.firstIndex(where: { $0 === node }) {
+                        groups[i].append(errand)
+                    } else {
+                        nodes.append(node)
+                        groups.append([errand])
+                    }
+                } catch {
+                    outcomes[errand.index] = .Err(error)
+                    if case .Later = judge(error, none, isRepeatable: true) {
+                        again.append(errand)
+                        isAtOnce = false
+                    }
+                }
+            }
+
+            let answers = await ask(nodes, groups)
+            try Task.checkCancellation()
+            for i in 0..<groups.count {
+                for j in 0..<groups[i].count {
+                    var errand = groups[i][j]
+                    outcomes[errand.index] = answers[i][j]
+                    guard let error = answers[i][j].error else {
+                        continue
+                    }
+
+                    match judge(error, nodes[i], isRepeatable: errand.part.command.isRepeatable) {
+                        case .Final => continue
+                        case .At(let address, let asks) => {
+                            errand.target = address
+                            errand.isAsking = asks
+                        }
+                        case .Later => {
+                            errand.target = none
+                            errand.isAsking = false
+                            isAtOnce = isAtOnce && errand.isForReplica
+                        }
+                    }
+
+                    errand.isForReplica = false
+                    again.append(errand)
+                }
+            }
+
+            left = again.sorted { $0.index < $1.index }
+            if !left.isEmpty && !(try await patience.goesOn(isRedirect: isAtOnce)) {
+                break
+            }
+        }
+
+        return outcomes
+    }
+
+    // The answers of all, at once.
+    async fn ask(_ nodes: ClusterNode[], _ groups: ClusterErrand[][]) -> Outcome<RedisValue, any Error>[][] {
+        if nodes.count == 1 {
+            return [await nodes[0].execute(groups[0])]
+        }
+
+        return await withTaskGroup(of: (Int, Outcome<RedisValue, any Error>[]).self) { group in
+            for i in 0..<nodes.count {
+                let node = nodes[i]
+                let errands = groups[i]
+                group.spawn { (i, await node.execute(errands)) }
+            }
+
+            var all: Outcome<RedisValue, any Error>[][] = nodes.map { _ in [] }
+            for await (i, outcomes) in group {
+                all[i] = outcomes
+            }
+
+            return all
+        }
+    }
+
+    // What an error of the server, or of the way to it, means for the command.
+    // The map is read again where it may be the map that is wrong.
+    fn judge(_ error: any Error, _ node: ClusterNode?, isRepeatable: Bool) -> ClusterVerdict {
+        if let error = error as? RedisError, let redirect = Redirect.of(error, from: node?.address ?? seeds[0]) {
+            match redirect {
+                case .Ask(let to) => {
+                    guard let to else {
+                        return .Later
+                    }
+
+                    return .At(to, isAsking: true)
+                }
+                case .Later => {
+                    want()
+                    return .Later
+                }
+                case .Moved(let slot, let to) => {
+                    want()
+                    guard let to else {
+                        return .Later
+                    }
+
+                    if slot >= 0 {
+                        state.withLock { $0.map.move(slot, to: to) }
+                    }
+
+                    return .At(to, isAsking: false)
+                }
+            }
+        }
+
+        guard let error = error as? RedisConnectionError else {
+            return .Final
+        }
+
+        let isLater = match error {
+            case .NotConnected(_)  => true
+            case .CannotConnect(_) => true
+            case .TimedOut(_)      => true
+            case .Lost(_)          => isRepeatable
+
+            // By the map, as the server is no more in it.
+            case .Closed => !state.withLock { $0.isClosed }
+            default      => false
+        }
+
+        if isLater {
+            want()
+        }
+
+        return isLater ? .Later : .Final
+    }
+}

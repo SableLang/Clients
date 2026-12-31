@@ -2,7 +2,6 @@ module Redis
 
 import Sable.Concurrency
 import Sable.Time
-import Wire
 
 /// A connection to Redis or Valkey that a whole program shares: use it from any
 /// number of tasks at once.
@@ -48,14 +47,7 @@ public final class RedisConnection: RedisCommands {
     /// cannot be made.
     public static async fn connect(_ settings: RedisSettings) throws -> RedisConnection {
         let endpoint = settings.endpoint
-        return try await connect(settings, clock: MonotonicClock()) {
-            do {
-                let socket = try await WireSocket.connect(to: endpoint)
-                return RedisSocket(socket) { socket.close() }
-            } catch {
-                throw RedisConnectionError.CannotConnect(error)
-            }
-        }
+        return try await connect(settings, clock: MonotonicClock()) { try await RedisSocket.connect(to: endpoint) }
     }
 
     /// One over the streams 'open' gives, each time a connection is made, and
@@ -127,21 +119,10 @@ public final class RedisConnection: RedisCommands {
     public async fn ssubscribe(_ channels: String[]) throws -> RedisSubscription => try await subscribe(.Sharded, channels)
 
     async fn subscribe(_ kind: SubscriptionKind, _ names: String[]) throws -> RedisSubscription {
-        precondition(!names.isEmpty, "a subscription has a channel")
-        var topics: SubscriptionTopic[] = []
-        for name in names {
-            let topic = SubscriptionTopic { kind: kind, name: name }
-            if !topics.contains(topic) {
-                topics.append(topic)
-            }
-        }
-
-        do {
-            return RedisSubscription(self, try await keeper.subscribe(topics))
-        } catch let error as RedisError {
-            _ = try Self.outcome(.Error(error), of: topics[0].subscribe).get()
-            throw error
-        }
+        let topics = SubscriptionTopic.all(kind, names)
+        let mailbox = SubscriptionMailbox(topics, keeper.settings)
+        try await keeper.subscribe(mailbox)
+        return RedisSubscription(mailbox) { self.keeper.hub.remove(mailbox) }
     }
 
     static fn outcome(_ value: RedisValue, of command: RedisCommand) -> Outcome<RedisValue, any Error> {

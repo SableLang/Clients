@@ -67,6 +67,10 @@ final class RedisLink {
             others.append(RedisCommand("SELECT", "\(settings.database)"))
         }
 
+        if settings.isReplica {
+            others.append(RedisCommand("READONLY"))
+        }
+
         let (refusal, error) = try await ask(connection, hello, others, replies)
         if let refusal {
             // Before Redis 6 there is no HELLO: the server is asked again in

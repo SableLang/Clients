@@ -1,0 +1,35 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Time
+
+// Work that is given up once it took too long, by the connection's clock: which
+// 'withTimeout' does not wait by.
+struct TimeLimit {
+    // What it gives, or none where it was late.
+    static async fn run<T: Sendable>(_ limit: Duration, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ work: @escaping @Sendable async () throws -> T) throws -> T? {
+        let isLate = Atomic(false)
+        let working = Task.spawn { () -> Outcome<T, any Error> in
+            do {
+                return .Ok(try await work())
+            } catch {
+                return .Err(error)
+            }
+        }
+
+        let timer = Task.spawn {
+            if (try? await sleep(limit)) != none {
+                isLate.store(true)
+                working.cancel()
+            }
+        }
+
+        let outcome = await withTaskCancellationHandler(operation: { await working.value }, onCancel: { working.cancel() })
+        timer.cancel()
+        if !outcome.isSuccess && isLate.load() {
+            return none
+        }
+
+        return try outcome.get()
+    }
+}

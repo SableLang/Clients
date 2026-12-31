@@ -1,0 +1,35 @@
+module Redis
+
+import Sable.Text
+
+// Where a scan of a cluster is, as a text: "0" before the beginning and after
+// the end, as a server's own is, and otherwise
+// `<cursor>@<host>:<port>/<its slots>/<slots gone through>`.
+struct ClusterCursor {
+    // The server's own.
+    var cursor: String
+
+    // The server it is of; none before one was chosen.
+    var server: ClusterAddress?
+
+    // The slots it had when it was begun with, and those that were gone through
+    // before, as a `SlotSet` writes them: read only as they are needed.
+    var owned: String
+    var covered: String
+
+    static fn parse(_ text: String) -> ClusterCursor? {
+        if text == "0" {
+            return ClusterCursor { cursor: text, server: none, owned: "", covered: "" }
+        }
+
+        let parts = text.split("/")
+        let ends = parts[0].split("@", maxSplits: 1)
+        guard parts.count == 3, ends.count == 2, let server = ClusterAddress.parse(ends[1].toString(), by: ClusterAddress { host: "", port: 0 }) else {
+            return none
+        }
+
+        return ClusterCursor { cursor: ends[0].toString(), server: server, owned: parts[1].toString(), covered: parts[2].toString() }
+    }
+
+    fn description() -> String => "\(cursor)@\(server?.description() ?? "")/\(owned)/\(covered)"
+}

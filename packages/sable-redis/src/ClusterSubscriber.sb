@@ -1,0 +1,60 @@
+module Redis
+
+import Sable.Concurrency
+
+// A subscription of a cluster: its mailbox, and what brings it the messages.
+@immutable
+final class ClusterSubscriber {
+    let id: Int
+    let mailbox: SubscriptionMailbox
+    let groups: ClusterTopics[]
+    let state: Mutex<SubscriberState> = Mutex(SubscriberState())
+
+    static let lastId: Atomic<Int> = Atomic(0)
+
+    init(_ topics: SubscriptionTopic[], _ settings: RedisSettings) {
+        id = Self.lastId.add(1)
+        mailbox = SubscriptionMailbox(topics, settings)
+        groups = ClusterTopics.groups(topics)
+    }
+
+    var feeds: ClusterFeed[] => state.withLock { $0.feeds }
+
+    // Whether it is still wanted.
+    fn add(_ feed: ClusterFeed) -> Bool {
+        return state.withLock { (state: inout SubscriberState) in
+            if !state.isOver {
+                state.feeds.append(feed)
+            }
+
+            return !state.isOver
+        }
+    }
+
+    fn drop(_ feed: ClusterFeed) {
+        state.withLock { (state: inout SubscriberState) in
+            state.feeds = state.feeds.filter { $0 !== feed }
+        }
+
+        feed.node.keeper.hub.remove(feed)
+    }
+
+    // The subscriber wants no more.
+    fn end() {
+        let feeds = state.withLock { (state: inout SubscriberState) in
+            let feeds = state.feeds
+            state.isOver = true
+            state.feeds = []
+            return feeds
+        }
+
+        for feed in feeds {
+            feed.node.keeper.hub.remove(feed)
+        }
+    }
+}
+
+private struct SubscriberState {
+    var feeds: ClusterFeed[] = []
+    var isOver: Bool = false
+}

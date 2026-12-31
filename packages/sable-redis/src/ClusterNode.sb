@@ -1,0 +1,41 @@
+module Redis
+
+// A server of a cluster, and the connection to it.
+@immutable
+final class ClusterNode {
+    let address: ClusterAddress
+    let keeper: ConnectionKeeper
+
+    init(_ address: ClusterAddress, _ keeper: ConnectionKeeper) {
+        self.address = address
+        self.keeper = keeper
+    }
+
+    // 'isAsking' for a key whose slot is on its way here.
+    async fn execute(_ command: RedisCommand, isAsking: Bool) throws -> RedisValue {
+        return isAsking ? try await keeper.executeAsking(command) : try await keeper.execute(command, on: keeper.queue)
+    }
+
+    // The answer to each, or its error.
+    async fn execute(_ errands: ClusterErrand[]) -> Outcome<RedisValue, any Error>[] {
+        if errands.allSatisfy({ !$0.isAsking }) {
+            do {
+                return try await keeper.execute(errands.map { $0.part.command }, on: keeper.queue)
+            } catch {
+                return errands.map { _ in .Err(error) }
+            }
+        }
+
+        // One after another, as each of the others is asked for by itself.
+        var all: Outcome<RedisValue, any Error>[] = []
+        for errand in errands {
+            do {
+                all.append(.Ok(try await execute(errand.part.command, isAsking: errand.isAsking)))
+            } catch {
+                all.append(.Err(error))
+            }
+        }
+
+        return all
+    }
+}

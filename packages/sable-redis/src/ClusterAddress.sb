@@ -1,0 +1,44 @@
+module Redis
+
+import Sable.Text
+import Wire
+
+// Where a server of a cluster is, as the others call it.
+@derive(Equatable, Hashable)
+struct ClusterAddress: Sendable {
+    let host: String
+    let port: Int
+
+    static fn of(_ endpoint: WireEndpoint) -> ClusterAddress {
+        return match endpoint {
+            case .Tcp(let host, let port) => ClusterAddress { host: host, port: port }
+            case .Unix(let path)          => ClusterAddress { host: path, port: 0 }
+            default                       => ClusterAddress { host: endpoint.description(), port: 0 }
+        }
+    }
+
+    // One a server named, or none where it does not know it, or it is none a
+    // server can have. Without a host it is that of the one who said it.
+    static fn named(_ name: String?, _ port: Int, by other: ClusterAddress) -> ClusterAddress? {
+        let host = name ?? ""
+
+        // What a server says is not to lead to a file of this machine.
+        if host == "?" || host.hasPrefix("/") || !(1...65535).contains(port) {
+            return none
+        }
+
+        return ClusterAddress { host: host.isEmpty ? other.host : host, port: port }
+    }
+
+    // `host:port`, where an IPv6 address has no brackets.
+    static fn parse(_ text: String, by other: ClusterAddress) -> ClusterAddress? {
+        let parts = text.split(":")
+        guard parts.count >= 2, let port = try? Int.parse(parts[parts.count - 1].toString()) else {
+            return none
+        }
+
+        return named(text.dropLast(parts[parts.count - 1].count + 1).toString(), port, by: other)
+    }
+
+    fn description() -> String => "\(host):\(port)"
+}

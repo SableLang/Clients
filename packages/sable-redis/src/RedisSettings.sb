@@ -80,6 +80,10 @@ public struct RedisSettings: Sendable, Debug {
     /// How much of an answer is taken.
     public var limits: RespLimits = RespLimits()
 
+    // Whether the server is a cluster's replica, which is to answer what only
+    // reads, and not to name its primary.
+    var isReplica: Bool = false
+
     public init(host: String, port: Int = 6379) {
         self.host = host
         self.port = port
@@ -96,6 +100,22 @@ public struct RedisSettings: Sendable, Debug {
 
     /// As `description()`: what prints or logs the settings has no password.
     public fn debugDescription() -> String => description()
+
+    // How long to wait before another try: twice as long each time, and a quarter
+    // of it either way.
+    fn pause(after tries: Int, _ random: F64 = .random(in: 0...1)) -> Duration {
+        var delay = reconnectDelay
+        for _ in 0..<tries {
+            if delay >= maximumReconnectDelay {
+                break
+            }
+
+            delay = delay * 2
+        }
+
+        delay = delay < maximumReconnectDelay ? delay : maximumReconnectDelay
+        return delay * (750 + Int(random * 500)) / 1000
+    }
 
     /// The settings of a string or an address. The error quotes nothing of the
     /// text that could be of a password.

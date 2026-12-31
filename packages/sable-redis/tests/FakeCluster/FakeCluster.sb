@@ -1,0 +1,6 @@
+module FakeCluster
+
+// A cluster in memory, for the tests of `RedisCluster`: servers that say who
+// has which slot, name the one that has a key they do not have, and keep a list
+// of what they were asked. A test has them say anything else, lose their
+// connections, and hand their slots over.

@@ -1,0 +1,95 @@
+module Redis
+
+// Which server has which slot, as one of them said last.
+struct SlotMap: Sendable {
+    var shards: ClusterShard[] = []
+
+    // For each slot the number of its shard, or -1 where none has it.
+    var owners: Int[] = Int[](repeating: -1, count: HashSlot.count)
+
+    var isEmpty: Bool => shards.isEmpty
+
+    fn shard(of slot: Int) -> ClusterShard? => owners[slot] < 0 ? none : shards[owners[slot]]
+
+    // The answer to CLUSTER SLOTS: for each range of slots its ends, its
+    // primary and the replicas, each with its host, port and name.
+    static fn read(_ value: RedisValue, from address: ClusterAddress) throws(RedisAnswerError) -> SlotMap {
+        var map = SlotMap()
+        var numbers: [ClusterAddress: Int] = [:]
+        for range in value.elements ?? [] {
+            let parts = range.elements ?? []
+            guard parts.count >= 3, let first = parts[0].integer, let last = parts[1].integer, first >= 0, first <= last, last < HashSlot.count else {
+                throw RedisAnswerError(command: "CLUSTER")
+            }
+
+            // One it does not know the address of is as one that is not there.
+            guard let primary = server(parts[2], address) else {
+                continue
+            }
+
+            // A server may have several ranges, and has the same replicas for
+            // each.
+            var number = numbers[primary]
+            if number == none {
+                var shard = ClusterShard { primary: primary }
+                for part in parts[3...] {
+                    if let replica = server(part, address), replica != primary {
+                        shard.replicas.append(replica)
+                    }
+                }
+
+                number = map.shards.count
+                numbers[primary] = number
+                map.shards.append(shard)
+            }
+
+            for slot in first...last {
+                map.owners[slot] = number!
+            }
+        }
+
+        return map
+    }
+
+    static fn server(_ value: RedisValue, _ address: ClusterAddress) -> ClusterAddress? {
+        guard let parts = value.elements, parts.count >= 2, let port = parts[1].integer else {
+            return none
+        }
+
+        return .named(parts[0].text, port, by: address)
+    }
+
+    // One slot is elsewhere by now; the rest is asked for again.
+    mutating fn move(_ slot: Int, to address: ClusterAddress) {
+        for i in 0..<shards.count {
+            if shards[i].primary == address {
+                owners[slot] = i
+                return
+            }
+        }
+
+        owners[slot] = shards.count
+        shards.append(ClusterShard { primary: address })
+    }
+
+    // A slot of each shard that has any: by it the shard is found also once
+    // another server is its primary.
+    var slotOfEach: Int[] {
+        get {
+            var found = Bool[](repeating: false, count: shards.count)
+            var all: Int[] = []
+            for slot in 0..<HashSlot.count {
+                if owners[slot] >= 0 && !found[owners[slot]] {
+                    found[owners[slot]] = true
+                    all.append(slot)
+                }
+            }
+
+            return all
+        }
+    }
+
+    fn slots(of address: ClusterAddress) -> SlotSet {
+        return SlotSet { has: owners.map { $0 >= 0 && self.shards[$0].primary == address } }
+    }
+}

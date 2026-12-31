@@ -37,7 +37,14 @@ module Redis
 // (`SubscriptionFrame`) from answers. Client-side caching, whose frames are
 // pushes too, is not here yet.
 //
-// Planned in #44, #45 and #47: clusters, Sentinel and benchmarks. The
+// Clusters are here (#44). A `RedisCluster` has a `ClusterKeeper`, which has a
+// `ConnectionKeeper` for each server and a `SlotMap` that says which has what;
+// `ClusterRoute` says where a command's keys are, `ClusterPlan` makes of one what
+// each server is to do, and `Redirect` is what a server says in place of an
+// answer. It was written from the cluster specification
+// (https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec).
+//
+// Planned in #45 and #47: Sentinel and benchmarks. The
 // DistributedCache for Sable.Caching (#46) does not belong
 // here: it is a package of its own, so that this one does not need
 // Sable.Caching. StackExchange.Redis is the .NET counterpart.

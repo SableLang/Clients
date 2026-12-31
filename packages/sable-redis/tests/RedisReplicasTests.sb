@@ -1,0 +1,50 @@
+module RedisReplicasTests
+
+import FakeCluster
+import Redis
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+
+@test
+async fn replicasAnswerWhatReads() throws {
+    let servers = FakeServers(2)
+    servers.addReplica("r1:1", of: "s0:1")
+    servers.addReplica("r2:1", of: "s0:1")
+    let redis = try await servers.connect()
+    let reader = redis.replicas
+
+    // "b" is of the first server, "a" of the one that has no replica.
+    let both = [(try await reader.get("b")) ?? "", (try await reader.get("b")) ?? ""].sorted()
+    expect(both == ["r1:1", "r2:1"])
+    expect((try await reader.get("a")) == "s1:1" && (try await redis.get("b")) == "s0:1")
+    let values = try await reader.mget(["a", "b"])
+    expect(values[0] == "s1:1 a" && values[1]!.hasPrefix("r"))
+
+    // What writes, and transactions.
+    servers.takeLog()
+    _ = try await reader.set("b", 1)
+    let transaction = reader.transaction()
+    let value = transaction.get("b")
+    try await transaction.send()
+    expect((try value.get()) == "s0:1")
+    expect(servers.takeLog() == ["s0:1 SET b 1", "s0:1 GET b"])
+}
+
+@test
+async fn thePrimaryAnswersForAReplicaThatCannot() throws {
+    let servers = FakeServers(2) { (server, words) in server == "r2:1" && words[0] == "GET" ? "-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n" : none }
+    servers.addReplica("r1:1", of: "s0:1")
+    servers.addReplica("r2:1", of: "s1:1")
+    servers.stop("r1:1")
+    let clock = TestClock()
+    let redis = try await servers.connect(clock: clock)
+    let waiting = Task.spawn { try? await redis.replicas.get("b") }
+    await clock.advance(by: .milliseconds(100))
+    expect(await waiting.value == "s0:1")
+    expect((try await redis.replicas.get("a")) == "s1:1")
+    let batch = redis.replicas.batch()
+    let values = [batch.get("b"), batch.get("a")]
+    try await batch.send()
+    expect((try values.map { try $0.get() }) == ["s0:1", "s1:1"])
+}

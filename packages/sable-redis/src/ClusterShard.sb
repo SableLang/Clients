@@ -1,0 +1,8 @@
+module Redis
+
+// A part of a cluster: the server that has the keys, and those that have copies
+// of them.
+struct ClusterShard: Sendable {
+    let primary: ClusterAddress
+    var replicas: ClusterAddress[] = []
+}

@@ -1,0 +1,36 @@
+module Redis
+
+/// A cluster whose replicas answer what only reads: `RedisCluster.replicas`
+/// gives it. That takes work off the primaries, and what is read may be a
+/// little old: a replica has a change shortly after its primary, and one that
+/// lost it, long after.
+///
+/// The replicas of a key are asked in turn. Its primary answers where there is
+/// none or none is connected to in time, and runs whatever may write, transactions, and scans of a key, whose
+/// cursor is one server's.
+///
+/// ```sable
+/// fn title(_ redis: RedisCluster, _ page: String) async throws -> String? {
+///     return try await redis.replicas.hget("page:\(page)", "title")
+/// }
+/// ```
+@immutable
+public final class RedisReplicas: RedisCommands {
+    let cluster: RedisCluster
+
+    init(_ cluster: RedisCluster) {
+        self.cluster = cluster
+    }
+
+    public async fn execute(_ command: RedisCommand) throws -> RedisValue {
+        return try await cluster.keeper.execute(command, fromReplicas: true)
+    }
+
+    public async fn execute(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        return try await cluster.keeper.execute(commands, fromReplicas: true)
+    }
+
+    public async fn executeTransaction(_ commands: RedisCommand[]) throws -> Outcome<RedisValue, any Error>[] {
+        return try await cluster.keeper.executeTransaction(commands)
+    }
+}

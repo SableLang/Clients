@@ -1,0 +1,56 @@
+module Redis
+
+import Sable.Concurrency
+
+// Brings a subscriber what one server sends of some of its topics.
+@immutable
+final class ClusterFeed: SubscriptionSink {
+    let topics: SubscriptionTopic[]
+
+    // Which of the subscriber's groups of topics it is for.
+    let group: Int
+    let node: ClusterNode
+    let mailbox: SubscriptionMailbox
+
+    // Told as it ends.
+    let whenEnded: @Sendable () -> ()
+    let state: Mutex<FeedState> = Mutex(FeedState())
+
+    init(_ topics: SubscriptionTopic[], group: Int, _ node: ClusterNode, _ mailbox: SubscriptionMailbox, whenEnded: @escaping @Sendable () -> ()) {
+        self.topics = topics
+        self.group = group
+        self.node = node
+        self.mailbox = mailbox
+        self.whenEnded = whenEnded
+    }
+
+    var isEnded: Bool => state.withLock { $0.isEnded }
+
+    // What the server ended it with.
+    var failure: (any Error)? => state.withLock { $0.failure }
+
+    fn put(_ message: RedisMessage) {
+        mailbox.put(message)
+    }
+
+    fn miss() {
+        mailbox.miss()
+    }
+
+    // Another may follow it: the subscriber is not told.
+    fn end(_ failure: (any Error)?) {
+        state.withLock { (state: inout FeedState) in
+            state.isEnded = true
+            state.failure = failure
+        }
+
+        whenEnded()
+    }
+
+    fn abandon() { }
+}
+
+private struct FeedState {
+    var isEnded: Bool = false
+    var failure: (any Error)? = none
+}

@@ -1,0 +1,28 @@
+module RedisClusterSettingsTests
+
+import Redis
+import Sable.Testing
+
+@test(arguments: [
+    ("a:7000", "a:7000/0"),
+    ("a:7000,b,[::1]:7002,password=x,user=me", "me@a:7000/0 and 2 more"),
+    ("a, b:1 , name=shop", "a:6379/0 and 1 more"),
+    ("rediss://me:x@a:7000", "me@a:7000/0"),
+])
+fn whatIsParsed(_ text: String, _ description: String) throws {
+    let settings = try RedisClusterSettings.parse(text)
+    expect(settings.description() == description && "\(settings.debugDescription())" == description)
+}
+
+@test
+fn theOtherServersAndTheRest() throws {
+    let settings = try RedisClusterSettings.parse("a:7000,b,[::1]:7002,password=x,user=me")
+    expect(settings.otherServers == [.Tcp(host: "b", port: 6379), .Tcp(host: "::1", port: 7002)])
+    expect(settings.server.password == "x")
+}
+
+@test(arguments: ["", "a:99999", "a,b:x", "password=x", "a,b,password=x,c"])
+fn whatIsNot(_ text: String) {
+    let error = expectThrows(RedisConnectionError.self) { _ = try RedisClusterSettings.parse(text) }
+    expect(error != none)
+}

@@ -47,6 +47,15 @@ async fn aServerLetGoOfIsGone() throws {
     expect(try await isGone(name))
 }
 
+/// Also one whose preparation does not end.
+@test
+async fn aServerLetGoOfBeforeItIsPreparedIsGone() throws {
+    var image = redis
+    image.preparation = "sleep 1000"
+    let name = (try await TestServer.start(image) { _ in true }).name
+    expect(try await isGone(name))
+}
+
 /// Cancelled while it waits for the server, which never seems ready.
 @test
 async fn aCancelledStartLeavesNoServer() throws {
@@ -130,7 +139,8 @@ async fn aServerBesideAnotherReachesIt() throws {
     var follower = TestServerImage("redis:8.12", port: 6380)
     follower.arguments = ["sh", "-c", "redis-cli -p 6379 SET greeting hello; exec redis-server --port 6380"]
     let other = try await TestServer.start(follower, beside: server) { try await answersPing($0) }
-    expect(other.address != server.address)
+    expect(other.address != server.address && (try await server.address(ofPort: 6380)) == other.address)
+    expect((await expectThrows(TestServerError.self) { _ = try await server.address(ofPort: 6381) }) != none)
     let connection = try await TcpStream.connect(server.address)
     try await connection.write("GET greeting\r\n".utf8Bytes())
     expect(try await connection.read(upTo: 11) == "$5\r\nhello\r\n".utf8Bytes())

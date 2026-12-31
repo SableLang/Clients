@@ -15,8 +15,9 @@ public struct TestServerImage: Sendable {
     /// The port it listens on inside the container.
     public let port: Int
 
-    /// Ports of servers started beside it (`TestServer.start(_:beside:)`),
-    /// which listen in its network.
+    /// More ports it listens on, or servers started beside it do
+    /// (`TestServer.start(_:beside:)`), which are in its network.
+    /// `TestServer.address(ofPort:)` says where one is reached.
     public var otherPorts: Int[] = []
 
     /// Its environment variables.

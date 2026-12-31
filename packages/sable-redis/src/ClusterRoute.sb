@@ -1,0 +1,334 @@
+module Redis
+
+import Sable.Text
+
+// Which servers of a cluster a command is for, told by its name: where its
+// first key is, or that it has none.
+//
+// The first is enough. Where the others are in another slot, the server says
+// so; and one that is asked for a key it does not have says who has it, so that
+// a command not known here finds its way too.
+//
+// The lists are what a server says of its commands (COMMAND, Redis 8.12), which
+// ClusterRouteTests compares them with.
+union ClusterRoute: Sendable {
+    // The key is the argument of this number.
+    Key(at: Int)
+
+    // The argument of this number says how many keys follow it.
+    Counted(at: Int)
+
+    // Keys follow the word STREAMS.
+    Streams
+
+    // Each argument is a key, and the command does the same as several, each
+    // with some of them.
+    Split(ClusterMerge)
+
+    // It is the same whichever has it.
+    Any
+
+    // It is about all the data, or for whichever server a script is run on.
+    Every(ClusterMerge)
+
+    // SCAN, whose cursor is one server's.
+    Scan
+
+    // It is about one server, and nothing says which.
+    OneServer
+
+    static fn of(_ command: RedisCommand) -> ClusterRoute {
+        let name = command.name.uppercased()
+        if let route = byName[name] {
+            return route
+        }
+
+        if hasSubcommands[name] == true, let word = command.arguments.first, let text = try? String.fromUtf8(word) {
+            return bySubcommand["\(name) \(text.uppercased())"] ?? .OneServer
+        }
+
+        return command.argumentCount == 0 ? .Any : .Key(at: 0)
+    }
+
+    // The slot of the first key; none where there is no key.
+    fn slot(of command: RedisCommand) -> Int? {
+        match self {
+            case .Key(let place) => {
+                let arguments = command.arguments
+                return place < arguments.count ? HashSlot.of(arguments[place]) : none
+            }
+            case .Counted(let place) => {
+                let arguments = command.arguments
+                return place + 1 < arguments.count && !CommandUse.isWord(arguments[place], "0") ? HashSlot.of(arguments[place + 1]) : none
+            }
+            case .Streams => {
+                let arguments = command.arguments
+                for i in 0..<arguments.count - 1 {
+                    if CommandUse.isWord(arguments[i], "STREAMS") {
+                        return HashSlot.of(arguments[i + 1])
+                    }
+                }
+
+                return none
+            }
+            case .Split(_) => return command.arguments.first.map { HashSlot.of($0) }
+            default        => return none
+        }
+    }
+
+    // Whether a replica can run it: it writes nothing. Scans of a key are not
+    // among them, as a cursor is of use on the server it is from alone.
+    static fn isRead(_ command: RedisCommand) -> Bool {
+        let name = command.name.uppercased()
+        if reads[name] == true {
+            return true
+        }
+
+        return match name {
+            case "OBJECT" => true
+            case "XINFO"  => true
+            case "MEMORY" => true
+            default       => false
+        }
+    }
+
+    static let byName: [String: ClusterRoute] = [
+        "ASKING": .OneServer,
+        "BGREWRITEAOF": .OneServer,
+        "BGSAVE": .OneServer,
+        "BITOP": .Key(at: 1),
+        "BLMPOP": .Counted(at: 1),
+        "BZMPOP": .Counted(at: 1),
+        "DBSIZE": .Every(.Sum),
+        "DEBUG": .OneServer,
+        "DEL": .Split(.Sum),
+        "ECHO": .Any,
+        "EVAL": .Counted(at: 1),
+        "EVALSHA": .Counted(at: 1),
+        "EVALSHA_RO": .Counted(at: 1),
+        "EVAL_RO": .Counted(at: 1),
+        "EXISTS": .Split(.Sum),
+        "FAILOVER": .OneServer,
+        "FCALL": .Counted(at: 1),
+        "FCALL_RO": .Counted(at: 1),
+        "FLUSHALL": .Every(.Same),
+        "FLUSHDB": .Every(.Same),
+        "INFO": .OneServer,
+        "KEYS": .Every(.Joined),
+        "LASTSAVE": .OneServer,
+        "LMPOP": .Counted(at: 0),
+        "LOLWUT": .Any,
+        "MGET": .Split(.Values),
+        "MIGRATE": .OneServer,
+        "MSETEX": .Counted(at: 0),
+        "PFDEBUG": .Key(at: 1),
+        "PFSELFTEST": .Any,
+        "PING": .Any,
+
+        // Any server would do; by the channel it is always the same one, so that
+        // messages do not overtake each other.
+        "PUBLISH": .Key(at: 0),
+        "RANDOMKEY": .Every(.AnyOne),
+        "READONLY": .OneServer,
+        "READWRITE": .OneServer,
+        "REPLCONF": .OneServer,
+        "REPLICAOF": .OneServer,
+        "ROLE": .OneServer,
+        "SAVE": .OneServer,
+        "SCAN": .Scan,
+        "SDIFFCARD": .Counted(at: 0),
+        "SHUTDOWN": .OneServer,
+        "SINTERCARD": .Counted(at: 0),
+        "SLAVEOF": .OneServer,
+        "SUNIONCARD": .Counted(at: 0),
+        "SWAPDB": .OneServer,
+        "TIME": .Any,
+        "TOUCH": .Split(.Sum),
+        "TRIMSLOTS": .OneServer,
+        "UNLINK": .Split(.Sum),
+        "XREAD": .Streams,
+        "XREADGROUP": .Streams,
+        "ZDIFF": .Counted(at: 0),
+        "ZINTER": .Counted(at: 0),
+        "ZINTERCARD": .Counted(at: 0),
+        "ZMPOP": .Counted(at: 0),
+        "ZUNION": .Counted(at: 0),
+    ]
+
+    // Those of these that are not in 'bySubcommand' are about one server.
+    static let hasSubcommands: [String: Bool] = [
+        "ACL": true,
+        "BACKUP": true,
+        "BLESS": true,
+        "CLIENT": true,
+        "CLUSTER": true,
+        "COMMAND": true,
+        "CONFIG": true,
+        "FUNCTION": true,
+        "HIMPORT": true,
+        "HOTKEYS": true,
+        "LATENCY": true,
+        "MEMORY": true,
+        "MODULE": true,
+        "OBJECT": true,
+        "PUBSUB": true,
+        "SCRIPT": true,
+        "SLOWLOG": true,
+        "XGROUP": true,
+        "XINFO": true,
+    ]
+
+    static let bySubcommand: [String: ClusterRoute] = [
+        "BLESS CLEAR": .Key(at: 1),
+        "BLESS GET": .Key(at: 1),
+        "BLESS SET": .Key(at: 1),
+        "CLUSTER INFO": .Any,
+        "CLUSTER KEYSLOT": .Any,
+        "CLUSTER NODES": .Any,
+        "CLUSTER SHARDS": .Any,
+        "CLUSTER SLOTS": .Any,
+        "COMMAND COUNT": .Any,
+        "COMMAND DOCS": .Any,
+        "COMMAND GETKEYS": .Any,
+        "COMMAND GETKEYSANDFLAGS": .Any,
+        "COMMAND INFO": .Any,
+        "COMMAND LIST": .Any,
+        "FUNCTION DELETE": .Every(.Same),
+        "FUNCTION DUMP": .Any,
+        "FUNCTION FLUSH": .Every(.Same),
+        "FUNCTION LIST": .Any,
+        "FUNCTION LOAD": .Every(.Same),
+        "FUNCTION RESTORE": .Every(.Same),
+        "HIMPORT SET": .Key(at: 1),
+        "MEMORY USAGE": .Key(at: 1),
+        "OBJECT ENCODING": .Key(at: 1),
+        "OBJECT FREQ": .Key(at: 1),
+        "OBJECT IDLETIME": .Key(at: 1),
+        "OBJECT REFCOUNT": .Key(at: 1),
+        "PUBSUB CHANNELS": .Every(.Distinct),
+        "PUBSUB NUMPAT": .Every(.Sum),
+        "PUBSUB NUMSUB": .Every(.SumOfEach),
+        "PUBSUB SHARDCHANNELS": .Every(.Distinct),
+        "PUBSUB SHARDNUMSUB": .Every(.SumOfEach),
+        "SCRIPT EXISTS": .Every(.And),
+        "SCRIPT FLUSH": .Every(.Same),
+        "SCRIPT LOAD": .Every(.Same),
+        "XGROUP CREATE": .Key(at: 1),
+        "XGROUP CREATECONSUMER": .Key(at: 1),
+        "XGROUP DELCONSUMER": .Key(at: 1),
+        "XGROUP DESTROY": .Key(at: 1),
+        "XGROUP SETID": .Key(at: 1),
+        "XINFO CONSUMERS": .Key(at: 1),
+        "XINFO GROUPS": .Key(at: 1),
+        "XINFO STREAM": .Key(at: 1),
+    ]
+
+    static let reads: [String: Bool] = [
+        "ARCOUNT": true,
+        "ARGET": true,
+        "ARGETRANGE": true,
+        "ARGREP": true,
+        "ARINFO": true,
+        "ARLASTITEMS": true,
+        "ARLEN": true,
+        "ARMGET": true,
+        "ARNEXT": true,
+        "AROP": true,
+        "BITCOUNT": true,
+        "BITFIELD_RO": true,
+        "BITPOS": true,
+        "BITRANGEINTARRAY": true,
+        "DIGEST": true,
+        "DUMP": true,
+        "EVALSHA_RO": true,
+        "EVAL_RO": true,
+        "EXISTS": true,
+        "EXPIRETIME": true,
+        "FCALL_RO": true,
+        "GEODIST": true,
+        "GEOHASH": true,
+        "GEOPOS": true,
+        "GEORADIUSBYMEMBER_RO": true,
+        "GEORADIUS_RO": true,
+        "GEOSEARCH": true,
+        "GET": true,
+        "GETBIT": true,
+        "GETRANGE": true,
+        "HEXISTS": true,
+        "HEXPIRETIME": true,
+        "HGET": true,
+        "HGETALL": true,
+        "HKEYS": true,
+        "HLEN": true,
+        "HMGET": true,
+        "HPEXPIRETIME": true,
+        "HPTTL": true,
+        "HRANDFIELD": true,
+        "HSTRLEN": true,
+        "HTTL": true,
+        "HVALS": true,
+        "LCS": true,
+        "LINDEX": true,
+        "LLEN": true,
+        "LPOS": true,
+        "LRANGE": true,
+        "MGET": true,
+        "PEXPIRETIME": true,
+        "PFCOUNT": true,
+        "PTTL": true,
+        "SCARD": true,
+        "SDIFF": true,
+        "SDIFFCARD": true,
+        "SEXPIRETIME": true,
+        "SINTER": true,
+        "SINTERCARD": true,
+        "SISMEMBER": true,
+        "SMEMBERS": true,
+        "SMISMEMBER": true,
+        "SORT_RO": true,
+        "SPEXPIRETIME": true,
+        "SPTTL": true,
+        "SRANDMEMBER": true,
+        "STRLEN": true,
+        "STTL": true,
+        "SUBSTR": true,
+        "SUNION": true,
+        "SUNIONCARD": true,
+        "TOUCH": true,
+        "TTL": true,
+        "TYPE": true,
+        "VCARD": true,
+        "VDIM": true,
+        "VEMB": true,
+        "VGETATTR": true,
+        "VINFO": true,
+        "VISMEMBER": true,
+        "VLINKS": true,
+        "VRANDMEMBER": true,
+        "VRANGE": true,
+        "VSIM": true,
+        "XLEN": true,
+        "XPENDING": true,
+        "XRANGE": true,
+        "XREAD": true,
+        "XREVRANGE": true,
+        "ZCARD": true,
+        "ZCOUNT": true,
+        "ZDIFF": true,
+        "ZINTER": true,
+        "ZINTERCARD": true,
+        "ZLEXCOUNT": true,
+        "ZMSCORE": true,
+        "ZRANDMEMBER": true,
+        "ZRANGE": true,
+        "ZRANGEBYLEX": true,
+        "ZRANGEBYSCORE": true,
+        "ZRANK": true,
+        "ZREVRANGE": true,
+        "ZREVRANGEBYLEX": true,
+        "ZREVRANGEBYSCORE": true,
+        "ZREVRANK": true,
+        "ZSCORE": true,
+        "ZUNION": true,
+    ]
+}

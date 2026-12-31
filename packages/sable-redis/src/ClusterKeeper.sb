@@ -1,0 +1,350 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Time
+import Wire
+
+// Holds what is known of a cluster: which server has which slot, and a
+// connection to each that was asked for something. Two tasks see to it: one
+// reads the map again when something says it is out of date, and one has the
+// subscriptions where they belong.
+//
+// Running commands is in ClusterKeeper+Running.sb, scans are in
+// ClusterKeeper+Scanning.sb and subscriptions in ClusterKeeper+Subscribing.sb.
+@immutable
+final class ClusterKeeper {
+    let settings: RedisClusterSettings
+
+    // Those of each server, but for its address.
+    let server: RedisSettings
+    let sleep: @Sendable async (Duration) throws -> ()
+
+    // The time since some instant.
+    let now: @Sendable () -> Duration
+    let open: @Sendable async (WireEndpoint) throws -> RedisSocket
+    let state: Mutex<ClusterState> = Mutex(ClusterState())
+    let subscribers: Mutex<[Int: ClusterSubscriber]> = Mutex([:])
+
+    // Woken as the map is to be read again, and as a subscription may be out of
+    // its place.
+    let mapWork: WaitList = WaitList()
+    let feedWork: WaitList = WaitList()
+
+    // How long a server may take to tell its map before another is asked.
+    static let askLimit: Duration = .seconds(2)
+    static let longestPause: Duration = .seconds(1)
+
+    init(_ settings: RedisClusterSettings, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ now: @escaping @Sendable () -> Duration, _ open: @escaping @Sendable async (WireEndpoint) throws -> RedisSocket) {
+        self.settings = settings
+        self.sleep = sleep
+        self.now = now
+        self.open = open
+        var server = settings.server
+
+        // Said once for all, and not by what each server is called: one that
+        // calls itself 'localhost' is not to be sent a password in the clear.
+        server.tls = server.tls ?? .standard(for: server.endpoint)
+
+        // A command does not wait for one server: there may be another by then.
+        // 'ClusterPatience' has the time it waits.
+        server.outageTimeout = server.reconnectDelay < server.outageTimeout ? server.reconnectDelay : server.outageTimeout
+        self.server = server
+    }
+
+    // Reads the map from the first server that has one.
+    async fn start() throws {
+        var failure: (any Error)? = none
+        for address in seeds {
+            let node = make(address, isReplica: false)
+            do {
+                try await node.keeper.start()
+                state.withLock { $0.primaries[address] = node }
+                try await ask(node)
+                failure = none
+                break
+            } catch {
+                node.keeper.close()
+                state.withLock { $0.primaries[address] = none }
+                try Task.checkCancellation()
+                failure = failure ?? error
+            }
+        }
+
+        if let failure {
+            throw failure
+        }
+
+        var tasks = [Task.detached { await self.tend() }, Task.detached { await self.settle() }]
+        if let interval = settings.refreshInterval {
+            tasks.append(Task.detached {
+                while (try? await self.sleep(interval)) != none {
+                    self.want()
+                }
+            })
+        }
+
+        state.withLock { $0.tasks = tasks }
+    }
+
+    var seeds: ClusterAddress[] {
+        get {
+            var all = [ClusterAddress.of(server.endpoint)]
+            for one in settings.otherServers {
+                all.append(.of(one))
+            }
+
+            return all
+        }
+    }
+
+    // ---- The servers ---------------------------------------------------------
+
+    fn make(_ address: ClusterAddress, isReplica: Bool) -> ClusterNode {
+        var own = server
+        own.host = address.host
+        own.port = address.port
+        own.isReplica = isReplica
+        let endpoint = own.endpoint
+        let open = self.open
+        return ClusterNode(address, ConnectionKeeper(own, sleep, { try await open(endpoint) }, whenDown: {
+            self.want()
+            self.feedWork.wakeAll()
+        }))
+    }
+
+    fn node(at address: ClusterAddress) throws(RedisConnectionError) -> ClusterNode {
+        guard let node = state.withLock({ (state: inout ClusterState) in state.isClosed ? none : self.node(address, isReplica: false, &state) }) else {
+            throw .Closed
+        }
+
+        return node
+    }
+
+    fn node(for place: ClusterPlace, isForReplica: Bool) throws(RedisConnectionError) -> ClusterNode {
+        let (node, isClosed) = state.withLock { (state: inout ClusterState) -> (ClusterNode?, Bool) in
+            if state.isClosed {
+                return (none, true)
+            }
+
+            match place {
+                case .Slot(let slot) => {
+                    guard let shard = state.map.shard(of: slot) else {
+                        return (none, false)
+                    }
+
+                    // The replicas in turn, but for those there is no connection
+                    // to.
+                    if isForReplica {
+                        for _ in 0..<shard.replicas.count {
+                            state.turn += 1
+                            let node = self.node(shard.replicas[state.turn % shard.replicas.count], isReplica: true, &state)
+                            if node.keeper.isUp {
+                                return (node, false)
+                            }
+                        }
+                    }
+
+                    return (self.node(shard.primary, isReplica: false, &state), false)
+                }
+                case .Anywhere => {
+                    let all = state.map.shards.map { self.node($0.primary, isReplica: false, &state) }
+                    let up = all.filter { $0.keeper.isUp }
+                    return (Self.any(of: up.isEmpty ? all : up), false)
+                }
+            }
+        }
+
+        if let node {
+            return node
+        }
+
+        throw isClosed ? .Closed : .NotConnected(why: "no server of the cluster is known to have the slot")
+    }
+
+    static fn any(of nodes: ClusterNode[]) -> ClusterNode? => nodes.isEmpty ? none : nodes[Int.random(in: 0..<nodes.count)]
+
+    // The one there is, or a new one, which begins to connect.
+    fn node(_ address: ClusterAddress, isReplica: Bool, _ state: inout ClusterState) -> ClusterNode {
+        if let node = isReplica ? state.replicas[address] : state.primaries[address] {
+            return node
+        }
+
+        let node = make(address, isReplica: isReplica)
+        node.keeper.begin()
+        if isReplica {
+            state.replicas[address] = node
+        } else {
+            state.primaries[address] = node
+        }
+
+        return node
+    }
+
+    // ---- The map -------------------------------------------------------------
+
+    // Has the map read again soon.
+    fn want() {
+        state.withLock { $0.isWanted = true }
+        mapWork.wakeAll()
+    }
+
+    async fn tend() {
+        var tries = 0
+        while !Task.isCanceled {
+            let ticket = mapWork.ticket
+            let isWanted = state.withLock { (state: inout ClusterState) in
+                let isWanted = state.isWanted
+                state.isWanted = false
+                return isWanted
+            }
+
+            if !isWanted {
+                await mapWork.parkCancellably(since: ticket)
+                continue
+            }
+
+            // As long as a server is away, another may take its place without a
+            // word.
+            var isWhole = false
+            do {
+                try await readMap()
+                isWhole = state.withLock { (state: inout ClusterState) in
+                    state.map.shards.allSatisfy { state.primaries[$0.primary]?.keeper.isUp ?? true }
+                }
+            } catch { }
+
+            tries = isWhole ? 0 : tries + 1
+            feedWork.wakeAll()
+
+            // Not more often than this, however many slots move.
+            if (try? await sleep(pause(after: tries))) == none {
+                return
+            }
+
+            if !isWhole {
+                state.withLock { $0.isWanted = true }
+            }
+        }
+    }
+
+    // How long to wait before something is tried again: never as long as for a
+    // connection, as the others are there and may know better by now.
+    fn pause(after tries: Int) -> Duration {
+        let pause = server.pause(after: tries)
+        return pause < Self.longestPause ? pause : Self.longestPause
+    }
+
+    // Reads it from any server that tells it.
+    async fn readMap() throws {
+        let (up, rest) = state.withLock { (state: inout ClusterState) in
+            let nodes = state.primaries.values.toArray()
+            let up = nodes.filter { $0.keeper.isUp }.map { $0.address }
+
+            // Those nothing was asked of yet, too.
+            let others = state.map.shards.map { $0.primary }.filter { state.primaries[$0] == none }
+            return (up.shuffled(), [others, nodes.filter { !$0.keeper.isUp }.map { $0.address }].flatMap { $0 })
+        }
+
+        var asked: [ClusterAddress: Bool] = [:]
+        var failure: (any Error)? = none
+        for address in [up, rest, seeds].flatMap({ $0 }) {
+            if asked.updateValue(true, forKey: address) != none {
+                continue
+            }
+
+            do {
+                try await ask(try node(at: address))
+                return
+            } catch {
+                try Task.checkCancellation()
+                failure = error
+            }
+        }
+
+        throw failure ?? RedisConnectionError.Closed
+    }
+
+    async fn ask(_ node: ClusterNode) throws {
+        guard let answer = try await TimeLimit.run(Self.askLimit, sleep, { try await node.execute(RedisCommand("CLUSTER", "SLOTS"), isAsking: false) }) else {
+            throw RedisConnectionError.TimedOut(Self.askLimit)
+        }
+
+        let map = try SlotMap.read(answer, from: node.address)
+        if map.isEmpty {
+            throw RedisError("CLUSTERDOWN no server has any slot")
+        }
+
+        install(map)
+    }
+
+    // Connections to servers that are no more in the map end once nobody waits
+    // for them.
+    fn install(_ map: SlotMap) {
+        var primaries: [ClusterAddress: Bool] = [:]
+        var replicas: [ClusterAddress: Bool] = [:]
+        for shard in map.shards {
+            primaries[shard.primary] = true
+            for replica in shard.replicas {
+                replicas[replica] = true
+            }
+        }
+
+        let ended = state.withLock { (state: inout ClusterState) in
+            state.map = map
+            for (address, node) in state.primaries {
+                if primaries[address] == none {
+                    state.retired.append(node)
+                    state.primaries[address] = none
+                }
+            }
+
+            for (address, node) in state.replicas {
+                if replicas[address] == none {
+                    state.retired.append(node)
+                    state.replicas[address] = none
+                }
+            }
+
+            let ended = state.retired.filter { $0.keeper.isIdle }
+            state.retired = state.retired.filter { !$0.keeper.isIdle }
+            return ended
+        }
+
+        for node in ended {
+            node.keeper.close()
+        }
+    }
+
+    // ---- The end -------------------------------------------------------------
+
+    fn close() {
+        let (tasks, nodes) = state.withLock { (state: inout ClusterState) in
+            let all = (state.tasks, [state.primaries.values.toArray(), state.replicas.values.toArray(), state.retired].flatMap { $0 })
+            state.isClosed = true
+            state.tasks = []
+            state.primaries = [:]
+            state.replicas = [:]
+            state.retired = []
+            return all
+        }
+
+        for task in tasks {
+            task.cancel()
+        }
+
+        for node in nodes {
+            node.keeper.close()
+        }
+
+        let all = subscribers.withLock { (all: inout [Int: ClusterSubscriber]) in
+            let old = all.values.toArray()
+            all = [:]
+            return old
+        }
+
+        for one in all {
+            one.mailbox.end(none)
+        }
+    }
+}

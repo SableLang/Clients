@@ -6,6 +6,20 @@ struct SubscriptionTopic: Sendable {
     let kind: SubscriptionKind
     let name: String
 
+    // One for each of the names, however often it is there.
+    static fn all(_ kind: SubscriptionKind, _ names: String[]) -> SubscriptionTopic[] {
+        precondition(!names.isEmpty, "a subscription has a channel")
+        var topics: SubscriptionTopic[] = []
+        for name in names {
+            let topic = SubscriptionTopic { kind: kind, name: name }
+            if !topics.contains(topic) {
+                topics.append(topic)
+            }
+        }
+
+        return topics
+    }
+
     // One for each name, so that each has one answer. The first can be sent
     // again: to be subscribed twice is to be subscribed.
     var subscribe: RedisCommand {

@@ -1,0 +1,82 @@
+module Redis
+
+import Sable.Concurrency
+import Sable.Text
+
+// SCAN over all servers, one after another. A `ClusterCursor` says where it is,
+// so that nothing is kept here between its parts.
+extension ClusterKeeper {
+    async fn scan(_ command: RedisCommand) throws -> RedisValue {
+        guard let word = command.arguments.first, let text = try? String.fromUtf8(word), let given = ClusterCursor.parse(text) else {
+            throw RedisConnectionError.NotInCluster(command: command.name, why: "the cursor is not one a scan of a cluster gave")
+        }
+
+        var cursor = given
+        var patience = ClusterPatience(self)
+        while true {
+            do {
+                if cursor.server == none {
+                    guard let next = begin(cursor.covered) else {
+                        return .Array([.Bulk("0".utf8Bytes()[0...]), .Array([])])
+                    }
+
+                    cursor = next
+                }
+
+                return try await page(command, &cursor)
+            } catch {
+                if case .Final = judge(error, none, isRepeatable: true) {
+                    throw error
+                }
+
+                // What it said it had is asked for anew, of whoever has it then.
+                cursor.server = none
+                if !(try await patience.goesOn(isRedirect: false)) {
+                    throw error
+                }
+            }
+        }
+    }
+
+    // The first server that has a slot that was not gone through; none where
+    // there is no such slot.
+    fn begin(_ covered: String) -> ClusterCursor? {
+        let done = SlotSet.parse(covered) ?? SlotSet()
+        let map = state.withLock { $0.map }
+        for slot in 0..<HashSlot.count {
+            if !done.has[slot], let shard = map.shard(of: slot) {
+                return ClusterCursor { cursor: "0", server: shard.primary, owned: map.slots(of: shard.primary).description(), covered: covered }
+            }
+        }
+
+        return none
+    }
+
+    // A part of what the cursor's server has, with the cursor of the next.
+    async fn page(_ command: RedisCommand, _ cursor: inout ClusterCursor) throws -> RedisValue {
+        let server = cursor.server!
+        var own = RedisCommand(command.name, cursor.cursor)
+        for argument in command.arguments[1...] {
+            own.add(argument)
+        }
+
+        own.isRepeatable = true
+        let answer = try await (try node(at: server)).execute(own, isAsking: false)
+        guard let parts = answer.elements, parts.count == 2, let after = parts[0].text else {
+            throw RedisAnswerError(command: command.name)
+        }
+
+        cursor.cursor = after
+        if after != "0" {
+            return .Array([.Bulk(cursor.description().utf8Bytes()[0...]), parts[1]])
+        }
+
+        // It has gone through the slots the server had all the while. One that
+        // left it may have taken keys along that were not seen.
+        try await readMap()
+        let owned = SlotSet.parse(cursor.owned) ?? SlotSet()
+        let still = state.withLock { $0.map }.slots(of: server)
+        let covered = (SlotSet.parse(cursor.covered) ?? SlotSet()).adding(owned, still).description()
+        return .Array([.Bulk((begin(covered)?.description() ?? "0").utf8Bytes()[0...]), parts[1]])
+    }
+}

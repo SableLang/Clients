@@ -1,0 +1,13 @@
+module Redis
+
+// Where in a cluster something is to be run.
+union ClusterPlace: Sendable {
+    // On the server that has the slot, whichever that is by then.
+    Slot(Int)
+
+    // On any that has data of its own.
+    Anywhere
+
+    // That of the slot of a key, if there is a key.
+    static fn of(_ slot: Int?) -> ClusterPlace => if let slot { .Slot(slot) } else { .Anywhere }
+}

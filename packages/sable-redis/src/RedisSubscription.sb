@@ -28,22 +28,23 @@ module Redis
 /// ```
 @immutable
 public final class RedisSubscription: AsyncSequence {
-    // Held, as the connection ends when nobody has it.
-    let connection: RedisConnection
     let mailbox: SubscriptionMailbox
 
-    init(_ connection: RedisConnection, _ mailbox: SubscriptionMailbox) {
-        self.connection = connection
+    // Ends it. It holds the connection too, which ends when nobody has it.
+    let leave: @Sendable () -> ()
+
+    init(_ mailbox: SubscriptionMailbox, leave: @escaping @Sendable () -> ()) {
         self.mailbox = mailbox
+        self.leave = leave
     }
 
     deinit {
-        connection.keeper.hub.remove(mailbox)
+        leave()
     }
 
     /// Ends it, and lets go of the messages that wait.
     public fn close() {
-        connection.keeper.hub.remove(mailbox)
+        leave()
     }
 
     public fn makeAsyncIterator() -> RedisSubscriptionIterator => RedisSubscriptionIterator(self)

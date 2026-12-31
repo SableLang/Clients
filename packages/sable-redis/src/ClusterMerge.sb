@@ -1,0 +1,92 @@
+module Redis
+
+import Sable.Math
+
+// How the answers of several servers become the one a single server would have
+// given.
+enum ClusterMerge {
+    // Numbers added up.
+    Sum
+
+    // The same from all.
+    Same
+
+    // For each key its value, in the order of the keys.
+    Values
+
+    // Lists one after another.
+    Joined
+
+    // The same, with what several have once.
+    Distinct
+
+    // For each part of a list 1 where all have it so.
+    And
+
+    // Names and numbers in turn, the numbers of each name added up.
+    SumOfEach
+
+    // One of those that are not null.
+    AnyOne
+
+    // Of several, none of which is an error. The places are those of the parts'
+    // keys, for 'Values'.
+    fn merge(_ values: RedisValue[], _ places: Int[][]) -> RedisValue {
+        match self {
+            case .Same => return values[0]
+            case .Sum  => return .Integer(values.reduce(0) { $0 + ($1.integer ?? 0) })
+            case .Values => {
+                var all: RedisValue[] = RedisValue[](repeating: .Null, count: places.reduce(0) { $0 + $1.count })
+                for i in 0..<values.count {
+                    let own = values[i].elements ?? []
+                    for j in 0..<places[i].count {
+                        all[places[i][j]] = j < own.count ? own[j] : .Null
+                    }
+                }
+
+                return .Array(all)
+            }
+            case .Joined => return .Array(values.flatMap { $0.elements ?? [] })
+            case .Distinct => {
+                var seen: [String: Bool] = [:]
+                var all: RedisValue[] = []
+                for one in values.flatMap({ $0.elements ?? [] }) {
+                    if seen.updateValue(true, forKey: one.text ?? "") == none {
+                        all.append(one)
+                    }
+                }
+
+                return .Array(all)
+            }
+            case .And => {
+                var all = (values[0].elements ?? []).map { $0.integer ?? 0 }
+                for value in values {
+                    let own = value.elements ?? []
+                    for i in 0..<all.count {
+                        all[i] = all[i].min(other: i < own.count ? own[i].integer ?? 0 : 0)
+                    }
+                }
+
+                return .Array(all.map { RedisValue.Integer($0) })
+            }
+            case .SumOfEach => {
+                // All were asked for the same names, and have them in order.
+                var all = values[0].elements ?? []
+                for value in values[1...] {
+                    let own = value.elements ?? []
+                    for i in 0..<all.count.min(other: own.count) {
+                        if let one = all[i].integer, let other = own[i].integer {
+                            all[i] = .Integer(one + other)
+                        }
+                    }
+                }
+
+                return .Array(all)
+            }
+            case .AnyOne => {
+                let found = values.filter { !$0.isNull }
+                return found.isEmpty ? .Null : found[Int.random(in: 0..<found.count)]
+            }
+        }
+    }
+}

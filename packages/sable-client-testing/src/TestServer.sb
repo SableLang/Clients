@@ -73,7 +73,8 @@ public final class TestServer {
         // The server takes the shell's place, so that it has the signals and
         // the exit status; a cat beside it waits for the end of standard
         // input, and ends it. --init is there to reap both.
-        let script = "set -e\n\(image.preparation)\nexec 3<&0\n{ cat <&3 >/dev/null; kill -9 $$; } &\nexec 3<&-\nexec \"$@\" </dev/null"
+        // It is there before the preparation, which may never end.
+        let script = "set -e\nexec 3<&0\n{ cat <&3 >/dev/null; kill -9 $$; } &\nexec 3<&- </dev/null\n\(image.preparation)\nexec \"$@\""
         var arguments = ["run", "--rm", "--interactive", "--init", "--pull", "never", "--name", name]
         if let other {
             arguments.append(contentsOf: ["--network", "container:\(other.name)"])
@@ -128,6 +129,15 @@ public final class TestServer {
     /// What the server has written to its output and errors.
     public fn output() throws -> String {
         return try File.read(log.path)
+    }
+
+    /// Where one of the image's `otherPorts` is reached.
+    public async fn address(ofPort port: Int) throws -> SocketAddress {
+        guard let address = try await TestServer.publishedAddress(name, port) else {
+            throw TestServerError.Docker(what: "port \(name) \(port)", errors: "it is not published")
+        }
+
+        return address
     }
 
     /// Ends the server and waits until its container is gone.

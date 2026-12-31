@@ -1,0 +1,68 @@
+module Redis
+
+import Sable.Text
+import Sable.Time
+import Wire
+
+/// What a `RedisCluster` is made with: the servers asked for the others, and
+/// what holds for the connection to each.
+///
+/// ```sable
+/// let settings = try! RedisClusterSettings.parse("a.example:7000,b.example:7000,password=pencil")
+/// assert(settings.server.host == "a.example" && settings.otherServers.count == 1)
+/// assert(settings.description() == "a.example:7000/0 and 1 more")
+/// ```
+public struct RedisClusterSettings: Sendable, Debug {
+    /// The first server that is asked, and the settings of the connections to
+    /// all: who logs in, TLS, and how much waits. The limits are those of each
+    /// connection.
+    ///
+    /// Its `outageTimeout` is also how long a command waits for another server
+    /// to take the place of one that is lost, which the servers do no sooner
+    /// than their `cluster-node-timeout`: 15 seconds, unless they are set to
+    /// less.
+    public var server: RedisSettings
+
+    /// Those asked where the first is not there. Only while there is a
+    /// connection are the others known by themselves, so name a few.
+    public var otherServers: WireEndpoint[]
+
+    /// How often the servers are asked who has which keys, though nothing says
+    /// that it changed; none for never.
+    public var refreshInterval: Duration? = .minutes(1)
+
+    public init(_ server: RedisSettings, otherServers: WireEndpoint[] = []) {
+        self.server = server
+        self.otherServers = otherServers
+    }
+
+    /// The servers without the password.
+    public fn description() -> String => server.description() + (otherServers.isEmpty ? "" : " and \(otherServers.count) more")
+
+    /// As `description()`: what prints or logs the settings has no password.
+    public fn debugDescription() -> String => description()
+
+    /// The settings of a string that `RedisSettings.parse` takes, in which
+    /// several servers may come first, or of an address.
+    public static fn parse(_ text: String) throws(RedisConnectionError) -> RedisClusterSettings {
+        if text.contains("://") && !text.split("://")[0].contains(",") && !text.split("://")[0].contains("=") {
+            return RedisClusterSettings(try RedisSettings.parse(text))
+        }
+
+        let parts = text.split(",")
+        var others: WireEndpoint[] = []
+        var at = 1
+        while at < parts.count {
+            let part = parts[at].toString().trimmed()
+            if part.isEmpty || part.contains("=") {
+                break
+            }
+
+            others.append((try RedisSettings.server(part)).endpoint)
+            at += 1
+        }
+
+        let rest = [[parts[0].toString()], parts.dropFirst(at).map { $0.toString() }.toArray()].flatMap { $0 }
+        return RedisClusterSettings(try RedisSettings.parse(rest.joined(separator: ",")), otherServers: others)
+    }
+}

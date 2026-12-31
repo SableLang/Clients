@@ -1,0 +1,20 @@
+module Redis
+
+// Where a `SubscriptionHub` puts what comes for a subscriber: its mailbox, or,
+// in a cluster, what brings it there from one of the servers.
+//
+// The hub calls it with its lock held, but for 'put'.
+protocol SubscriptionSink: AnyObject, Sendable {
+    var topics: SubscriptionTopic[] { get }
+
+    fn put(_ message: RedisMessage)
+
+    // Messages may be lost between those before and those that come.
+    fn miss()
+
+    // No more comes, for the error if there is one.
+    fn end(_ failure: (any Error)?)
+
+    // The subscriber wants no more.
+    fn abandon()
+}

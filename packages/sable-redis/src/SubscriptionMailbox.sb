@@ -6,7 +6,7 @@ import Sable.Concurrency
 // The events of one subscriber that it has not taken yet. Putting one in never
 // waits: beyond the limits the oldest go, and it is told so.
 @immutable
-final class SubscriptionMailbox {
+final class SubscriptionMailbox: SubscriptionSink {
     let topics: SubscriptionTopic[]
     let maximumCount: Int
     let maximumByteCount: Int
