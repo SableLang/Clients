@@ -6,11 +6,13 @@ import Sable.Data
 /// `QueryRunner` is given to run.
 public struct QueryLoad<R> {
     var plan: LoadPlan
-    let part: any RowPart<R>
 
-    const init(_ plan: LoadPlan, _ part: any RowPart<R>) {
+    // Reads one of the results from the rows loaded.
+    let read: (LoadView, RowPlace) throws(DataError) -> R
+
+    const init(_ plan: LoadPlan, _ read: @escaping (LoadView, RowPlace) throws(DataError) -> R) {
         self.plan = plan
-        self.part = part
+        self.read = read
     }
 
     const fn include(_ path: RelationPath, _ target: LoadPlan, isMany: Bool, by strategy: LoadStrategy) -> LoadPlan {
@@ -40,7 +42,7 @@ public struct QueryLoad<R> {
         var all: R[] = []
         all.reserveCapacity(rows.count)
         for i in 0..<rows.count {
-            all.append(try part.read(view, rows.place(i)))
+            all.append(try read(view, rows.place(i)))
         }
 
         return all

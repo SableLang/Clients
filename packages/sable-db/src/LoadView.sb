@@ -96,7 +96,7 @@ final class LoadView {
         return try SelectedDecoder.value(type, SelectedShape([]), [])
     }
 
-    fn many<R>(_ i: Int, _ place: RowPlace, _ part: any RowPart<R>) throws(DataError) -> R[] {
+    fn many<R>(_ i: Int, _ place: RowPlace, _ read: (LoadView, RowPlace) throws(DataError) -> R) throws(DataError) -> R[] {
         guard let view = views[i] else {
             throw DataError(.Usage, "a relationship was read before it was loaded")
         }
@@ -105,7 +105,7 @@ final class LoadView {
         if let link = links[i] {
             var next = link.first(for: place.first)
             while next >= 0 {
-                all.append(try part.read(view, view.statement.place(next)))
+                all.append(try read(view, view.statement.place(next)))
                 next = link.nexts[next]
             }
 
@@ -120,18 +120,18 @@ final class LoadView {
 
             all.reserveCapacity(place.count)
             for row in place.first..<(place.first + place.count) {
-                all.append(try part.read(view, RowPlace(row)))
+                all.append(try read(view, RowPlace(row)))
             }
 
             for row in place.others {
-                all.append(try part.read(view, RowPlace(row)))
+                all.append(try read(view, RowPlace(row)))
             }
 
             return all
         }
 
         for one in LoadedStatement.distinct(statement.rows, place.rows, view.plan.keys, from: view.start) {
-            all.append(try part.read(view, one))
+            all.append(try read(view, one))
         }
 
         return all

@@ -55,7 +55,12 @@ public struct Included<T: Entity, R>: IncludedRows {
     /// may be none, and is. Joined, unless `by` says otherwise.
     public const fn include<A, V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included<T, (T, A, V)> where R == (T, A) {
         let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
-        return Included(QueryLoad(plan, WithTwo(first: load.part, last: OneBeside<V>(plan.includes.count - 1))))
+        let first = load.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a) = try first(view, place)
+            return (row, a, try view.one(V.self, number, place))
+        })
     }
 
     /// Each row with all those of a relationship, `{ $0.lines }`. By a statement
@@ -72,12 +77,23 @@ public struct Included<T: Entity, R>: IncludedRows {
     ) -> Included<T, (T, A, Q.Result[])> where R == (T, A), Q.Root == E {
         let inner = query.load
         let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
-        return Included(QueryLoad(plan, WithTwo(first: load.part, last: ManyBeside(plan.includes.count - 1, inner.part))))
+        let first = load.read
+        let each = inner.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a) = try first(view, place)
+            return (row, a, try view.many(number, place, each))
+        })
     }
 
     public const fn include<A, B, V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included<T, (T, A, B, V)> where R == (T, A, B) {
         let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
-        return Included(QueryLoad(plan, WithThree(first: load.part, last: OneBeside<V>(plan.includes.count - 1))))
+        let first = load.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a, b) = try first(view, place)
+            return (row, a, b, try view.one(V.self, number, place))
+        })
     }
 
     public const fn includeMany<A, B, E: Entity>(_ many: ManyTerm<T, E>, by strategy: LoadStrategy = .Query) -> Included<T, (T, A, B, E[])> where R == (T, A, B) {
@@ -89,12 +105,23 @@ public struct Included<T: Entity, R>: IncludedRows {
     ) -> Included<T, (T, A, B, Q.Result[])> where R == (T, A, B), Q.Root == E {
         let inner = query.load
         let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
-        return Included(QueryLoad(plan, WithThree(first: load.part, last: ManyBeside(plan.includes.count - 1, inner.part))))
+        let first = load.read
+        let each = inner.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a, b) = try first(view, place)
+            return (row, a, b, try view.many(number, place, each))
+        })
     }
 
     public const fn include<A, B, C, V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included<T, (T, A, B, C, V)> where R == (T, A, B, C) {
         let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
-        return Included(QueryLoad(plan, WithFour(first: load.part, last: OneBeside<V>(plan.includes.count - 1))))
+        let first = load.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a, b, c) = try first(view, place)
+            return (row, a, b, c, try view.one(V.self, number, place))
+        })
     }
 
     public const fn includeMany<A, B, C, E: Entity>(_ many: ManyTerm<T, E>, by strategy: LoadStrategy = .Query) -> Included<T, (T, A, B, C, E[])> where R == (T, A, B, C) {
@@ -106,39 +133,12 @@ public struct Included<T: Entity, R>: IncludedRows {
     ) -> Included<T, (T, A, B, C, Q.Result[])> where R == (T, A, B, C), Q.Root == E {
         let inner = query.load
         let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
-        return Included(QueryLoad(plan, WithFour(first: load.part, last: ManyBeside(plan.includes.count - 1, inner.part))))
-    }
-}
-
-// What reads a tuple of one more: Sable has no way to write that for a tuple of
-// any length. `WithOne` is the first.
-
-struct WithTwo<T, A, B>: RowPart<(T, A, B)> {
-    let first: any RowPart<(T, A)>
-    let last: any RowPart<B>
-
-    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A, B) {
-        let (row, a) = try first.read(view, place)
-        return (row, a, try last.read(view, place))
-    }
-}
-
-struct WithThree<T, A, B, C>: RowPart<(T, A, B, C)> {
-    let first: any RowPart<(T, A, B)>
-    let last: any RowPart<C>
-
-    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A, B, C) {
-        let (row, a, b) = try first.read(view, place)
-        return (row, a, b, try last.read(view, place))
-    }
-}
-
-struct WithFour<T, A, B, C, D>: RowPart<(T, A, B, C, D)> {
-    let first: any RowPart<(T, A, B, C)>
-    let last: any RowPart<D>
-
-    fn read(_ view: LoadView, _ place: RowPlace) throws(DataError) -> (T, A, B, C, D) {
-        let (row, a, b, c) = try first.read(view, place)
-        return (row, a, b, c, try last.read(view, place))
+        let first = load.read
+        let each = inner.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            let (row, a, b, c) = try first(view, place)
+            return (row, a, b, c, try view.many(number, place, each))
+        })
     }
 }

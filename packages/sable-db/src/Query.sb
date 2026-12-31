@@ -88,7 +88,11 @@ public struct Query<T: Entity>: EntityRows {
     /// may be none, and is. Joined, unless `by` says otherwise.
     public const fn include<V: Serializable>(_ one: OneTerm<T, V>, by strategy: LoadStrategy = .Join) -> Included<T, (T, V)> {
         let plan = load.include(one.path, one.path.target, isMany: false, by: strategy)
-        return Included(QueryLoad(plan, WithOne(first: load.part, last: OneBeside<V>(plan.includes.count - 1))))
+        let first = load.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            return (try first(view, place), try view.one(V.self, number, place))
+        })
     }
 
     /// Each row with all those of a relationship, `{ $0.lines }`. By a statement
@@ -105,11 +109,16 @@ public struct Query<T: Entity>: EntityRows {
     ) -> Included<T, (T, Q.Result[])> where Q.Root == E {
         let inner = query.load
         let plan = load.include(many.path, inner.plan, isMany: true, by: strategy)
-        return Included(QueryLoad(plan, WithOne(first: load.part, last: ManyBeside(plan.includes.count - 1, inner.part))))
+        let first = load.read
+        let each = inner.read
+        let number = plan.includes.count - 1
+        return Included(QueryLoad(plan) { (view, place) throws(DataError) in
+            return (try first(view, place), try view.many(number, place, each))
+        })
     }
 
     /// How its rows are read, for one that loads them beside others.
-    public const var load: QueryLoad<T> => QueryLoad(LoadPlan(T.entityModel(), plan), WholeRow<T>())
+    public const var load: QueryLoad<T> => QueryLoad(LoadPlan(T.entityModel(), plan), { (view, place) throws(DataError) in try view.row(T.self, place) })
 
     /// The rows with a column set to the value, once it is run: an `UPDATE`.
     /// More can be set after it. A none for a column that is never none is an

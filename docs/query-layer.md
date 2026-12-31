@@ -514,9 +514,3 @@ around them, but for a relationship's.
 
 The form is EF Core's. The check while compiling is what Diesel has, without a
 second set of names for the columns.
-
-## Gaps in Sable
-
-- Rikarin/Sable#6625: a constant query that holds closures is not all built while
-  compiling, where they capture what its steps make. Worked around with values of a protocol
-  ([#99](https://github.com/SableLang/Clients/issues/99)).
