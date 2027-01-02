@@ -1,0 +1,291 @@
+module MqttDecoderTests
+
+import Mqtt
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn encoded(_ packet: MqttPacket, _ version: MqttVersion) throws -> U8[] {
+    var buffer = ByteBuffer()
+    try packet.encode(into: &buffer, version)
+    return buffer.bytes
+}
+
+// A server's, which learns the version by CONNECT, for that; for all others one
+// that knows it.
+fn decoder(_ packet: MqttPacket, _ version: MqttVersion) -> MqttDecoder {
+    if case .Connect(_) = packet {
+        return MqttDecoder(none)
+    }
+
+    return MqttDecoder(version)
+}
+
+/// Read whole, and with the end cut off at every byte, and with another after.
+fn expectThereAndBack(_ packet: MqttPacket, _ version: MqttVersion) throws {
+    let bytes = try encoded(packet, version)
+    for count in 0..<bytes.count {
+        var decoder = decoder(packet, version)
+        expect((try decoder.next(bytes[0..<count])) == none)
+    }
+
+    var decoder = decoder(packet, version)
+    var more = bytes
+    more.append(contentsOf: [0xC0, 0])
+    let (read, count) = require(try decoder.next(more))
+    expect(read == packet && count == bytes.count && decoder.version == version)
+    let (after, rest) = require(try decoder.next(more[count...]))
+    expect(after == .PingReq && rest == 2)
+}
+
+fn message(_ quality: MqttQuality = .AtMostOnce) -> MqttMessage {
+    var message = MqttMessage("дом/a", "payload")
+    message.quality = quality
+    return message
+}
+
+fn connect(_ version: MqttVersion) -> MqttConnect {
+    var connect = MqttConnect(version, clientID: "client-1")
+    connect.keepAlive = .seconds(60)
+    connect.userName = "user"
+    connect.password = [0, 1, 255]
+    var will = message(.ExactlyOnce)
+    will.isRetained = true
+    connect.lastWill = will
+    return connect
+}
+
+// ---- There and back ----------------------------------------------------------
+
+@test(arguments: [MqttVersion.Mqtt311, MqttVersion.Mqtt5])
+fn everyPacketComesBack(_ version: MqttVersion) throws {
+    var old = MqttConnect(version, clientID: "x")
+    old.isClean = false
+    old.lastWill = MqttMessage("gone")
+    var again = MqttPublish(message(.ExactlyOnce), packetID: 0xFFFF)
+    again.isDuplicate = true
+    var kept = message(.AtLeastOnce)
+    kept.isRetained = true
+    var welcome = MqttConnAck()
+    welcome.hasSession = true
+    let packets: MqttPacket[] = [
+        .Connect(connect(version)), .Connect(MqttConnect(version)), .Connect(old), .ConnAck(MqttConnAck()), .ConnAck(welcome), .ConnAck(MqttConnAck(.notAuthorized)),
+        .Publish(MqttPublish(message())), .Publish(MqttPublish(MqttMessage("/"))), .Publish(MqttPublish(kept, packetID: 1)), .Publish(again),
+        .PubAck(MqttAck(1)), .PubRec(MqttAck(256)), .PubRel(MqttAck(65535)), .PubComp(MqttAck(7)),
+        .Subscribe(MqttSubscribe(1, [MqttSubscriptionRequest("a/#", .ExactlyOnce), MqttSubscriptionRequest("$share/g/+", .AtLeastOnce), MqttSubscriptionRequest("b")])),
+        .SubAck(MqttSubAck(1, [.success, .grantedAtLeastOnce, .grantedExactlyOnce, .unspecifiedError])),
+        .Unsubscribe(MqttUnsubscribe(3, ["a/#", "b"])), .UnsubAck(MqttSubAck(3, version == .Mqtt5 ? [.success, .noSubscriptionExisted] : [])),
+        .PingReq, .PingResp, .Disconnect(MqttNotice()),
+    ]
+    for packet in packets {
+        try expectThereAndBack(packet, version)
+    }
+}
+
+@test
+fn everyPropertyComesBack() throws {
+    var given = connect(.Mqtt5)
+    given.userName = none
+    given.properties.sessionExpiry = .seconds(0xFFFF_FFFF)
+    given.properties.receiveMaximum = 10
+    given.properties.maximumPacketByteCount = 1_000_000
+    given.properties.topicAliasMaximum = 0
+    given.properties.requestsResponseInformation = true
+    given.properties.requestsProblemInformation = false
+    given.properties.authenticationMethod = "SCRAM-SHA-256"
+    given.properties.authenticationData = [9, 9]
+    given.properties.user = [("a", "1"), ("a", "2"), ("", "")]
+    given.lastWill!.properties.lastWillDelay = .seconds(30)
+    given.lastWill!.properties.isText = true
+    given.lastWill!.properties.contentType = "text/plain"
+    try expectThereAndBack(.Connect(given), .Mqtt5)
+
+    var answer = MqttConnAck()
+    answer.properties.sessionExpiry = .seconds(5)
+    answer.properties.receiveMaximum = 65535
+    answer.properties.maximumLevel = 1
+    answer.properties.isRetainAvailable = false
+    answer.properties.maximumPacketByteCount = 1
+    answer.properties.assignedClientID = "made"
+    answer.properties.topicAliasMaximum = 3
+    answer.properties.reasonText = "привет"
+    answer.properties.areWildcardsAvailable = false
+    answer.properties.areSubscriptionIDsAvailable = false
+    answer.properties.areSharedSubscriptionsAvailable = true
+    answer.properties.serverKeepAlive = .seconds(20)
+    answer.properties.responseInformation = "answers/"
+    answer.properties.serverReference = "other.example"
+    try expectThereAndBack(.ConnAck(answer), .Mqtt5)
+
+    var publish = MqttPublish(message(.AtLeastOnce), packetID: 5)
+    publish.message.properties.messageExpiry = .minutes(1)
+    publish.message.properties.topicAlias = 2
+    publish.message.properties.responseTopic = "answers/1"
+    publish.message.properties.correlationData = [1, 2]
+    publish.message.properties.subscriptionIDs = [1, 128, 268_435_455]
+    try expectThereAndBack(.Publish(publish), .Mqtt5)
+    publish.message.topic = ""
+    try expectThereAndBack(.Publish(publish), .Mqtt5)
+
+    var ack = MqttAck(5, .packetIDNotFound)
+    try expectThereAndBack(.PubRel(ack), .Mqtt5)
+    ack.properties.reasonText = "gone"
+    try expectThereAndBack(.PubComp(ack), .Mqtt5)
+
+    var request = MqttSubscriptionRequest("a", .AtLeastOnce)
+    request.skipsOwn = true
+    request.keepsRetained = true
+    request.retained = .Never
+    var subscribe = MqttSubscribe(9, [request])
+    request.retained = .WhenNew
+    subscribe.requests.append(request)
+    subscribe.properties.subscriptionIDs = [7]
+    try expectThereAndBack(.Subscribe(subscribe), .Mqtt5)
+
+    var notice = MqttNotice(.serverMoved)
+    notice.properties.serverReference = "there"
+    try expectThereAndBack(.Disconnect(notice), .Mqtt5)
+    try expectThereAndBack(.Disconnect(MqttNotice(.disconnectWithLastWill)), .Mqtt5)
+    notice = MqttNotice(.continueAuthentication)
+    notice.properties.authenticationMethod = "X"
+    try expectThereAndBack(.Auth(notice), .Mqtt5)
+}
+
+/// Lengths of one to four bytes, each at its ends.
+@test(arguments: [0, 122, 123, 16_378, 16_379, 2_097_146, 2_097_147])
+fn messagesOfAnyLength(_ count: Int) throws {
+    let publish = MqttPublish(MqttMessage("abc", U8[](repeating: 7, count: count)))
+    let bytes = try encoded(.Publish(publish), .Mqtt311)
+    var decoder = MqttDecoder(.Mqtt311)
+    expect((try decoder.next(bytes[0..<bytes.count - 1])) == none)
+    let (read, length) = require(try decoder.next(bytes))
+    expect(read == .Publish(publish) && length == bytes.count)
+}
+
+// ---- As the specification has them -------------------------------------------
+
+/// Bytes put together from the specification by hand, not by the encoder.
+@test
+fn whatIsSentIsWhatTheSpecificationSays() throws {
+    var connect = MqttConnect(.Mqtt311, clientID: "ab")
+    connect.keepAlive = .seconds(10)
+    expect((try encoded(.Connect(connect), .Mqtt311)) == [0x10, 14, 0, 4, 0x4D, 0x51, 0x54, 0x54, 4, 2, 0, 10, 0, 2, 0x61, 0x62])
+    connect.version = .Mqtt5
+    connect.properties.sessionExpiry = .seconds(10)
+    expect((try encoded(.Connect(connect), .Mqtt5)) == [0x10, 20, 0, 4, 0x4D, 0x51, 0x54, 0x54, 5, 2, 0, 10, 5, 17, 0, 0, 0, 10, 0, 2, 0x61, 0x62])
+    let publish = MqttPublish(message(.AtLeastOnce), packetID: 10)
+    expect((try encoded(.Publish(publish), .Mqtt5))[0...1] == [0x32, 20])
+    expect((try encoded(.PubRel(MqttAck(10)), .Mqtt5)) == [0x62, 2, 0, 10])
+    expect((try encoded(.PubAck(MqttAck(10, .noMatchingSubscribers)), .Mqtt5)) == [0x40, 3, 0, 10, 0x10])
+    expect((try encoded(.PubAck(MqttAck(10, .noMatchingSubscribers)), .Mqtt311)) == [0x40, 2, 0, 10])
+    expect((try encoded(.Subscribe(MqttSubscribe(10, [MqttSubscriptionRequest("a/b", .AtLeastOnce)])), .Mqtt311)) == [0x82, 8, 0, 10, 0, 3, 0x61, 0x2F, 0x62, 1])
+    expect((try encoded(.Disconnect(MqttNotice(.serverBusy)), .Mqtt311)) == [0xE0, 0])
+    expect((try encoded(.ConnAck(MqttConnAck(.badUserNameOrPassword)), .Mqtt311)) == [0x20, 2, 0, 4])
+}
+
+// ---- What is refused ---------------------------------------------------------
+
+@test(arguments: [
+    // Types, bits and lengths.
+    ([0x00, 0], MqttReasonCode.malformedPacket), ([0xC1, 0], .malformedPacket), ([0x60, 2, 0, 1], .malformedPacket), ([0x80, 5, 0, 1, 0, 0, 0], .malformedPacket),
+    ([0xC0, 0x80, 0], .malformedPacket), ([0x30, 0xFF, 0xFF, 0xFF, 0xFF], .malformedPacket), ([0xC0, 1, 0], .malformedPacket), ([0x40, 1, 0], .malformedPacket),
+    ([0x10, 0], .protocolError), ([0x30, 0xFF, 0xFF, 0x7F], .packetTooLarge),
+    // PUBLISH: level 3, sent again at level 0, no topic, wildcards, number 0, a topic that is not text.
+    ([0x36, 6, 0, 1, 0x61, 0, 1, 0], .malformedPacket), ([0x38, 4, 0, 1, 0x61, 0], .malformedPacket), ([0x30, 3, 0, 0, 0], .protocolError),
+    ([0x30, 4, 0, 1, 0x23, 0], .topicNameInvalid), ([0x32, 6, 0, 1, 0x61, 0, 0, 0], .malformedPacket), ([0x30, 4, 0, 1, 0xFF, 0], .malformedPacket), ([0x30, 4, 0, 1, 0, 0], .malformedPacket),
+    ([0x30, 5, 0, 3, 0xED, 0xA0, 0x80], .malformedPacket),
+    // Properties: unknown, twice, out of place, 0, cut short, neither 0 nor 1.
+    ([0x30, 6, 0, 1, 0x61, 2, 5, 0], .malformedPacket), ([0x30, 8, 0, 1, 0x61, 4, 1, 1, 1, 1], .protocolError), ([0x30, 7, 0, 1, 0x61, 3, 33, 0, 1], .protocolError),
+    ([0x30, 7, 0, 1, 0x61, 3, 35, 0, 0], .protocolError), ([0x30, 6, 0, 1, 0x61, 2, 35, 0], .malformedPacket), ([0x30, 6, 0, 1, 0x61, 2, 1, 2], .protocolError),
+    ([0x30, 6, 0, 1, 0x61, 2, 11, 0], .protocolError), ([0x30, 8, 0, 1, 0x61, 4, 8, 0, 1, 0x2B], .topicNameInvalid), ([0x30, 5, 0, 1, 0x61, 9, 1], .malformedPacket),
+    // Answers: a reason that is none, one of another packet, number 0, no reason.
+    ([0x40, 3, 0, 1, 0x01], .malformedPacket), ([0x40, 3, 0, 1, 0x92], .malformedPacket), ([0x40, 2, 0, 0], .malformedPacket), ([0x90, 3, 0, 1, 0], .protocolError), ([0x90, 4, 0, 1, 0, 0x11], .malformedPacket),
+    ([0x20, 3, 2, 0, 0], .malformedPacket), ([0x20, 3, 1, 0x87, 0], .protocolError),
+    // SUBSCRIBE: to nothing, a wrong filter, bits, level 3, kept messages in a way there is not, a shared one without its own.
+    ([0x82, 3, 0, 1, 0], .protocolError), ([0x82, 8, 0, 1, 0, 0, 2, 0x61, 0x23, 0], .topicFilterInvalid), ([0x82, 7, 0, 1, 0, 0, 1, 0x61, 0x40], .malformedPacket), ([0x82, 7, 0, 1, 0, 0, 1, 0x61, 3], .malformedPacket),
+    ([0x82, 7, 0, 1, 0, 0, 1, 0x61, 0x30], .protocolError), ([0x82, 16, 0, 1, 0, 0, 10, 0x24, 0x73, 0x68, 0x61, 0x72, 0x65, 0x2F, 0x67, 0x2F, 0x61, 4], .protocolError), ([0x82, 6, 0, 1, 0, 0, 1, 0x61], .malformedPacket),
+    ([0xA2, 3, 0, 1, 0], .protocolError),
+])
+fn whatIsNotInTheFormIsRefused(_ bytes: U8[], _ reason: MqttReasonCode) {
+    var decoder = MqttDecoder(.Mqtt5, maximumByteCount: 1 << 20)
+    let error = expectThrows(MqttPacketError.self) { _ = try decoder.next(bytes) }
+    expect(error?.reason == reason)
+}
+
+fn connectBytes(_ level: U8, _ flags: U8, _ rest: U8[], name: String = "MQTT") -> U8[] {
+    var body = [0, U8(name.utf8Bytes().count)]
+    body.append(contentsOf: name.utf8Bytes())
+    body.append(contentsOf: [level, flags, 0, 0])
+    body.append(contentsOf: rest)
+    var all = [0x10, U8(body.count)]
+    all.append(contentsOf: body)
+    return all
+}
+
+@test(arguments: [
+    (connectBytes(3, 2, [0, 0], name: "MQIsdp"), MqttReasonCode.unsupportedProtocolVersion), (connectBytes(6, 2, [0, 0]), .unsupportedProtocolVersion), (connectBytes(4, 2, [0, 0], name: "HTTP"), .malformedPacket),
+    (connectBytes(4, 3, [0, 0]), .malformedPacket), (connectBytes(4, 0, [0, 0]), .clientIDNotValid), (connectBytes(4, 0x0A, [0, 0]), .malformedPacket), (connectBytes(4, 0x22, [0, 0]), .malformedPacket),
+    (connectBytes(4, 0x1E, [0, 0, 0, 1, 0x61, 0, 0]), .malformedPacket), (connectBytes(4, 0x42, [0, 0, 0, 0]), .malformedPacket), (connectBytes(4, 6, [0, 0, 0, 1, 0x23, 0, 0]), .topicNameInvalid),
+    (connectBytes(4, 2, [0, 0, 0]), .malformedPacket), (connectBytes(5, 2, [5, 22, 0, 2, 1, 1, 0, 0]), .protocolError), ([0xC0, 0], .protocolError),
+])
+fn whatIsNoConnectionIsRefused(_ bytes: U8[], _ reason: MqttReasonCode) {
+    var decoder = MqttDecoder(none)
+    let error = expectThrows(MqttPacketError.self) { _ = try decoder.next(bytes) }
+    expect(error?.reason == reason)
+}
+
+@test(arguments: [[0xF0, 0], [0x20, 2, 0, 6], [0x90, 3, 0, 1, 0x87], [0x82, 6, 0, 1, 0, 1, 0x61, 4], [0xE0, 1, 0], [0x40, 3, 0, 1, 0]])
+fn whatOnly5HasIsRefusedBefore(_ bytes: U8[]) {
+    var decoder = MqttDecoder(.Mqtt311)
+    expect(expectThrows(MqttPacketError.self) { _ = try decoder.next(bytes) }?.reason == .malformedPacket)
+}
+
+@test
+fn aSecondConnectIsRefused() throws {
+    let bytes = try encoded(.Connect(MqttConnect(.Mqtt311)), .Mqtt311)
+    var decoder = MqttDecoder(none)
+    _ = try decoder.next(bytes)
+    expect(expectThrows(MqttPacketError.self) { _ = try decoder.next(bytes) }?.reason == .protocolError)
+}
+
+@test
+fn aLengthIsRefusedBeforeItsBytesCome() throws {
+    var decoder = MqttDecoder(.Mqtt5, maximumByteCount: 100)
+    let error = expectThrows(MqttPacketError.self) { _ = try decoder.next([0x30, 99]) }
+    expect(error?.reason == .packetTooLarge && error!.description().contains("101 bytes"))
+    expect((try decoder.next([0x30, 98])) == none)
+}
+
+// ---- Any bytes ----------------------------------------------------------------
+
+/// Whatever comes is a packet or an error, and a packet is itself when it is
+/// written and read again.
+@fuzz
+fn anyBytes(_ bytes: U8[:]) {
+    for version in [MqttVersion?.Some(.Mqtt311), .Mqtt5, none] {
+        var decoder = MqttDecoder(version, maximumByteCount: 1 << 20)
+        guard let (packet, count) = try? decoder.next(bytes) else {
+            continue
+        }
+
+        precondition(count <= bytes.count, "more than there is")
+        let sent = try! encoded(packet, decoder.version!)
+        var again = MqttDecoder(version)
+        let (other, length) = (try! again.next(sent))!
+        precondition(other == packet && length == sent.count, "it is another when it is read again")
+    }
+}
+
+@test
+fn anyBytesAreAPacketOrAnError() {
+    forAll { (bytes: U8[]) in
+        anyBytes(bytes)
+    }
+
+    // With a length that is right, they come further.
+    forAll(Gen.arbitrary(U8.self), Gen.element(of: [0, 1, 2, 3, 4, 5, 8, 11, 0x61, 0x2F, 0x24, 38, 255].map { U8($0) }).array(count: 0...24)) { first, body in
+        var bytes = [first, U8(body.count)]
+        bytes.append(contentsOf: body)
+        anyBytes(bytes)
+    }
+}

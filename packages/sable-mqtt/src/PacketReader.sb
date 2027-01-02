@@ -1,0 +1,138 @@
+module Mqtt
+
+import Sable.Text
+
+// What is in one packet, read from its beginning.
+struct PacketReader {
+    let bytes: U8[:]
+    let type: PacketType
+    var at = 0
+
+    init(_ bytes: U8[:], _ type: PacketType) {
+        self.bytes = bytes
+        self.type = type
+    }
+
+    var isAtEnd: Bool => at == bytes.count
+
+    mutating fn take(_ count: Int) throws(MqttPacketError) -> U8[:] {
+        if count > bytes.count - at {
+            throw .malformed("a \(type.name) that is cut short")
+        }
+
+        at += count
+        return bytes[at - count..<at]
+    }
+
+    mutating fn u8() throws(MqttPacketError) -> Int => Int((try take(1))[0])
+
+    mutating fn u16() throws(MqttPacketError) -> Int => Int((try take(2)).readU16(at: 0, endian: .Big))
+
+    mutating fn u32() throws(MqttPacketError) -> Int => Int((try take(4)).readU32(at: 0, endian: .Big))
+
+    mutating fn varUInt() throws(MqttPacketError) -> Int {
+        var value = 0
+        for i in 0..<4 {
+            let byte = try u8()
+            value |= (byte & 0x7F) << (7 * i)
+            if byte < 0x80 {
+                if byte == 0 && i > 0 {
+                    throw .malformed("a number with more bytes than it needs")
+                }
+
+                return value
+            }
+        }
+
+        throw .malformed("a number of more than four bytes")
+    }
+
+    mutating fn binary() throws(MqttPacketError) -> U8[:] => try take(try u16())
+
+    mutating fn text() throws(MqttPacketError) -> String {
+        let bytes = try binary()
+        guard !bytes.contains(0), let text = try? String.fromUtf8(bytes) else {
+            throw .malformed("a \(type.name) with text that is not UTF-8, or has the null character")
+        }
+
+        return text
+    }
+
+    mutating fn packetID() throws(MqttPacketError) -> Int {
+        let number = try u16()
+        if number == 0 {
+            throw .malformed("a \(type.name) with the number 0")
+        }
+
+        return number
+    }
+
+    // One the type of packet may have.
+    mutating fn reason() throws(MqttPacketError) -> MqttReasonCode {
+        let code = MqttReasonCode(U8(try u8()))
+        if !code.isAllowed(in: type) {
+            throw .malformed("a \(type.name) with a reason it cannot have")
+        }
+
+        return code
+    }
+
+    // Those of the packet, or those of the last message within it.
+    mutating fn properties(of type: PacketType) throws(MqttPacketError) -> MqttProperties {
+        var properties = MqttProperties()
+        let count = try varUInt()
+        if count == 0 {
+            return properties
+        }
+
+        var inner = PacketReader(try take(count), type)
+        var seen = 0
+        while !inner.isAtEnd {
+            let number = try inner.varUInt()
+            guard number < 0x80, let kind = PropertyKind.of(number: U8(number)) else {
+                throw .malformed("a property that is not known")
+            }
+
+            if !kind.isAllowed(in: type) {
+                throw .misplaced("a \(type.name) with a property it cannot have")
+            }
+
+            let bit = 1 << number
+            if (seen & bit) != 0 && !kind.isRepeatable(in: type) {
+                throw .misplaced("a property that is there twice")
+            }
+
+            seen |= bit
+            properties.all.append(MqttProperty { kind: kind, value: try inner.value(of: kind) })
+        }
+
+        return properties
+    }
+
+    mutating fn value(of kind: PropertyKind) throws(MqttPacketError) -> PropertyValue {
+        let number: Int
+        match kind.form {
+            case .Byte => {
+                number = try u8()
+                if number > 1 {
+                    throw .misplaced("a property that is neither 0 nor 1")
+                }
+            }
+            case .U16     => number = try u16()
+            case .U32     => number = try u32()
+            case .VarUInt => number = try varUInt()
+            case .Text    => return .Text(try text())
+            case .Bytes   => return .Bytes((try binary()).toArray())
+            case .Pair => {
+                let name = try text()
+                return .Pair(name, try text())
+            }
+        }
+
+        if number == 0 && kind.isPositive {
+            throw .misplaced("a property that is 0 and cannot be")
+        }
+
+        return .Number(number)
+    }
+}

@@ -1,0 +1,16 @@
+module Mqtt
+
+/// A packet that is a reason alone: DISCONNECT, or AUTH.
+///
+/// ```sable
+/// assert(MqttNotice(.serverShuttingDown).reason.isError)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttNotice: Sendable {
+    public var reason: MqttReasonCode
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ reason: MqttReasonCode = .success) {
+        self.reason = reason
+    }
+}

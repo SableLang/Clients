@@ -1,0 +1,42 @@
+module Mqtt
+
+import Sable.Text
+
+/// A message: what is published to a topic, and comes from one.
+///
+/// ```sable
+/// var message = MqttMessage("home/kitchen/temperature", "21.5")
+/// message.quality = .AtLeastOnce
+/// message.isRetained = true
+/// assert(message.text == "21.5")
+/// ```
+@derive(Equatable, Debug)
+public struct MqttMessage: Sendable {
+    /// Levels with `/` between them, and no wildcards.
+    public var topic: String
+    public var payload: U8[]
+    public var quality: MqttQuality = .AtMostOnce
+
+    /// As it is published: whether the server keeps it for those who subscribe
+    /// later, in place of the one it has for the topic. One with no payload
+    /// takes that away.
+    ///
+    /// As it comes: whether it is such a one, from before the subscription.
+    public var isRetained: Bool = false
+
+    /// What 5.0 has beside it.
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ topic: String, _ payload: U8[] = []) {
+        self.topic = topic
+        self.payload = payload
+    }
+
+    public init(_ topic: String, _ text: String) {
+        self.topic = topic
+        payload = text.utf8Bytes()
+    }
+
+    /// The payload as text; none where it is not UTF-8.
+    public var text: String? => try? .fromUtf8(payload)
+}

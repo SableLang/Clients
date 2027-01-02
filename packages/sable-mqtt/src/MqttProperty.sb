@@ -1,0 +1,11 @@
+module Mqtt
+
+// One property of a packet.
+@derive(Equatable)
+struct MqttProperty: Sendable, Debug {
+    let kind: PropertyKind
+    let value: PropertyValue
+
+    // What is said to authenticate is a secret.
+    fn debugDescription() -> String => kind == .AuthenticationData ? "\(kind)" : "\(kind): \(value)"
+}

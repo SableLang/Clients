@@ -1,0 +1,88 @@
+module Mqtt
+
+// The types of packets, with the numbers they have in the first byte. `Will` is
+// none: the last message within a CONNECT, which has properties of its own.
+@derive(Equatable, Debug)
+enum PacketType: Sendable {
+    Will
+    Connect
+    ConnAck
+    Publish
+    PubAck
+    PubRec
+    PubRel
+    PubComp
+    Subscribe
+    SubAck
+    Unsubscribe
+    UnsubAck
+    PingReq
+    PingResp
+    Disconnect
+    Auth
+
+    var number: U8 => match self {
+        case .Will        => 0
+        case .Connect     => 1
+        case .ConnAck     => 2
+        case .Publish     => 3
+        case .PubAck      => 4
+        case .PubRec      => 5
+        case .PubRel      => 6
+        case .PubComp     => 7
+        case .Subscribe   => 8
+        case .SubAck      => 9
+        case .Unsubscribe => 10
+        case .UnsubAck    => 11
+        case .PingReq     => 12
+        case .PingResp    => 13
+        case .Disconnect  => 14
+        case .Auth        => 15
+    }
+
+    static fn of(number: U8) -> PacketType? => match number {
+        case 1  => .Connect
+        case 2  => .ConnAck
+        case 3  => .Publish
+        case 4  => .PubAck
+        case 5  => .PubRec
+        case 6  => .PubRel
+        case 7  => .PubComp
+        case 8  => .Subscribe
+        case 9  => .SubAck
+        case 10 => .Unsubscribe
+        case 11 => .UnsubAck
+        case 12 => .PingReq
+        case 13 => .PingResp
+        case 14 => .Disconnect
+        case 15 => .Auth
+        default => none
+    }
+
+    var bit: Int => 1 << Int(number)
+
+    // The low four bits of the first byte, but for PUBLISH.
+    var flags: U8 => match self {
+        case .PubRel, .Subscribe, .Unsubscribe => 2
+        default                                => 0
+    }
+
+    var name: String => match self {
+        case .Will        => "the last message"
+        case .Connect     => "CONNECT"
+        case .ConnAck     => "CONNACK"
+        case .Publish     => "PUBLISH"
+        case .PubAck      => "PUBACK"
+        case .PubRec      => "PUBREC"
+        case .PubRel      => "PUBREL"
+        case .PubComp     => "PUBCOMP"
+        case .Subscribe   => "SUBSCRIBE"
+        case .SubAck      => "SUBACK"
+        case .Unsubscribe => "UNSUBSCRIBE"
+        case .UnsubAck    => "UNSUBACK"
+        case .PingReq     => "PINGREQ"
+        case .PingResp    => "PINGRESP"
+        case .Disconnect  => "DISCONNECT"
+        case .Auth        => "AUTH"
+    }
+}

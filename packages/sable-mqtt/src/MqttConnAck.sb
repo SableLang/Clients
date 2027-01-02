@@ -1,0 +1,19 @@
+module Mqtt
+
+/// The server's answer to CONNECT.
+///
+/// ```sable
+/// let refused = MqttConnAck(.notAuthorized)
+/// assert(refused.reason.isError && !refused.hasSession)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttConnAck: Sendable {
+    /// Whether the server had a session of the client, and goes on with it.
+    public var hasSession: Bool = false
+    public var reason: MqttReasonCode
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ reason: MqttReasonCode = .success) {
+        self.reason = reason
+    }
+}

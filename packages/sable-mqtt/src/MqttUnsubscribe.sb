@@ -1,0 +1,18 @@
+module Mqtt
+
+/// The topic filters a client wants nothing more of.
+///
+/// ```sable
+/// assert(MqttUnsubscribe(2, ["home/#"]).filters.count == 1)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttUnsubscribe: Sendable {
+    public var packetID: Int
+    public var filters: String[]
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ packetID: Int, _ filters: String[]) {
+        self.packetID = packetID
+        self.filters = filters
+    }
+}

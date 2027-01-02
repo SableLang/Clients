@@ -1,0 +1,38 @@
+module MqttPropertiesTests
+
+import Mqtt
+import Sable.Testing
+import Sable.Time
+
+@test
+fn whatIsSetIsThereOnce() {
+    var properties = MqttProperties()
+    expect(properties.isEmpty && properties.contentType == none && properties.messageExpiry == none && properties.correlationData == none)
+    properties.contentType = "a"
+    properties.contentType = "b"
+    properties.isText = false
+    expect(properties.contentType == "b" && properties.isText == false)
+    properties.contentType = none
+    properties.isText = none
+    expect(properties.isEmpty)
+}
+
+@test
+fn thoseThatMayBeThereOften() {
+    var properties = MqttProperties()
+    properties.user = [("a", "1"), ("b", "2")]
+    properties.user.append(("a", "3"))
+    properties.subscriptionIDs = [1, 2]
+    expect(properties.user.map { "\($0.0)=\($0.1)" } == ["a=1", "b=2", "a=3"] && properties.subscriptionIDs == [1, 2])
+    properties.user = []
+    properties.subscriptionIDs = []
+    expect(properties.isEmpty)
+}
+
+/// Rounded up, so that what lasts is not over at once.
+@test(arguments: [(Duration.zero, 0), (.milliseconds(1), 1), (.seconds(1), 1), (.milliseconds(1001), 2), (.seconds(-5), 0), (.hours(24 * 365 * 200), 0xFFFF_FFFF)])
+fn timesAreWholeSeconds(_ given: Duration, _ seconds: Int) {
+    var properties = MqttProperties()
+    properties.messageExpiry = given
+    expect(properties.messageExpiry == .seconds(seconds))
+}

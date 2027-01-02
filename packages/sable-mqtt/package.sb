@@ -17,5 +17,10 @@ let manifest = Package {
     modules: [
         .core("Mqtt"),
     ],
-    dependencies: [],
+    dependencies: [
+        .path("sable-wire", "../sable-wire"),
+    ],
+    devDependencies: [
+        .path("sable-client-testing", "../sable-client-testing"),
+    ],
 }

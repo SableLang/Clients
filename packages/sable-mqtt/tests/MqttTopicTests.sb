@@ -1,0 +1,66 @@
+module MqttTopicTests
+
+import Mqtt
+import Sable.Testing
+
+@test(arguments: [
+    ("a/b", "a/b", true), ("a/b", "a/c", false), ("a/b", "a/b/c", false), ("a/b/c", "a/b", false), ("a", "ab", false), ("ab", "a", false),
+    ("+", "a", true), ("+", "a/b", false), ("+/+", "/a", true), ("/+", "/a", true), ("+", "/a", false), ("a/+/c", "a/b/c", true),
+    ("a/+/c", "a//c", true), ("a/+", "a", false), ("a/+", "a/", true), ("a/+/c", "a/b/d", false),
+    ("#", "a/b", true), ("#", "/", true), ("a/#", "a", true), ("a/#", "a/", true), ("a/#", "a/b/c", true), ("a/#", "ab", false), ("a/#", "b", false), ("+/#", "a", true),
+    ("#", "$SYS/a", false), ("+/a", "$SYS/a", false), ("$SYS/#", "$SYS/a", true), ("$SYS/+", "$SYS/a", true), ("a/$x", "a/$x", true),
+    ("дом/+", "дом/кухня", true), ("a b/+", "a b/c", true), ("A", "a", false),
+    ("$share/g/a/+", "a/b", true), ("$share/g/#", "$SYS/a", false), ("$share/g/a", "b", false), ("$share/g//a", "/a", true),
+])
+fn whatAFilterMatches(_ filter: String, _ topic: String, _ isMatch: Bool) {
+    expect(MqttTopic.matches(filter, topic) == isMatch)
+}
+
+@test(arguments: [
+    ("a", true), ("/", true), ("//", true), ("a b/c", true), ("$SYS/a", true), ("", false), ("a/+", false), ("#", false), ("a+", false), ("a\0", false),
+])
+fn whatATopicIs(_ topic: String, _ isValid: Bool) {
+    expect(MqttTopic.isValid(topic) == isValid)
+}
+
+@test(arguments: [
+    ("a", true), ("#", true), ("+", true), ("/#", true), ("+/+/#", true), ("a/+/b", true), ("/", true), ("", false), ("a\0", false),
+    ("a#", false), ("#a", false), ("#/a", false), ("a/#/b", false), ("a+", false), ("+a", false), ("a/+b/c", false), ("##", false), ("++", false),
+    ("$share/g/a", true), ("$share/g/#", true), ("$share/g//", true), ("$share", true), ("$share/", false), ("$share/g", false), ("$share/g/", false), ("$share//a", false),
+    ("$share/+/a", false), ("$share/#", false), ("$share/g+/a", false),
+])
+fn whatAFilterIs(_ filter: String, _ isValid: Bool) {
+    expect(MqttTopic.isValidFilter(filter) == isValid)
+}
+
+@test
+fn theyHaveALongest() {
+    let most = "a".repeated(0xFFFF)
+    expect(MqttTopic.isValid(most) && MqttTopic.isValidFilter(most))
+    expect(!MqttTopic.isValid(most + "a") && !MqttTopic.isValidFilter(most + "a"))
+}
+
+/// A filter made of a topic by putting wildcards in its levels matches it.
+@test
+fn aTopicIsMatchedByItsOwnFilters() {
+    let level = Gen.element(of: ["", "a", "bc", "$d"])
+    forAll(level.array(count: 1...5), Gen.arbitrary(Int.self)) { levels, bits in
+        let topic = levels.joined(separator: "/")
+        if topic.isEmpty || topic.hasPrefix("$") {
+            return
+        }
+
+        var parts: String[] = []
+        for i in levels.indices {
+            if (bits >> (2 * i) & 3) == 3 {
+                parts.append("#")
+                break
+            }
+
+            parts.append((bits >> (2 * i) & 3) == 2 ? "+" : levels[i])
+        }
+
+        let filter = parts.joined(separator: "/")
+        expect(MqttTopic.isValidFilter(filter) && MqttTopic.matches(filter, topic))
+    }
+}

@@ -1,0 +1,108 @@
+module Mqtt
+
+import Sable.Text
+
+/// Topics, and the filters that match them.
+///
+/// ```sable
+/// assert(MqttTopic.matches("home/+/temperature", "home/kitchen/temperature"))
+/// assert(MqttTopic.matches("home/#", "home"))
+/// assert(!MqttTopic.matches("#", "$SYS/uptime"))
+/// ```
+public enum MqttTopic {
+    /// Whether a message can be published to it: not empty, no longer than
+    /// 65,535 bytes, and without `+`, `#` and the null character.
+    public static fn isValid(_ topic: String) -> Bool {
+        let bytes = topic.utf8Bytes()
+        return !bytes.isEmpty && bytes.count <= 0xFFFF && bytes.allSatisfy { $0 != 0x2B && $0 != 0x23 && $0 != 0 }
+    }
+
+    /// Whether it can be subscribed to: a wildcard is a level of its own, and
+    /// `#` the last. One of a group, `$share/group/filter`, has a name for the
+    /// group and a filter that is valid.
+    ///
+    /// ```sable
+    /// assert(MqttTopic.isValidFilter("$share/workers/jobs/#"))
+    /// assert(!MqttTopic.isValidFilter("home/#/temperature") && !MqttTopic.isValidFilter("home+"))
+    /// ```
+    public static fn isValidFilter(_ filter: String) -> Bool {
+        let bytes = filter.utf8Bytes()
+        if bytes.isEmpty || bytes.count > 0xFFFF || bytes.contains(0) {
+            return false
+        }
+
+        for i in bytes.indices {
+            if bytes[i] != 0x2B && bytes[i] != 0x23 {
+                continue
+            }
+
+            if i > 0 && bytes[i - 1] != 0x2F || i + 1 < bytes.count && (bytes[i] == 0x23 || bytes[i + 1] != 0x2F) {
+                return false
+            }
+        }
+
+        if !filter.hasPrefix(sharedPrefix) {
+            return true
+        }
+
+        guard let (group, rest) = shared(filter) else {
+            return false
+        }
+
+        return !group.isEmpty && !group.contains("+") && !group.contains("#") && !rest.isEmpty
+    }
+
+    /// Whether the filter matches the topic, both valid. Wildcards at the
+    /// beginning match no topic that begins with `$`, which are the server's
+    /// own. Of one with a group, what comes after the group counts.
+    public static fn matches(_ filter: String, _ topic: String) -> Bool {
+        let wanted = (shared(filter)?.filter ?? filter).utf8Bytes()
+        let bytes = topic.utf8Bytes()
+        if bytes.first == 0x24 && (wanted.first == 0x2B || wanted.first == 0x23) {
+            return false
+        }
+
+        var at = 0
+        var i = 0
+        while i < wanted.count {
+            if wanted[i] == 0x23 {
+                return true
+            }
+
+            if wanted[i] == 0x2B {
+                while at < bytes.count && bytes[at] != 0x2F {
+                    at += 1
+                }
+
+                i += 1
+                continue
+            }
+
+            if at == bytes.count {
+                // 'a/#' is for 'a' too.
+                return wanted[i] == 0x2F && i + 2 == wanted.count && wanted[i + 1] == 0x23
+            }
+
+            if wanted[i] != bytes[at] {
+                return false
+            }
+
+            i += 1
+            at += 1
+        }
+
+        return at == bytes.count
+    }
+
+    package static const sharedPrefix: String = "$share/"
+
+    // The group of a shared subscription, and the filter within.
+    package static fn shared(_ filter: String) -> (group: String, filter: String)? {
+        guard filter.hasPrefix(sharedPrefix) else {
+            return none
+        }
+
+        let parts = filter.split("/", maxSplits: 2)
+        return parts.count == 3 ? (group: parts[1].toString(), filter: parts[2].toString()) : none
+    }
+}

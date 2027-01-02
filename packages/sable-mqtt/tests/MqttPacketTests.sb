@@ -1,0 +1,81 @@
+module MqttPacketTests
+
+import Mqtt
+import Sable.Testing
+import Sable.Text
+
+fn refusal(_ packet: MqttPacket, _ version: MqttVersion) -> MqttReasonCode? {
+    var buffer = ByteBuffer()
+    buffer.writeU8(9)
+    let error = expectThrows(MqttPacketError.self) { try packet.encode(into: &buffer, version) }
+    expect(buffer.bytes == [9], "something was written")
+    return error?.reason
+}
+
+fn published(_ topic: String, _ quality: MqttQuality = .AtMostOnce, _ packetID: Int = 0, _ change: (inout MqttProperties) -> () = { _ in }) -> MqttPacket {
+    var message = MqttMessage(topic)
+    message.quality = quality
+    change(&message.properties)
+    return .Publish(MqttPublish(message, packetID: packetID))
+}
+
+/// What the program gives is checked before any of it is written.
+@test
+fn whatMayNotBeSentIsNot() {
+    expect(refusal(published("a/+"), .Mqtt311) == .topicNameInvalid)
+    expect(refusal(published(""), .Mqtt5) == .topicNameInvalid)
+    expect(refusal(published("a", .AtLeastOnce), .Mqtt5) == .protocolError)
+    expect(refusal(published("a", .AtLeastOnce, 65536), .Mqtt5) == .protocolError)
+    expect(refusal(published("a") { $0.topicAlias = 0 }, .Mqtt5) == .protocolError)
+    expect(refusal(published("a") { $0.topicAlias = 65536 }, .Mqtt5) == .protocolError)
+    expect(refusal(published("a") { $0.receiveMaximum = 1 }, .Mqtt5) == .protocolError)
+    expect(refusal(published("a") { $0.contentType = "a\0" }, .Mqtt5) == .malformedPacket)
+    expect(refusal(published("a") { $0.user = [("a", "b".repeated(65536))] }, .Mqtt5) == .packetTooLarge)
+    expect(refusal(.PubAck(MqttAck(0)), .Mqtt311) == .protocolError)
+    expect(refusal(.PubAck(MqttAck(1, .packetIDNotFound)), .Mqtt5) == .protocolError)
+    expect(refusal(.Subscribe(MqttSubscribe(1, [])), .Mqtt311) == .protocolError)
+    expect(refusal(.Subscribe(MqttSubscribe(1, [MqttSubscriptionRequest("a#")])), .Mqtt311) == .topicFilterInvalid)
+    var request = MqttSubscriptionRequest("$share/g/a")
+    request.skipsOwn = true
+    expect(refusal(.Subscribe(MqttSubscribe(1, [request])), .Mqtt5) == .protocolError)
+    expect(refusal(.Unsubscribe(MqttUnsubscribe(1, [])), .Mqtt5) == .protocolError)
+    expect(refusal(.Unsubscribe(MqttUnsubscribe(1, [""])), .Mqtt5) == .topicFilterInvalid)
+    expect(refusal(.SubAck(MqttSubAck(1, [])), .Mqtt311) == .protocolError)
+    expect(refusal(.UnsubAck(MqttSubAck(1, [])), .Mqtt5) == .protocolError)
+    expect(refusal(.Auth(MqttNotice()), .Mqtt311) == .protocolError)
+}
+
+@test
+fn whatIsNoConnectionIsNotSent() {
+    var connect = MqttConnect(.Mqtt311)
+    expect(refusal(.Connect(connect), .Mqtt5) == .protocolError)
+    connect.isClean = false
+    expect(refusal(.Connect(connect), .Mqtt311) == .clientIDNotValid)
+    connect.isClean = true
+    connect.password = [1]
+    expect(refusal(.Connect(connect), .Mqtt311) == .protocolError)
+    connect.password = none
+    connect.lastWill = MqttMessage("#")
+    expect(refusal(.Connect(connect), .Mqtt311) == .topicNameInvalid)
+}
+
+/// 3.1.1 has nowhere to put them.
+@test
+fn theOlderVersionLeavesPropertiesOut() throws {
+    var plain = ByteBuffer()
+    try published("a").encode(into: &plain, .Mqtt311)
+    var other = ByteBuffer()
+    try published("a") { $0.contentType = "x" }.encode(into: &other, .Mqtt311)
+    expect(plain.bytes == other.bytes)
+}
+
+@test
+fn secretsAreNotInWhatIsPrinted() {
+    var connect = MqttConnect(.Mqtt5, clientID: "c")
+    connect.userName = "u"
+    connect.password = "hunter2".utf8Bytes()
+    connect.properties.authenticationMethod = "M"
+    connect.properties.authenticationData = [201, 202]
+    let text = "\(MqttPacket.Connect(connect).debugDescription()) \(connect.properties.debugDescription())"
+    expect(!text.contains("hunter2") && !text.contains("104") && !text.contains("201"), text)
+}

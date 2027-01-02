@@ -1,0 +1,31 @@
+module Mqtt
+
+/// Whether the messages the server kept come as a client subscribes. 3.1.1
+/// always sends them.
+///
+/// ```sable
+/// var request = MqttSubscriptionRequest("home/#")
+/// request.retained = .WhenNew
+/// ```
+@derive(Equatable, Debug)
+public enum MqttRetainedDelivery: Sendable {
+    /// Each time.
+    Always
+
+    /// Only where there was no such subscription.
+    WhenNew
+    Never
+
+    var number: U8 => match self {
+        case .Always  => 0
+        case .WhenNew => 1
+        case .Never   => 2
+    }
+
+    static fn of(number: U8) -> MqttRetainedDelivery? => match number {
+        case 0  => .Always
+        case 1  => .WhenNew
+        case 2  => .Never
+        default => none
+    }
+}

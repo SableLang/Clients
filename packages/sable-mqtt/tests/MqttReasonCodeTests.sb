@@ -1,0 +1,11 @@
+module MqttReasonCodeTests
+
+import Mqtt
+import Sable.Testing
+
+@test
+fn eachSaysWhatItIs() {
+    expect(!MqttReasonCode.success.isError && MqttReasonCode.unspecifiedError.isError && !MqttReasonCode(0x7F).isError)
+    expect(MqttReasonCode.sessionTakenOver.description() == "another connection has the client's ID (0x8E)")
+    expect(MqttReasonCode(0xFE).description() == "a reason that is not known (0xFE)")
+}

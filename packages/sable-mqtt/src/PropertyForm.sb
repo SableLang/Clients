@@ -1,0 +1,14 @@
+module Mqtt
+
+// How the value of a property is written.
+@derive(Equatable, Debug)
+enum PropertyForm: Sendable {
+    // 0 or 1, in all that have one.
+    Byte
+    U16
+    U32
+    VarUInt
+    Text
+    Bytes
+    Pair
+}

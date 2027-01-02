@@ -1,0 +1,41 @@
+module Mqtt
+
+import Sable.Time
+
+/// The first packet of a client.
+///
+/// ```sable
+/// var connect = MqttConnect(.Mqtt5, clientID: "sensor-7")
+/// connect.userName = "sensor"
+/// assert(connect.isClean && connect.keepAlive == none)
+/// ```
+@derive(Equatable)
+public struct MqttConnect: Sendable, Debug {
+    public var version: MqttVersion
+
+    /// Empty for one of the server's choice.
+    public var clientID: String
+
+    /// Whether the session the server may have is to be forgotten.
+    public var isClean: Bool = true
+
+    /// The longest the client is silent; none for as long as it likes. Whole
+    /// seconds, and no more than 65,535.
+    public var keepAlive: Duration? = none
+    public var userName: String? = none
+    public var password: U8[]? = none
+
+    /// What the server publishes where the connection is lost.
+    public var lastWill: MqttMessage? = none
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ version: MqttVersion, clientID: String = "") {
+        self.version = version
+        self.clientID = clientID
+    }
+
+    /// Without the password.
+    public fn debugDescription() -> String {
+        return "MqttConnect(\(version), clientID: \(clientID), isClean: \(isClean), userName: \(userName ?? "none"), password: \(password == none ? "none" : "…"))"
+    }
+}

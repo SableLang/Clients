@@ -1,0 +1,37 @@
+module Mqtt
+
+/// One topic filter, and how what it matches is to come. All but the filter and
+/// the level is of 5.0.
+///
+/// ```sable
+/// var request = MqttSubscriptionRequest("home/#", .ExactlyOnce)
+/// request.retained = .Never
+/// assert(!request.skipsOwn)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttSubscriptionRequest: Sendable {
+    /// Topics, with `+` for any one level and `#` at the end for all below. As
+    /// `$share/group/filter`, each message goes to one of the group alone.
+    public var filter: String
+
+    /// The highest level at which a message comes.
+    public var quality: MqttQuality
+
+    /// Whether what this client publishes does not come back to it.
+    public var skipsOwn: Bool = false
+
+    /// Whether `MqttMessage.isRetained` stays as it was published, which one
+    /// server needs that passes messages on to another.
+    public var keepsRetained: Bool = false
+
+    /// Which kept messages come as it is subscribed.
+    public var retained: MqttRetainedDelivery = .Always
+
+    public init(_ filter: String, _ quality: MqttQuality = .AtMostOnce) {
+        self.filter = filter
+        self.quality = quality
+    }
+
+    // As SUBSCRIBE has it.
+    var options: U8 => U8(quality.level) | (skipsOwn ? 4 : 0) | (keepsRetained ? 8 : 0) | retained.number << 4
+}

@@ -1,0 +1,288 @@
+module Mqtt
+
+import Sable.Text
+import Sable.Time
+
+// Writes packets. What a packet has is checked, as most of it is the program's.
+struct PacketEncoder {
+    let version: MqttVersion
+
+    init(_ version: MqttVersion) {
+        self.version = version
+    }
+
+    mutating fn encode(_ packet: MqttPacket, into buffer: inout ByteBuffer) throws(MqttPacketError) {
+        if case .Publish(let publish) = packet {
+            try encode(publish, into: &buffer)
+            return
+        }
+
+        let type = packet.type
+        var body = ByteBuffer(endian: .Big)
+        match packet {
+            case .Connect(let connect) => try write(connect, &body)
+            case .ConnAck(let answer) => {
+                body.writeU8(answer.hasSession ? 1 : 0)
+                if version.hasProperties {
+                    try write(answer.reason, type, &body)
+                    try write(answer.properties, of: type, &body)
+                } else {
+                    body.writeU8(answer.reason.connectCode)
+                }
+            }
+            case .PubAck(let ack), .PubRec(let ack), .PubRel(let ack), .PubComp(let ack) => {
+                try write(packetID: ack.packetID, type, &body)
+                try write(ack.reason, ack.properties, type, &body)
+            }
+            case .Subscribe(let subscribe) => {
+                try write(packetID: subscribe.packetID, type, &body)
+                try write(subscribe.properties, of: type, &body)
+                for request in subscribe.requests {
+                    try write(filter: request.filter, &body)
+                    if request.skipsOwn && request.filter.hasPrefix(MqttTopic.sharedPrefix) && version.hasProperties {
+                        throw .misplaced("a shared subscription cannot be without the client's own messages")
+                    }
+
+                    body.writeU8(version.hasProperties ? request.options : U8(request.quality.level))
+                }
+
+                if subscribe.requests.isEmpty {
+                    throw .misplaced("a SUBSCRIBE has a topic filter")
+                }
+            }
+            case .Unsubscribe(let unsubscribe) => {
+                try write(packetID: unsubscribe.packetID, type, &body)
+                try write(unsubscribe.properties, of: type, &body)
+                for filter in unsubscribe.filters {
+                    try write(filter: filter, &body)
+                }
+
+                if unsubscribe.filters.isEmpty {
+                    throw .misplaced("an UNSUBSCRIBE has a topic filter")
+                }
+            }
+            case .SubAck(let answer), .UnsubAck(let answer) => {
+                try write(packetID: answer.packetID, type, &body)
+                try write(answer.properties, of: type, &body)
+                if answer.reasons.isEmpty && (version.hasProperties || type == .SubAck) {
+                    throw .misplaced("an answer about a subscription has a reason")
+                }
+
+                if version.hasProperties || type == .SubAck {
+                    for reason in answer.reasons {
+                        try write(version == .Mqtt311 && reason.isError ? .unspecifiedError : reason, type, &body)
+                    }
+                }
+            }
+            case .Disconnect(let notice) => try write(notice.reason, notice.properties, type, &body)
+            case .Auth(let notice) => {
+                if !version.hasProperties {
+                    throw .misplaced("3.1.1 has no AUTH")
+                }
+
+                try write(notice.reason, notice.properties, type, &body)
+            }
+            default => { }
+        }
+
+        buffer.writeU8(type.number << 4 | type.flags)
+        try Self.write(length: body.count, &buffer)
+        buffer.write(bytes: body.bytes)
+    }
+
+    // Without a copy of the payload: this is what there is most of.
+    fn encode(_ publish: MqttPublish, into buffer: inout ByteBuffer) throws(MqttPacketError) {
+        let message = publish.message
+        let hasNumber = message.quality != .AtMostOnce
+        let topic = message.topic.utf8Bytes()
+        if !(topic.isEmpty && message.properties.topicAlias != none) && !MqttTopic.isValid(message.topic) {
+            throw MqttPacketError(.topicNameInvalid, "'\(message.topic)' is no topic to publish to")
+        }
+
+        if hasNumber && !(publish.packetID >= 1 && publish.packetID <= 0xFFFF) {
+            throw .misplaced("a PUBLISH above level 0 has a number")
+        }
+
+        var properties = ByteBuffer(endian: .Big)
+        try write(message.properties, of: .Publish, &properties)
+        let length = 2 + topic.count + (hasNumber ? 2 : 0) + properties.count + message.payload.count
+        if length > 0xFFF_FFFF {
+            throw MqttPacketError(.packetTooLarge, "a message of \(length) bytes is too long")
+        }
+
+        buffer.writeU8(U8(0x30 | (publish.isDuplicate && hasNumber ? 8 : 0) | message.quality.level << 1 | (message.isRetained ? 1 : 0)))
+        try Self.write(length: length, &buffer)
+        Self.write(u16: topic.count, &buffer)
+        buffer.write(bytes: topic)
+        if hasNumber {
+            Self.write(u16: publish.packetID, &buffer)
+        }
+
+        buffer.write(bytes: properties.bytes)
+        buffer.write(bytes: message.payload)
+    }
+
+    fn write(_ connect: MqttConnect, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if connect.version != version {
+            throw .misplaced("a CONNECT of another version")
+        }
+
+        if connect.password != none && connect.userName == none && version == .Mqtt311 {
+            throw .misplaced("3.1.1 has no password without a user name")
+        }
+
+        if connect.clientID.isEmpty && !connect.isClean && version == .Mqtt311 {
+            throw MqttPacketError(.clientIDNotValid, "a session that is kept needs the client's ID")
+        }
+
+        try write(text: "MQTT", &body)
+        body.writeU8(version.level)
+        var flags: U8 = connect.isClean ? 2 : 0
+        if let will = connect.lastWill {
+            flags |= 4 | U8(will.quality.level) << 3 | (will.isRetained ? 0x20 : 0)
+        }
+
+        flags |= (connect.password == none ? 0 : 0x40) | (connect.userName == none ? 0 : 0x80)
+        body.writeU8(flags)
+        Self.write(u16: connect.keepAlive.map { MqttProperties.wholeSeconds($0).min(0xFFFF) } ?? 0, &body)
+        try write(connect.properties, of: .Connect, &body)
+        try write(text: connect.clientID, &body)
+        if let will = connect.lastWill {
+            if !MqttTopic.isValid(will.topic) {
+                throw MqttPacketError(.topicNameInvalid, "'\(will.topic)' is no topic to publish to")
+            }
+
+            try write(will.properties, of: .Will, &body)
+            try write(text: will.topic, &body)
+            try write(binary: will.payload, &body)
+        }
+
+        if let userName = connect.userName {
+            try write(text: userName, &body)
+        }
+
+        if let password = connect.password {
+            try write(binary: password, &body)
+        }
+    }
+
+    // ---- The parts -----------------------------------------------------------
+
+    // Left out where there is nothing to say.
+    fn write(_ reason: MqttReasonCode, _ properties: MqttProperties, _ type: PacketType, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if !version.hasProperties || reason == .success && properties.isEmpty {
+            return
+        }
+
+        try write(reason, type, &body)
+        if !properties.isEmpty {
+            try write(properties, of: type, &body)
+        }
+    }
+
+    fn write(_ reason: MqttReasonCode, _ type: PacketType, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if !reason.isAllowed(in: type) {
+            throw .misplaced("a \(type.name) cannot have the reason '\(reason)'")
+        }
+
+        body.writeU8(reason.value)
+    }
+
+    fn write(_ properties: MqttProperties, of type: PacketType, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if !version.hasProperties {
+            return
+        }
+
+        if properties.isEmpty {
+            body.writeU8(0)
+            return
+        }
+
+        var inner = ByteBuffer(endian: .Big)
+        for one in properties.all {
+            if !one.kind.isAllowed(in: type) {
+                throw .misplaced("a \(type.name) cannot have the property \(one.kind)")
+            }
+
+            inner.writeU8(one.kind.number)
+            match one.value {
+                case .Text(let text)   => try write(text: text, &inner)
+                case .Bytes(let bytes) => try write(binary: bytes, &inner)
+                case .Pair(let name, let value) => {
+                    try write(text: name, &inner)
+                    try write(text: value, &inner)
+                }
+                case .Number(let number) => {
+                    let most = match one.kind.form {
+                        case .Byte    => 1
+                        case .U16     => 0xFFFF
+                        case .VarUInt => 0xFFF_FFFF
+                        default       => 0xFFFF_FFFF
+                    }
+
+                    if number > most || number < (one.kind.isPositive ? 1 : 0) {
+                        throw .misplaced("the property \(one.kind) cannot be \(number)")
+                    }
+
+                    match one.kind.form {
+                        case .Byte    => inner.writeU8(U8(number))
+                        case .U16     => Self.write(u16: number, &inner)
+                        case .VarUInt => try Self.write(length: number, &inner)
+                        default       => inner.writeU32(U32(number))
+                    }
+                }
+            }
+        }
+
+        try Self.write(length: inner.count, &body)
+        body.write(bytes: inner.bytes)
+    }
+
+    fn write(packetID: Int, _ type: PacketType, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if packetID < 1 || packetID > 0xFFFF {
+            throw .misplaced("a \(type.name) cannot have the number \(packetID)")
+        }
+
+        Self.write(u16: packetID, &body)
+    }
+
+    fn write(filter: String, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if !MqttTopic.isValidFilter(filter) {
+            throw MqttPacketError(.topicFilterInvalid, "'\(filter)' is no topic filter")
+        }
+
+        try write(text: filter, &body)
+    }
+
+    fn write(text: String, _ body: inout ByteBuffer) throws(MqttPacketError) {
+        let bytes = text.utf8Bytes()
+        if bytes.contains(0) {
+            throw .malformed("text in a packet cannot have the null character")
+        }
+
+        try write(binary: bytes, &body)
+    }
+
+    fn write(binary bytes: U8[], _ body: inout ByteBuffer) throws(MqttPacketError) {
+        if bytes.count > 0xFFFF {
+            throw MqttPacketError(.packetTooLarge, "\(bytes.count) bytes of text where 65535 is the most")
+        }
+
+        Self.write(u16: bytes.count, &body)
+        body.write(bytes: bytes)
+    }
+
+    // The buffer may be little-endian: it is the caller's.
+    static fn write(u16 number: Int, _ buffer: inout ByteBuffer) {
+        buffer.writeU8(U8(number >> 8))
+        buffer.writeU8(U8(number & 0xFF))
+    }
+
+    static fn write(length: Int, _ buffer: inout ByteBuffer) throws(MqttPacketError) {
+        if length > 0xFFF_FFFF {
+            throw MqttPacketError(.packetTooLarge, "a packet of \(length) bytes is too long")
+        }
+
+        buffer.writeVarUInt(U64(length))
+    }
+}

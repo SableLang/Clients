@@ -1,9 +1,17 @@
 module Mqtt
 
-// An MQTT client, for versions 3.1.1 and 5.0.
-//
-// Planned in #49 to #52, once #48 has decided on the brokers. MQTTnet is the
+// An MQTT client, for versions 3.1.1 and 5.0, written from the specifications
+// (https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/mqtt-v3.1.1.html and
+// https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html). MQTTnet is the
 // .NET counterpart.
+//
+// Packets are here (#49), as functions over bytes: an `MqttPacket` is written by
+// `encode`, and an `MqttDecoder` takes them out of what came. What they have to
+// be by themselves is checked there, in both directions; what they mean together
+// is not.
+//
+// Planned: the client (#50), sessions that survive a lost connection (#51),
+// benchmarks (#52), and a server in the module `Mqtt.Server` (#102).
 //
 // This file is the module's index and declares nothing: each type has a file
 // of its own, named after it.

@@ -1,0 +1,10 @@
+module Mqtt
+
+// The value of a property of 5.0.
+@derive(Equatable, Debug)
+union PropertyValue: Sendable {
+    Number(Int)
+    Text(String)
+    Bytes(U8[])
+    Pair(String, String)
+}

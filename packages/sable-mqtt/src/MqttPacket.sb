@@ -1,0 +1,57 @@
+module Mqtt
+
+/// A packet of 3.1.1 or 5.0. `MqttDecoder` takes them out of bytes.
+///
+/// ```sable
+/// import Sable.Text
+///
+/// var buffer = ByteBuffer()
+/// try! MqttPacket.PingReq.encode(into: &buffer, .Mqtt311)
+/// assert(buffer.bytes == [0xC0, 0])
+/// ```
+@derive(Equatable, Debug)
+public union MqttPacket: Sendable {
+    Connect(MqttConnect)
+    ConnAck(MqttConnAck)
+    Publish(MqttPublish)
+    PubAck(MqttAck)
+    PubRec(MqttAck)
+    PubRel(MqttAck)
+    PubComp(MqttAck)
+    Subscribe(MqttSubscribe)
+    SubAck(MqttSubAck)
+    Unsubscribe(MqttUnsubscribe)
+    UnsubAck(MqttSubAck)
+    PingReq
+    PingResp
+    Disconnect(MqttNotice)
+
+    /// 5.0's alone.
+    Auth(MqttNotice)
+
+    /// The packet written at the buffer's end, as the version has it: what 3.1.1
+    /// has no place for is left out. Nothing is written of one that the version
+    /// does not allow.
+    public fn encode(into buffer: inout ByteBuffer, _ version: MqttVersion) throws(MqttPacketError) {
+        var encoder = PacketEncoder(version)
+        try encoder.encode(self, into: &buffer)
+    }
+
+    var type: PacketType => match self {
+        case .Connect(_)     => .Connect
+        case .ConnAck(_)     => .ConnAck
+        case .Publish(_)     => .Publish
+        case .PubAck(_)      => .PubAck
+        case .PubRec(_)      => .PubRec
+        case .PubRel(_)      => .PubRel
+        case .PubComp(_)     => .PubComp
+        case .Subscribe(_)   => .Subscribe
+        case .SubAck(_)      => .SubAck
+        case .Unsubscribe(_) => .Unsubscribe
+        case .UnsubAck(_)    => .UnsubAck
+        case .PingReq        => .PingReq
+        case .PingResp       => .PingResp
+        case .Disconnect(_)  => .Disconnect
+        case .Auth(_)        => .Auth
+    }
+}

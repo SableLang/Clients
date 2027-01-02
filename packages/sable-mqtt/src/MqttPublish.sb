@@ -1,0 +1,27 @@
+module Mqtt
+
+/// A message on its way.
+///
+/// ```sable
+/// var message = MqttMessage("a/b", "1")
+/// message.quality = .AtLeastOnce
+/// let publish = MqttPublish(message, packetID: 7)
+/// assert(!publish.isDuplicate)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttPublish: Sendable {
+    /// Its topic is empty where a number stands for it
+    /// (`MqttProperties.topicAlias`).
+    public var message: MqttMessage
+
+    /// What the answer has too; 0 at level 0, which has no answer.
+    public var packetID: Int
+
+    /// Whether it may have come before.
+    public var isDuplicate: Bool = false
+
+    public init(_ message: MqttMessage, packetID: Int = 0) {
+        self.message = message
+        self.packetID = packetID
+    }
+}

@@ -1,0 +1,19 @@
+module Mqtt
+
+/// What a client asks to get.
+///
+/// ```sable
+/// let subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("home/+/temperature", .AtLeastOnce)])
+/// assert(subscribe.requests[0].quality == .AtLeastOnce)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttSubscribe: Sendable {
+    public var packetID: Int
+    public var requests: MqttSubscriptionRequest[]
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ packetID: Int, _ requests: MqttSubscriptionRequest[]) {
+        self.packetID = packetID
+        self.requests = requests
+    }
+}

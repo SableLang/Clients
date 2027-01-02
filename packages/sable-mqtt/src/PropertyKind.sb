@@ -1,0 +1,147 @@
+module Mqtt
+
+// The properties of 5.0: their numbers, how their values are written, and which
+// packets may have them.
+@derive(Equatable, Debug)
+enum PropertyKind: Sendable {
+    PayloadFormat
+    MessageExpiry
+    ContentType
+    ResponseTopic
+    CorrelationData
+    SubscriptionID
+    SessionExpiry
+    AssignedClientID
+    ServerKeepAlive
+    AuthenticationMethod
+    AuthenticationData
+    RequestsProblemInformation
+    WillDelay
+    RequestsResponseInformation
+    ResponseInformation
+    ServerReference
+    ReasonText
+    ReceiveMaximum
+    TopicAliasMaximum
+    TopicAlias
+    MaximumQuality
+    RetainAvailable
+    User
+    MaximumPacketSize
+    WildcardsAvailable
+    SubscriptionIDsAvailable
+    SharedAvailable
+
+    var number: U8 => match self {
+        case .PayloadFormat               => 1
+        case .MessageExpiry               => 2
+        case .ContentType                 => 3
+        case .ResponseTopic               => 8
+        case .CorrelationData             => 9
+        case .SubscriptionID              => 11
+        case .SessionExpiry               => 17
+        case .AssignedClientID            => 18
+        case .ServerKeepAlive             => 19
+        case .AuthenticationMethod        => 21
+        case .AuthenticationData          => 22
+        case .RequestsProblemInformation  => 23
+        case .WillDelay                   => 24
+        case .RequestsResponseInformation => 25
+        case .ResponseInformation         => 26
+        case .ServerReference             => 28
+        case .ReasonText                  => 31
+        case .ReceiveMaximum              => 33
+        case .TopicAliasMaximum           => 34
+        case .TopicAlias                  => 35
+        case .MaximumQuality              => 36
+        case .RetainAvailable             => 37
+        case .User                        => 38
+        case .MaximumPacketSize           => 39
+        case .WildcardsAvailable          => 40
+        case .SubscriptionIDsAvailable    => 41
+        case .SharedAvailable             => 42
+    }
+
+    static fn of(number: U8) -> PropertyKind? => match number {
+        case 1  => .PayloadFormat
+        case 2  => .MessageExpiry
+        case 3  => .ContentType
+        case 8  => .ResponseTopic
+        case 9  => .CorrelationData
+        case 11 => .SubscriptionID
+        case 17 => .SessionExpiry
+        case 18 => .AssignedClientID
+        case 19 => .ServerKeepAlive
+        case 21 => .AuthenticationMethod
+        case 22 => .AuthenticationData
+        case 23 => .RequestsProblemInformation
+        case 24 => .WillDelay
+        case 25 => .RequestsResponseInformation
+        case 26 => .ResponseInformation
+        case 28 => .ServerReference
+        case 31 => .ReasonText
+        case 33 => .ReceiveMaximum
+        case 34 => .TopicAliasMaximum
+        case 35 => .TopicAlias
+        case 36 => .MaximumQuality
+        case 37 => .RetainAvailable
+        case 38 => .User
+        case 39 => .MaximumPacketSize
+        case 40 => .WildcardsAvailable
+        case 41 => .SubscriptionIDsAvailable
+        case 42 => .SharedAvailable
+        default => none
+    }
+
+    var form: PropertyForm => match self {
+        case .PayloadFormat, .RequestsProblemInformation, .RequestsResponseInformation, .MaximumQuality, .RetainAvailable, .WildcardsAvailable, .SubscriptionIDsAvailable, .SharedAvailable => .Byte
+        case .ServerKeepAlive, .ReceiveMaximum, .TopicAliasMaximum, .TopicAlias                                                                                                             => .U16
+        case .MessageExpiry, .SessionExpiry, .WillDelay, .MaximumPacketSize                                                                                                                 => .U32
+        case .SubscriptionID                                                                                                                                                                => .VarUInt
+        case .ContentType, .ResponseTopic, .AssignedClientID, .AuthenticationMethod, .ResponseInformation, .ServerReference, .ReasonText                                                    => .Text
+        case .CorrelationData, .AuthenticationData                                                                                                                                          => .Bytes
+        case .User                                                                                                                                                                          => .Pair
+    }
+
+    fn isAllowed(in type: PacketType) -> Bool => (packets & type.bit) != 0
+
+    // A bit for each type of packet.
+    var packets: Int => match self {
+        case .PayloadFormat               => 0x0009
+        case .MessageExpiry               => 0x0009
+        case .ContentType                 => 0x0009
+        case .ResponseTopic               => 0x0009
+        case .CorrelationData             => 0x0009
+        case .SubscriptionID              => 0x0108
+        case .SessionExpiry               => 0x4006
+        case .AssignedClientID            => 0x0004
+        case .ServerKeepAlive             => 0x0004
+        case .AuthenticationMethod        => 0x8006
+        case .AuthenticationData          => 0x8006
+        case .RequestsProblemInformation  => 0x0002
+        case .WillDelay                   => 0x0001
+        case .RequestsResponseInformation => 0x0002
+        case .ResponseInformation         => 0x0004
+        case .ServerReference             => 0x4004
+        case .ReasonText                  => 0xCAF4
+        case .ReceiveMaximum              => 0x0006
+        case .TopicAliasMaximum           => 0x0006
+        case .TopicAlias                  => 0x0008
+        case .MaximumQuality              => 0x0004
+        case .RetainAvailable             => 0x0004
+        case .User                        => 0xCFFF
+        case .MaximumPacketSize           => 0x0006
+        case .WildcardsAvailable          => 0x0004
+        case .SubscriptionIDsAvailable    => 0x0004
+        case .SharedAvailable             => 0x0004
+    }
+
+    // Whether a packet of the type may have it more than once.
+    fn isRepeatable(in type: PacketType) -> Bool => self == .User || self == .SubscriptionID && type == .Publish
+
+    // Whether 0 is no value of it.
+    var isPositive: Bool => match self {
+        case .ReceiveMaximum, .TopicAlias, .MaximumPacketSize, .SubscriptionID => true
+        default                                                                => false
+    }
+}

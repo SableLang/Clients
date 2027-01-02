@@ -1,0 +1,38 @@
+module Mqtt
+
+/// How hard it is tried that a message arrives: MQTT's "quality of service".
+/// It is for one step, from a client to the server or from the server to a
+/// client: a message goes to each subscriber at the lower of its own level and
+/// the subscription's.
+///
+/// ```sable
+/// assert(MqttQuality.ExactlyOnce.level == 2)
+/// assert(MqttQuality.ExactlyOnce.limited(to: .AtLeastOnce) == .AtLeastOnce)
+/// ```
+@derive(Equatable, Debug)
+public enum MqttQuality: Sendable {
+    /// Level 0: sent, and forgotten. It is lost where the connection is.
+    AtMostOnce
+
+    /// Level 1: sent until it is acknowledged, so that it may come twice.
+    AtLeastOnce
+
+    /// Level 2: as level 1, and told apart from itself when it comes twice.
+    ExactlyOnce
+
+    public var level: Int => match self {
+        case .AtMostOnce  => 0
+        case .AtLeastOnce => 1
+        case .ExactlyOnce => 2
+    }
+
+    /// The lower of the two.
+    public fn limited(to most: MqttQuality) -> MqttQuality => level <= most.level ? self : most
+
+    static fn of(level: Int) -> MqttQuality? => match level {
+        case 0  => .AtMostOnce
+        case 1  => .AtLeastOnce
+        case 2  => .ExactlyOnce
+        default => none
+    }
+}

@@ -1,0 +1,281 @@
+module Mqtt
+
+import Sable.Time
+
+/// What a packet of MQTT 5.0 has beside its contents. Each is none where the
+/// packet does not have it; which packet may have which is the protocol's to
+/// say, and one that may not is an error as it is written. 3.1.1 has none of
+/// them, and there they are not sent.
+///
+/// ```sable
+/// import Sable.Time
+///
+/// var properties = MqttProperties()
+/// properties.contentType = "application/json"
+/// properties.messageExpiry = .minutes(5)
+/// properties.user.append(("trace", "7f3a"))
+/// assert(!properties.isEmpty && properties.responseTopic == none)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttProperties: Sendable {
+    var all: MqttProperty[] = []
+
+    public init() { }
+
+    public var isEmpty: Bool => all.isEmpty
+
+    /// Whether the payload is said to be UTF-8 text.
+    public var isText: Bool? {
+        get => number(.PayloadFormat).map { $0 != 0 }
+        set => set(.PayloadFormat, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// How long the message is of use. The server lets go of it after, and takes the
+    /// time it waited there off what the subscriber sees. Whole seconds.
+    public var messageExpiry: Duration? {
+        get => number(.MessageExpiry).map { .seconds($0) }
+        set => set(.MessageExpiry, number: newValue.map { Self.wholeSeconds($0) })
+    }
+
+    /// What the payload is, such as `application/json`.
+    public var contentType: String? {
+        get => text(.ContentType)
+        set => set(.ContentType, text: newValue)
+    }
+
+    /// Where an answer to the message is to be published.
+    public var responseTopic: String? {
+        get => text(.ResponseTopic)
+        set => set(.ResponseTopic, text: newValue)
+    }
+
+    /// What the answer is to have too, so that it is known what it is of.
+    public var correlationData: U8[]? {
+        get => bytes(.CorrelationData)
+        set => set(.CorrelationData, bytes: newValue)
+    }
+
+    /// How long the session is kept once the connection is gone. Whole seconds.
+    public var sessionExpiry: Duration? {
+        get => number(.SessionExpiry).map { .seconds($0) }
+        set => set(.SessionExpiry, number: newValue.map { Self.wholeSeconds($0) })
+    }
+
+    /// The ID the server gave a client that had none.
+    public var assignedClientID: String? {
+        get => text(.AssignedClientID)
+        set => set(.AssignedClientID, text: newValue)
+    }
+
+    /// The keep-alive the server asks for, in place of the client's.
+    public var serverKeepAlive: Duration? {
+        get => number(.ServerKeepAlive).map { .seconds($0) }
+        set => set(.ServerKeepAlive, number: newValue.map { Self.wholeSeconds($0) })
+    }
+
+    /// The way to authenticate, beside a user name and a password.
+    public var authenticationMethod: String? {
+        get => text(.AuthenticationMethod)
+        set => set(.AuthenticationMethod, text: newValue)
+    }
+
+    /// What that way has to say.
+    public var authenticationData: U8[]? {
+        get => bytes(.AuthenticationData)
+        set => set(.AuthenticationData, bytes: newValue)
+    }
+
+    /// Whether the server may say more of an error than its code.
+    public var requestsProblemInformation: Bool? {
+        get => number(.RequestsProblemInformation).map { $0 != 0 }
+        set => set(.RequestsProblemInformation, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// How long the last message waits for the client to come back. Whole seconds.
+    public var lastWillDelay: Duration? {
+        get => number(.WillDelay).map { .seconds($0) }
+        set => set(.WillDelay, number: newValue.map { Self.wholeSeconds($0) })
+    }
+
+    /// Whether the client asks for `responseInformation`.
+    public var requestsResponseInformation: Bool? {
+        get => number(.RequestsResponseInformation).map { $0 != 0 }
+        set => set(.RequestsResponseInformation, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// What the client is to make the topics of answers with.
+    public var responseInformation: String? {
+        get => text(.ResponseInformation)
+        set => set(.ResponseInformation, text: newValue)
+    }
+
+    /// Another server to use.
+    public var serverReference: String? {
+        get => text(.ServerReference)
+        set => set(.ServerReference, text: newValue)
+    }
+
+    /// More of the reason, for people to read.
+    public var reasonText: String? {
+        get => text(.ReasonText)
+        set => set(.ReasonText, text: newValue)
+    }
+
+    /// How many messages of levels 1 and 2 may be on their way at once.
+    public var receiveMaximum: Int? {
+        get => number(.ReceiveMaximum)
+        set => set(.ReceiveMaximum, number: newValue)
+    }
+
+    /// The highest number that may stand for a topic.
+    public var topicAliasMaximum: Int? {
+        get => number(.TopicAliasMaximum)
+        set => set(.TopicAliasMaximum, number: newValue)
+    }
+
+    /// The number that stands for the topic.
+    public var topicAlias: Int? {
+        get => number(.TopicAlias)
+        set => set(.TopicAlias, number: newValue)
+    }
+
+    /// The highest level of delivery the server has, where that is not 2.
+    public var maximumLevel: Int? {
+        get => number(.MaximumQuality)
+        set => set(.MaximumQuality, number: newValue)
+    }
+
+    /// Whether the server keeps messages.
+    public var isRetainAvailable: Bool? {
+        get => number(.RetainAvailable).map { $0 != 0 }
+        set => set(.RetainAvailable, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// The longest packet that is taken.
+    public var maximumPacketByteCount: Int? {
+        get => number(.MaximumPacketSize)
+        set => set(.MaximumPacketSize, number: newValue)
+    }
+
+    /// Whether subscriptions may have wildcards.
+    public var areWildcardsAvailable: Bool? {
+        get => number(.WildcardsAvailable).map { $0 != 0 }
+        set => set(.WildcardsAvailable, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// Whether subscriptions may have numbers.
+    public var areSubscriptionIDsAvailable: Bool? {
+        get => number(.SubscriptionIDsAvailable).map { $0 != 0 }
+        set => set(.SubscriptionIDsAvailable, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// Whether there are shared subscriptions.
+    public var areSharedSubscriptionsAvailable: Bool? {
+        get => number(.SharedAvailable).map { $0 != 0 }
+        set => set(.SharedAvailable, number: newValue.map { $0 ? 1 : 0 })
+    }
+
+    /// The numbers of the subscriptions a message came by, or the one a
+    /// subscription is to have.
+    public var subscriptionIDs: Int[] {
+        get {
+            var found: Int[] = []
+            for one in all {
+                if one.kind == .SubscriptionID, case .Number(let number) = one.value {
+                    found.append(number)
+                }
+            }
+
+            return found
+        }
+        set {
+            remove(.SubscriptionID)
+            for number in newValue {
+                all.append(MqttProperty { kind: .SubscriptionID, value: .Number(number) })
+            }
+        }
+    }
+
+    /// The program's own, in their order. A name may be there more than once.
+    public var user: (String, String)[] {
+        get {
+            var found: (String, String)[] = []
+            for one in all {
+                if case .Pair(let name, let value) = one.value {
+                    found.append((name, value))
+                }
+            }
+
+            return found
+        }
+        set {
+            remove(.User)
+            for (name, value) in newValue {
+                all.append(MqttProperty { kind: .User, value: .Pair(name, value) })
+            }
+        }
+    }
+
+    // ---- By their kind -------------------------------------------------------
+
+    fn number(_ kind: PropertyKind) -> Int? {
+        for one in all {
+            if one.kind == kind, case .Number(let number) = one.value {
+                return number
+            }
+        }
+
+        return none
+    }
+
+    fn text(_ kind: PropertyKind) -> String? {
+        for one in all {
+            if one.kind == kind, case .Text(let text) = one.value {
+                return text
+            }
+        }
+
+        return none
+    }
+
+    fn bytes(_ kind: PropertyKind) -> U8[]? {
+        for one in all {
+            if one.kind == kind, case .Bytes(let bytes) = one.value {
+                return bytes
+            }
+        }
+
+        return none
+    }
+
+    mutating fn set(_ kind: PropertyKind, number: Int?) {
+        remove(kind)
+        if let number {
+            all.append(MqttProperty { kind: kind, value: .Number(number) })
+        }
+    }
+
+    mutating fn set(_ kind: PropertyKind, text: String?) {
+        remove(kind)
+        if let text {
+            all.append(MqttProperty { kind: kind, value: .Text(text) })
+        }
+    }
+
+    mutating fn set(_ kind: PropertyKind, bytes: U8[]?) {
+        remove(kind)
+        if let bytes {
+            all.append(MqttProperty { kind: kind, value: .Bytes(bytes) })
+        }
+    }
+
+    // Rounded up, and no more than there is room for.
+    static fn wholeSeconds(_ duration: Duration) -> Int {
+        let milliseconds = duration.totalMilliseconds
+        return ((milliseconds + 999) / 1000).clamped(to: 0...0xFFFF_FFFF)
+    }
+
+    mutating fn remove(_ kind: PropertyKind) {
+        all = all.filter { $0.kind != kind }
+    }
+}

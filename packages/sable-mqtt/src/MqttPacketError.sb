@@ -1,0 +1,32 @@
+module Mqtt
+
+/// Why a packet cannot be read, or cannot be written. The connection it came
+/// on is of no more use.
+///
+/// What it says holds nothing the other side sent.
+///
+/// ```sable
+/// var decoder = MqttDecoder(.Mqtt5)
+/// do {
+///     _ = try decoder.next([0x00, 0x00])
+/// } catch {
+///     assert(error.reason == .malformedPacket)
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct MqttPacketError: Error {
+    /// What 5.0 has to tell the other side.
+    public let reason: MqttReasonCode
+    public let what: String
+
+    init(_ reason: MqttReasonCode, _ what: String) {
+        self.reason = reason
+        self.what = what
+    }
+
+    static fn malformed(_ what: String) -> MqttPacketError => MqttPacketError(.malformedPacket, what)
+
+    static fn misplaced(_ what: String) -> MqttPacketError => MqttPacketError(.protocolError, what)
+
+    public fn description() -> String => what
+}

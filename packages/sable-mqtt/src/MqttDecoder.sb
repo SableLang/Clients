@@ -1,0 +1,373 @@
+module Mqtt
+
+import Sable.Text
+import Sable.Time
+
+/// Takes packets out of bytes, which may end anywhere within one.
+///
+/// A packet that is not in the protocol's form is refused, and so is one that is
+/// longer than the limit, before more of it is waited for. What the packets mean
+/// together, such as an answer to nothing, is not its to see.
+///
+/// ```sable
+/// var decoder = MqttDecoder(.Mqtt311)
+/// let all: U8[] = [0x40, 2, 0, 7, 0xD0]
+/// assert((try! decoder.next(all[0..<3])) == none)
+/// let (packet, count) = (try! decoder.next(all))!
+/// assert(packet == .PubAck(MqttAck(7)) && count == 4)
+/// ```
+public struct MqttDecoder: Sendable {
+    /// What the packets are in. None at a server until CONNECT says it, and
+    /// until then no other packet is taken.
+    public var version: MqttVersion?
+
+    /// The longest packet, with its first bytes. 256 MiB is the most there is.
+    public var maximumByteCount: Int
+
+    public init(_ version: MqttVersion?, maximumByteCount: Int = 5 + 0xFFF_FFFF) {
+        self.version = version
+        self.maximumByteCount = maximumByteCount
+    }
+
+    /// The packet the bytes begin with, and how many of them it is; none where
+    /// they end before it does.
+    ///
+    /// After an error no more can be read.
+    public mutating fn next(_ bytes: U8[:]) throws(MqttPacketError) -> (MqttPacket, Int)? {
+        guard let count = try byteCount(bytes) else {
+            return none
+        }
+
+        return bytes.count < count ? none : (try packet(bytes[0..<count]), count)
+    }
+
+    // How long the packet is that the bytes begin with; none where they do not
+    // say so yet.
+    fn byteCount(_ bytes: U8[:]) throws(MqttPacketError) -> Int? {
+        guard let first = bytes.first else {
+            return none
+        }
+
+        _ = try type(first)
+        var length = 0
+        for i in 1...4 {
+            if i == bytes.count {
+                return none
+            }
+
+            length |= Int(bytes[i] & 0x7F) << (7 * (i - 1))
+            if bytes[i] < 0x80 {
+                if bytes[i] == 0 && i > 1 {
+                    throw .malformed("a length with more bytes than it needs")
+                }
+
+                if length + i + 1 > maximumByteCount {
+                    throw MqttPacketError(.packetTooLarge, "a packet of \(length + i + 1) bytes where \(maximumByteCount) is the most")
+                }
+
+                return length + i + 1
+            }
+        }
+
+        throw .malformed("a length of more than four bytes")
+    }
+
+    fn type(_ first: U8) throws(MqttPacketError) -> PacketType {
+        guard let type = PacketType.of(number: first >> 4), type != .Auth || version != .Mqtt311 else {
+            throw .malformed("a packet of a type there is not")
+        }
+
+        if type != .Publish && (first & 15) != type.flags {
+            throw .malformed("a \(type.name) with bits that are to be 0")
+        }
+
+        if version == none && type != .Connect {
+            throw .misplaced("a \(type.name) before CONNECT")
+        }
+
+        return type
+    }
+
+    // That of all the bytes.
+    mutating fn packet(_ bytes: U8[:]) throws(MqttPacketError) -> MqttPacket {
+        let type = try type(bytes[0])
+        var start = 2
+        while bytes[start - 1] >= 0x80 {
+            start += 1
+        }
+
+        var reader = PacketReader(bytes[start...], type)
+        let packet: MqttPacket = match type {
+            case .Connect        => .Connect(try connect(&reader))
+            case .ConnAck        => .ConnAck(try connAck(&reader))
+            case .Publish        => .Publish(try publish(&reader, bytes[0]))
+            case .PubAck         => .PubAck(try ack(&reader))
+            case .PubRec         => .PubRec(try ack(&reader))
+            case .PubRel         => .PubRel(try ack(&reader))
+            case .PubComp        => .PubComp(try ack(&reader))
+            case .Subscribe      => .Subscribe(try subscribe(&reader))
+            case .SubAck         => .SubAck(try subAck(&reader))
+            case .Unsubscribe    => .Unsubscribe(try unsubscribe(&reader))
+            case .UnsubAck       => .UnsubAck(try subAck(&reader))
+            case .PingResp       => .PingResp
+            case .Disconnect     => .Disconnect(try notice(&reader))
+            case .Auth           => .Auth(try notice(&reader))
+            case .PingReq, .Will => .PingReq
+        }
+
+        if !reader.isAtEnd {
+            throw .malformed("a \(type.name) with more after its end")
+        }
+
+        return packet
+    }
+
+    // ---- Each ----------------------------------------------------------------
+
+    mutating fn connect(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttConnect {
+        if version != none {
+            throw .misplaced("a second CONNECT")
+        }
+
+        let name = try reader.text()
+        let level = try reader.u8()
+        guard name == "MQTT" && (level == 4 || level == 5) else {
+            if name == "MQTT" || name == "MQIsdp" {
+                throw MqttPacketError(.unsupportedProtocolVersion, "a version of the protocol that is not known")
+            }
+
+            throw .malformed("a CONNECT of another protocol")
+        }
+
+        let version: MqttVersion = level == 5 ? .Mqtt5 : .Mqtt311
+        let flags = try reader.u8()
+        let (hasUserName, hasPassword, hasWill) = ((flags & 0x80) != 0, (flags & 0x40) != 0, (flags & 4) != 0)
+        guard (flags & 1) == 0, let quality = MqttQuality.of(level: flags >> 3 & 3), hasWill || (flags & 0x38) == 0 else {
+            throw .malformed("a CONNECT with bits that are to be 0")
+        }
+
+        if hasPassword && !hasUserName && version == .Mqtt311 {
+            throw .malformed("a CONNECT with a password and no user name")
+        }
+
+        var connect = MqttConnect(version)
+        connect.isClean = (flags & 2) != 0
+        let keepAlive = try reader.u16()
+        connect.keepAlive = keepAlive == 0 ? none : .seconds(keepAlive)
+        if version.hasProperties {
+            connect.properties = try reader.properties(of: .Connect)
+            if connect.properties.authenticationData != none && connect.properties.authenticationMethod == none {
+                throw .misplaced("what is to authenticate, without the way it does")
+            }
+        }
+
+        connect.clientID = try reader.text()
+        if connect.clientID.isEmpty && !connect.isClean && version == .Mqtt311 {
+            throw MqttPacketError(.clientIDNotValid, "a CONNECT for an old session without the client's ID")
+        }
+
+        if hasWill {
+            let properties = version.hasProperties ? try reader.properties(of: .Will) : MqttProperties()
+            var will = MqttMessage(try topic(&reader))
+            will.payload = (try reader.binary()).toArray()
+            will.quality = quality
+            will.isRetained = (flags & 0x20) != 0
+            will.properties = properties
+            try checkResponseTopic(properties)
+            connect.lastWill = will
+        }
+
+        connect.userName = hasUserName ? try reader.text() : none
+        connect.password = hasPassword ? (try reader.binary()).toArray() : none
+        self.version = version
+        return connect
+    }
+
+    fn connAck(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttConnAck {
+        let flags = try reader.u8()
+        if flags > 1 {
+            throw .malformed("a CONNACK with bits that are to be 0")
+        }
+
+        var answer = MqttConnAck()
+        if hasProperties {
+            answer.reason = try reader.reason()
+            answer.properties = try reader.properties(of: .ConnAck)
+        } else {
+            guard let reason = MqttReasonCode.of(connectCode: U8(try reader.u8())) else {
+                throw .malformed("a CONNACK with a reason it cannot have")
+            }
+
+            answer.reason = reason
+        }
+
+        answer.hasSession = flags == 1
+        if answer.hasSession && answer.reason != .success {
+            throw .misplaced("a CONNACK that refuses, and has a session")
+        }
+
+        return answer
+    }
+
+    fn publish(_ reader: inout PacketReader, _ first: U8) throws(MqttPacketError) -> MqttPublish {
+        guard let quality = MqttQuality.of(level: Int(first >> 1 & 3)) else {
+            throw .malformed("a PUBLISH at level 3")
+        }
+
+        let isDuplicate = (first & 8) != 0
+        if isDuplicate && quality == .AtMostOnce {
+            throw .malformed("a PUBLISH at level 0 that is sent again")
+        }
+
+        let topic = try reader.text()
+        let packetID = quality == .AtMostOnce ? 0 : try reader.packetID()
+        var message = MqttMessage(topic)
+        if hasProperties {
+            message.properties = try reader.properties(of: .Publish)
+            try checkResponseTopic(message.properties)
+        }
+
+        // Only a number can stand for it.
+        if topic.isEmpty && message.properties.topicAlias == none {
+            throw .misplaced("a PUBLISH without a topic")
+        }
+
+        if !topic.isEmpty && !MqttTopic.isValid(topic) {
+            throw MqttPacketError(.topicNameInvalid, "a PUBLISH to a topic with wildcards")
+        }
+
+        message.payload = reader.bytes[reader.at...].toArray()
+        reader.at = reader.bytes.count
+        message.quality = quality
+        message.isRetained = (first & 1) != 0
+        var publish = MqttPublish(message, packetID: packetID)
+        publish.isDuplicate = isDuplicate
+        return publish
+    }
+
+    fn ack(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttAck {
+        var ack = MqttAck(try reader.packetID())
+        if hasProperties && !reader.isAtEnd {
+            ack.reason = try reader.reason()
+            if !reader.isAtEnd {
+                ack.properties = try reader.properties(of: reader.type)
+            }
+        }
+
+        return ack
+    }
+
+    fn subscribe(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttSubscribe {
+        var subscribe = MqttSubscribe(try reader.packetID(), [])
+        if hasProperties {
+            subscribe.properties = try reader.properties(of: .Subscribe)
+        }
+
+        while !reader.isAtEnd {
+            let filter = try filter(&reader)
+            let options = try reader.u8()
+            guard let quality = MqttQuality.of(level: options & 3), (options & (hasProperties ? 0xC0 : 0xFC)) == 0 else {
+                throw .malformed("a SUBSCRIBE with bits that are to be 0")
+            }
+
+            guard let retained = MqttRetainedDelivery.of(number: U8(options >> 4)) else {
+                throw .misplaced("a SUBSCRIBE with a way for kept messages that there is not")
+            }
+
+            var request = MqttSubscriptionRequest(filter, quality)
+            request.skipsOwn = (options & 4) != 0
+            request.keepsRetained = (options & 8) != 0
+            request.retained = retained
+            if request.skipsOwn && filter.hasPrefix(MqttTopic.sharedPrefix) {
+                throw .misplaced("a shared subscription without the client's own messages")
+            }
+
+            subscribe.requests.append(request)
+        }
+
+        if subscribe.requests.isEmpty {
+            throw .misplaced("a SUBSCRIBE to nothing")
+        }
+
+        return subscribe
+    }
+
+    fn unsubscribe(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttUnsubscribe {
+        var unsubscribe = MqttUnsubscribe(try reader.packetID(), [])
+        if hasProperties {
+            unsubscribe.properties = try reader.properties(of: .Unsubscribe)
+        }
+
+        while !reader.isAtEnd {
+            unsubscribe.filters.append(try filter(&reader))
+        }
+
+        if unsubscribe.filters.isEmpty {
+            throw .misplaced("an UNSUBSCRIBE from nothing")
+        }
+
+        return unsubscribe
+    }
+
+    fn subAck(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttSubAck {
+        var answer = MqttSubAck(try reader.packetID(), [])
+        if hasProperties {
+            answer.properties = try reader.properties(of: reader.type)
+        } else if reader.type == .UnsubAck {
+            return answer
+        }
+
+        while !reader.isAtEnd {
+            let reason = try reader.reason()
+            if !hasProperties && reason.value > 2 && reason != .unspecifiedError {
+                throw .malformed("a SUBACK with a reason it cannot have")
+            }
+
+            answer.reasons.append(reason)
+        }
+
+        if answer.reasons.isEmpty {
+            throw .misplaced("an answer about no subscription")
+        }
+
+        return answer
+    }
+
+    fn notice(_ reader: inout PacketReader) throws(MqttPacketError) -> MqttNotice {
+        var notice = MqttNotice()
+        if hasProperties && !reader.isAtEnd {
+            notice.reason = try reader.reason()
+            if !reader.isAtEnd {
+                notice.properties = try reader.properties(of: reader.type)
+            }
+        }
+
+        return notice
+    }
+
+    var hasProperties: Bool => version == .Mqtt5
+
+    fn topic(_ reader: inout PacketReader) throws(MqttPacketError) -> String {
+        let topic = try reader.text()
+        if !MqttTopic.isValid(topic) {
+            throw MqttPacketError(.topicNameInvalid, "a \(reader.type.name) to a topic that is none")
+        }
+
+        return topic
+    }
+
+    fn filter(_ reader: inout PacketReader) throws(MqttPacketError) -> String {
+        let filter = try reader.text()
+        if !MqttTopic.isValidFilter(filter) {
+            throw MqttPacketError(.topicFilterInvalid, "a \(reader.type.name) with a topic filter that is none")
+        }
+
+        return filter
+    }
+
+    fn checkResponseTopic(_ properties: MqttProperties) throws(MqttPacketError) {
+        if let topic = properties.responseTopic, !MqttTopic.isValid(topic) {
+            throw MqttPacketError(.topicNameInvalid, "a topic for the answer that is none")
+        }
+    }
+}

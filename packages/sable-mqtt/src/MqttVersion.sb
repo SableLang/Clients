@@ -1,0 +1,22 @@
+module Mqtt
+
+/// The version of the protocol a connection speaks. The client says which, and
+/// the server takes it or refuses the connection.
+///
+/// ```sable
+/// assert(MqttVersion.Mqtt5.hasProperties && !MqttVersion.Mqtt311.hasProperties)
+/// ```
+@derive(Equatable, Debug)
+public enum MqttVersion: Sendable {
+    /// 3.1.1, which every broker and device knows.
+    Mqtt311
+
+    /// 5.0, which says why something failed, and has properties.
+    Mqtt5
+
+    /// Whether packets have properties, and answers say why.
+    public var hasProperties: Bool => self == .Mqtt5
+
+    // As CONNECT has it.
+    var level: U8 => self == .Mqtt5 ? 5 : 4
+}

@@ -1,0 +1,19 @@
+module Mqtt
+
+/// An answer to one message: PUBACK, PUBREC, PUBREL or PUBCOMP. The reason is
+/// 5.0's alone, as in 3.1.1 there is no other than `success`.
+///
+/// ```sable
+/// assert(MqttAck(7).reason == .success)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttAck: Sendable {
+    public var packetID: Int
+    public var reason: MqttReasonCode
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ packetID: Int, _ reason: MqttReasonCode = .success) {
+        self.packetID = packetID
+        self.reason = reason
+    }
+}

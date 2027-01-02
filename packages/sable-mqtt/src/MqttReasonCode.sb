@@ -1,0 +1,194 @@
+module Mqtt
+
+/// What came of something, as the other side says it. 0x80 and above are
+/// errors.
+///
+/// MQTT 5.0 says it with every answer. 3.1.1 does for a connection and for a
+/// subscription alone, and there it is the nearest of these.
+///
+/// ```sable
+/// let code = MqttReasonCode.notAuthorized
+/// assert(code.isError && code.value == 0x87)
+/// assert(code.description() == "not allowed (0x87)")
+/// ```
+@derive(Equatable, Hashable)
+public struct MqttReasonCode: Sendable, Debug {
+    public let value: U8
+
+    public init(_ value: U8) {
+        self.value = value
+    }
+
+    public var isError: Bool => value >= 0x80
+
+    public static var success: MqttReasonCode => MqttReasonCode(0x00)
+    public static var grantedAtLeastOnce: MqttReasonCode => MqttReasonCode(0x01)
+    public static var grantedExactlyOnce: MqttReasonCode => MqttReasonCode(0x02)
+    public static var disconnectWithLastWill: MqttReasonCode => MqttReasonCode(0x04)
+    public static var noMatchingSubscribers: MqttReasonCode => MqttReasonCode(0x10)
+    public static var noSubscriptionExisted: MqttReasonCode => MqttReasonCode(0x11)
+    public static var continueAuthentication: MqttReasonCode => MqttReasonCode(0x18)
+    public static var reauthenticate: MqttReasonCode => MqttReasonCode(0x19)
+    public static var unspecifiedError: MqttReasonCode => MqttReasonCode(0x80)
+    public static var malformedPacket: MqttReasonCode => MqttReasonCode(0x81)
+    public static var protocolError: MqttReasonCode => MqttReasonCode(0x82)
+    public static var implementationSpecificError: MqttReasonCode => MqttReasonCode(0x83)
+    public static var unsupportedProtocolVersion: MqttReasonCode => MqttReasonCode(0x84)
+    public static var clientIDNotValid: MqttReasonCode => MqttReasonCode(0x85)
+    public static var badUserNameOrPassword: MqttReasonCode => MqttReasonCode(0x86)
+    public static var notAuthorized: MqttReasonCode => MqttReasonCode(0x87)
+    public static var serverUnavailable: MqttReasonCode => MqttReasonCode(0x88)
+    public static var serverBusy: MqttReasonCode => MqttReasonCode(0x89)
+    public static var banned: MqttReasonCode => MqttReasonCode(0x8A)
+    public static var serverShuttingDown: MqttReasonCode => MqttReasonCode(0x8B)
+    public static var badAuthenticationMethod: MqttReasonCode => MqttReasonCode(0x8C)
+    public static var keepAliveTimeout: MqttReasonCode => MqttReasonCode(0x8D)
+    public static var sessionTakenOver: MqttReasonCode => MqttReasonCode(0x8E)
+    public static var topicFilterInvalid: MqttReasonCode => MqttReasonCode(0x8F)
+    public static var topicNameInvalid: MqttReasonCode => MqttReasonCode(0x90)
+    public static var packetIDInUse: MqttReasonCode => MqttReasonCode(0x91)
+    public static var packetIDNotFound: MqttReasonCode => MqttReasonCode(0x92)
+    public static var receiveMaximumExceeded: MqttReasonCode => MqttReasonCode(0x93)
+    public static var topicAliasInvalid: MqttReasonCode => MqttReasonCode(0x94)
+    public static var packetTooLarge: MqttReasonCode => MqttReasonCode(0x95)
+    public static var messageRateTooHigh: MqttReasonCode => MqttReasonCode(0x96)
+    public static var quotaExceeded: MqttReasonCode => MqttReasonCode(0x97)
+    public static var administrativeAction: MqttReasonCode => MqttReasonCode(0x98)
+    public static var payloadFormatInvalid: MqttReasonCode => MqttReasonCode(0x99)
+    public static var retainNotSupported: MqttReasonCode => MqttReasonCode(0x9A)
+    public static var qualityNotSupported: MqttReasonCode => MqttReasonCode(0x9B)
+    public static var useAnotherServer: MqttReasonCode => MqttReasonCode(0x9C)
+    public static var serverMoved: MqttReasonCode => MqttReasonCode(0x9D)
+    public static var sharedSubscriptionsNotSupported: MqttReasonCode => MqttReasonCode(0x9E)
+    public static var connectionRateExceeded: MqttReasonCode => MqttReasonCode(0x9F)
+    public static var maximumConnectTime: MqttReasonCode => MqttReasonCode(0xA0)
+    public static var subscriptionIDsNotSupported: MqttReasonCode => MqttReasonCode(0xA1)
+    public static var wildcardSubscriptionsNotSupported: MqttReasonCode => MqttReasonCode(0xA2)
+
+    public fn description() -> String {
+        let digits = "0123456789ABCDEF".toArray()
+        return "\(text) (0x\(digits[Int(value >> 4)])\(digits[Int(value & 15)]))"
+    }
+
+    public fn debugDescription() -> String => description()
+
+    var text: String => match value {
+        case 0x00 => "done"
+        case 0x01 => "subscribed at level 1"
+        case 0x02 => "subscribed at level 2"
+        case 0x04 => "disconnected, and the last message is to be sent"
+        case 0x10 => "taken, and nobody is subscribed to it"
+        case 0x11 => "there was no such subscription"
+        case 0x18 => "the authentication goes on"
+        case 0x19 => "authenticate again"
+        case 0x80 => "failed"
+        case 0x81 => "a packet is not in the protocol's form"
+        case 0x82 => "a packet is not one that may come there"
+        case 0x83 => "refused for a reason of the server's own"
+        case 0x84 => "the version of the protocol is not known"
+        case 0x85 => "the client's ID is not allowed"
+        case 0x86 => "the user name or the password is wrong"
+        case 0x87 => "not allowed"
+        case 0x88 => "the server is not available"
+        case 0x89 => "the server is busy"
+        case 0x8A => "the client is banned"
+        case 0x8B => "the server is shutting down"
+        case 0x8C => "the way to authenticate is not known, or not the one begun with"
+        case 0x8D => "nothing came for longer than was agreed"
+        case 0x8E => "another connection has the client's ID"
+        case 0x8F => "the topic filter is not allowed"
+        case 0x90 => "the topic is not allowed"
+        case 0x91 => "the packet's number is in use"
+        case 0x92 => "the packet's number is not known"
+        case 0x93 => "more messages came at once than may"
+        case 0x94 => "the topic alias is not known, or too high"
+        case 0x95 => "a packet is longer than may be"
+        case 0x96 => "too much comes"
+        case 0x97 => "a limit is reached"
+        case 0x98 => "an administrator did it"
+        case 0x99 => "the message is not in the form it says"
+        case 0x9A => "the server keeps no messages"
+        case 0x9B => "the server has no such level of delivery"
+        case 0x9C => "another server is to be used for now"
+        case 0x9D => "another server is to be used from now on"
+        case 0x9E => "the server has no shared subscriptions"
+        case 0x9F => "too many connect at once"
+        case 0xA0 => "the connection was there for as long as it may"
+        case 0xA1 => "the server has no numbers for subscriptions"
+        case 0xA2 => "the server has no wildcards in subscriptions"
+        default   => "a reason that is not known"
+    }
+
+    // Whether a packet of the type may have it.
+    fn isAllowed(in type: PacketType) -> Bool => (packets & type.bit) != 0
+
+    // A bit for each type of packet.
+    var packets: Int => match value {
+        case 0x00 => 0xCAF4
+        case 0x01 => 0x0200
+        case 0x02 => 0x0200
+        case 0x04 => 0x4000
+        case 0x10 => 0x0030
+        case 0x11 => 0x0800
+        case 0x18 => 0x8000
+        case 0x19 => 0x8000
+        case 0x80 => 0x4A34
+        case 0x81 => 0x4004
+        case 0x82 => 0x4004
+        case 0x83 => 0x4A34
+        case 0x84 => 0x0004
+        case 0x85 => 0x0004
+        case 0x86 => 0x0004
+        case 0x87 => 0x4A34
+        case 0x88 => 0x0004
+        case 0x89 => 0x4004
+        case 0x8A => 0x0004
+        case 0x8B => 0x4000
+        case 0x8C => 0x4004
+        case 0x8D => 0x4000
+        case 0x8E => 0x4000
+        case 0x8F => 0x4A00
+        case 0x90 => 0x4034
+        case 0x91 => 0x0A30
+        case 0x92 => 0x00C0
+        case 0x93 => 0x4000
+        case 0x94 => 0x4000
+        case 0x95 => 0x4004
+        case 0x96 => 0x4000
+        case 0x97 => 0x4234
+        case 0x98 => 0x4000
+        case 0x99 => 0x4034
+        case 0x9A => 0x4004
+        case 0x9B => 0x4004
+        case 0x9C => 0x4004
+        case 0x9D => 0x4004
+        case 0x9E => 0x4200
+        case 0x9F => 0x4004
+        case 0xA0 => 0x4000
+        case 0xA1 => 0x4200
+        case 0xA2 => 0x4200
+        default   => 0
+    }
+
+    // ---- 3.1.1 ---------------------------------------------------------------
+
+    // Of a connection: what CONNACK has for it in 3.1.1.
+    var connectCode: U8 => match value {
+        case 0x00       => 0
+        case 0x84       => 1
+        case 0x85       => 2
+        case 0x86       => 4
+        case 0x87, 0x8A => 5
+        default         => 3
+    }
+
+    static fn of(connectCode: U8) -> MqttReasonCode? => match connectCode {
+        case 0  => .success
+        case 1  => .unsupportedProtocolVersion
+        case 2  => .clientIDNotValid
+        case 3  => .serverUnavailable
+        case 4  => .badUserNameOrPassword
+        case 5  => .notAuthorized
+        default => none
+    }
+}

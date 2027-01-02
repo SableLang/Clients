@@ -1,0 +1,20 @@
+module Mqtt
+
+/// The answer to SUBSCRIBE or UNSUBSCRIBE: a reason for each filter, in their
+/// order. In 3.1.1 there are none for UNSUBSCRIBE.
+///
+/// ```sable
+/// let answer = MqttSubAck(1, [.grantedAtLeastOnce, .notAuthorized])
+/// assert(answer.reasons[1].isError)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttSubAck: Sendable {
+    public var packetID: Int
+    public var reasons: MqttReasonCode[]
+    public var properties: MqttProperties = MqttProperties()
+
+    public init(_ packetID: Int, _ reasons: MqttReasonCode[]) {
+        self.packetID = packetID
+        self.reasons = reasons
+    }
+}
