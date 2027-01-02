@@ -1,0 +1,26 @@
+module Mqtt
+
+/// A message on its way to the server, as a `MqttSessionStore` keeps it.
+///
+/// ```sable
+/// let saved = MqttSavedMessage(id: 1, MqttMessage("a", "text"))
+/// assert(saved.packetID == none && !saved.isReceived)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttSavedMessage: Sendable {
+    /// Its own among all that are kept; later ones have greater.
+    public var id: Int
+    public var message: MqttMessage
+
+    /// The number it was sent with; none where it was not.
+    public var packetID: Int? = none
+
+    /// Whether the server has it, for one of level 2: then it has no payload any
+    /// more.
+    public var isReceived: Bool = false
+
+    public init(id: Int, _ message: MqttMessage) {
+        self.id = id
+        self.message = message
+    }
+}

@@ -3,6 +3,7 @@ module Redis
 import Sable.Concurrency
 import Sable.Math
 import Sable.Time
+import Wire
 
 // Holds the shared connection, makes it again when it is lost, and has those
 // beside it.

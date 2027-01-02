@@ -1,0 +1,46 @@
+module Mqtt
+
+/// What a `MqttSessionStore` holds: all changes so far, applied.
+///
+/// ```sable
+/// var session = MqttSavedSession()
+/// session.apply(.Received(packetID: 7))
+/// assert(session.received == [7])
+/// session.apply(.Released(packetID: 7))
+/// assert(session.received.isEmpty)
+/// ```
+@derive(Equatable, Debug)
+public struct MqttSavedSession: Sendable {
+    /// The messages to be sent, in their order.
+    public var messages: MqttSavedMessage[] = []
+
+    /// The numbers of messages of level 2 that came, and that the server may
+    /// send again.
+    public var received: Int[] = []
+
+    public init() { }
+
+    public mutating fn apply(_ change: MqttSessionChange) {
+        match change {
+            case .Saved(let message) => {
+                if let i = messages.lastIndex(where: { $0.id == message.id }) {
+                    messages[i] = message
+                } else {
+                    messages.append(message)
+                }
+            }
+            case .Removed(let id) => {
+                if let i = messages.firstIndex(where: { $0.id == id }) {
+                    messages.remove(at: i)
+                }
+            }
+            case .Received(let packetID) => {
+                if !received.contains(packetID) {
+                    received.append(packetID)
+                }
+            }
+            case .Released(let packetID) => received.removeAll(where: { $0 == packetID })
+            case .Forgotten              => received = []
+        }
+    }
+}

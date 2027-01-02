@@ -1,0 +1,506 @@
+module Mqtt
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Text
+import Sable.Time
+
+// All that is to be sent on a connection, and what was sent and has no answer
+// yet. It outlives the connection: what a session keeps of messages on their way
+// out is here, at a client and at a server.
+//
+// Messages go in the order they came. Those above level 0 wait for room, as the
+// other side says how many it takes at once; what is not a message does not.
+@immutable
+package final class SendQueue {
+    package let version: MqttVersion
+    let maximumCount: Int
+    let maximumByteCount: Int
+    let now: @Sendable () -> Duration
+    let state: Mutex<SendQueueState> = Mutex(SendQueueState())
+    let log: SessionLog?
+
+    // Woken as there may be something to send, and as there may be room.
+    let work: WaitList = WaitList()
+    let room: WaitList = WaitList()
+
+    // Woken as an answer is waited for, for whoever holds up reading.
+    let wanted: WaitList = WaitList()
+
+    // About as much as is written at once, unless one message has more.
+    static const batchByteCount: Int = 64 * 1024
+
+    init(_ version: MqttVersion, maximumCount: Int, maximumByteCount: Int, log: SessionLog?, now: @escaping @Sendable () -> Duration) {
+        self.version = version
+        self.maximumCount = maximumCount
+        self.maximumByteCount = maximumByteCount
+        self.log = log
+        self.now = now
+    }
+
+    package convenience init(_ version: MqttVersion, maximumCount: Int, maximumByteCount: Int, now: @escaping @Sendable () -> Duration) {
+        self.init(version, maximumCount: maximumCount, maximumByteCount: maximumByteCount, log: none, now: now)
+    }
+
+    // How many messages wait to be sent or answered.
+    package var count: Int => state.withLock { $0.count }
+
+    // Whether someone may wait for what the other side has to say.
+    var isAwaited: Bool => state.withLock { state in
+        return !state.requests.isEmpty || !state.sent.isEmpty || state.waiting.contains(where: { $0.message.quality != .AtMostOnce })
+    }
+
+    // ---- What is to be sent --------------------------------------------------
+
+    // Whether it was taken: false where there is no room.
+    package fn offer(_ message: Outgoing) throws(MqttClientError) -> Bool {
+        let (isTaken, failure) = state.withLock { (state: inout SendQueueState) -> (Bool, MqttClientError?) in
+            if let failure = state.failure {
+                return (false, failure)
+            }
+
+            // One that is longer than all there is room for goes when it is alone.
+            if state.count > 0 && (state.count >= self.maximumCount || state.byteCount + message.byteCount > self.maximumByteCount) {
+                return (false, none)
+            }
+
+            self.append(&state, message)
+            return (true, none)
+        }
+
+        if let failure {
+            throw failure
+        }
+
+        if isTaken {
+            work.wakeAll()
+            if message.message.quality != .AtMostOnce {
+                wanted.wakeAll()
+            }
+        }
+
+        return isTaken
+    }
+
+    fn append(_ state: inout SendQueueState, _ given: Outgoing) {
+        var message = given
+        state.lastMessage += 1
+        message.id = state.lastMessage
+        state.waiting.append(message)
+        state.byteCount += message.byteCount
+        if let log, message.message.quality != .AtMostOnce {
+            log.add(.Saved(message.saved))
+        }
+    }
+
+    // Waits for room.
+    async fn add(_ message: Outgoing) throws {
+        while true {
+            let ticket = room.ticket
+            if try offer(message) {
+                break
+            }
+
+            await room.parkCancellably(since: ticket)
+            try Task.checkCancellation()
+        }
+
+        // Where there is no connection nobody else does.
+        if let log, message.message.quality != .AtMostOnce {
+            try await log.flush()
+        }
+    }
+
+    // The oldest that waits let go of, for room: none where all were sent.
+    @discardable
+    package fn dropOldest() -> MqttMessage? {
+        return state.withLock { (state: inout SendQueueState) in
+            guard let first = state.waiting.removeFirst() else {
+                return none
+            }
+
+            self.forget(&state, first)
+            return first.message
+        }
+    }
+
+    // A message that is in neither of the lists any more.
+    fn forget(_ state: inout SendQueueState, _ message: Outgoing) {
+        state.byteCount -= message.byteCount
+        if let log, message.message.quality != .AtMostOnce {
+            log.add(.Removed(id: message.id))
+        }
+    }
+
+    // Lets go of a message nobody waits for any more; it goes on if it was sent.
+    fn cancel(_ answer: Oneshot<Outcome<MqttReasonCode, MqttClientError>>) {
+        state.withLock { (state: inout SendQueueState) in
+            for i in 0..<state.waiting.count {
+                if state.waiting[i].answer === answer {
+                    self.forget(&state, state.waiting.remove(at: i))
+                    break
+                }
+            }
+        }
+
+        room.wakeAll()
+    }
+
+    // A packet that is no message. It goes before the messages that wait.
+    package fn send(_ packet: MqttPacket) {
+        state.withLock { (state: inout SendQueueState) in
+            if state.isOpen {
+                state.packets.append(packet)
+            }
+        }
+
+        work.wakeAll()
+    }
+
+    // One with a number of its own, by which its answer is known; none where
+    // there is no connection, which is the only one it is for.
+    fn request(_ make: (Int) -> MqttPacket) -> Int? {
+        let packetID = state.withLock { (state: inout SendQueueState) -> Int? in
+            if !state.isOpen || state.isEnding {
+                return none
+            }
+
+            let packetID = state.takeID()
+            state.requests.insert(packetID)
+            state.packets.append(make(packetID))
+            return packetID
+        }
+
+        work.wakeAll()
+        wanted.wakeAll()
+        return packetID
+    }
+
+    // ---- The connection ------------------------------------------------------
+
+    // What a store had.
+    fn restore(_ messages: MqttSavedMessage[]) {
+        let time = now()
+        state.withLock { (state: inout SendQueueState) in
+            for saved in messages {
+                var one = Outgoing(saved.message, since: time)
+                one.id = saved.id
+                state.lastMessage = state.lastMessage.max(saved.id)
+                state.byteCount += one.byteCount
+                if let packetID = saved.packetID {
+                    one.packetID = packetID
+                    one.state = saved.isReceived ? .Received : .Sent
+                    state.sent[packetID] = one
+                } else {
+                    state.waiting.append(one)
+                }
+            }
+        }
+    }
+
+    // There is one. With the session the other side had, what has no answer is
+    // sent again. Without it, so is what may come twice; of the others nobody can
+    // say whether they arrived.
+    package fn open(hasSession: Bool, _ peer: PeerLimits) {
+        let lost = state.withLock { (state: inout SendQueueState) in
+            state.isOpen = true
+            state.isEnding = false
+            state.last = none
+            state.peer = peer
+            state.hasSession = hasSession
+            state.aliases = TopicAliases(maximum: peer.topicAliasMaximum)
+            state.again = Deque()
+            var lost: Outgoing[] = []
+            for one in state.sent.values.toArray().sorted(byKey: { $0.id }) {
+                if hasSession || one.message.quality == .AtLeastOnce {
+                    state.again.append(one.packetID)
+                } else {
+                    state.sent.remove(one.packetID)
+                    self.forget(&state, one)
+                    if one.state != .Received {
+                        lost.append(one)
+                    } else {
+                        // It arrived: the other side has said so.
+                        one.answer?.send(.Ok(.success))
+                    }
+                }
+            }
+
+            return lost
+        }
+
+        for one in lost {
+            one.answer?.send(.Err(.Lost(why: "the server lost the session")))
+        }
+
+        work.wakeAll()
+        room.wakeAll()
+    }
+
+    // There is none any more. What was only for it is gone.
+    package fn close() {
+        state.withLock { (state: inout SendQueueState) in
+            state.requests = Set()
+            state.packets = Deque()
+            state.again = Deque()
+            state.isOpen = false
+        }
+
+        work.wakeAll()
+    }
+
+    // No message is taken for as long as it has the failure, and those that were
+    // not sent fail by it. Those that were go on with the next connection, unless
+    // there is none; but nobody waits for them any more.
+    package fn fail(_ failure: MqttClientError?, isOver: Bool = false) {
+        let (waiting, sent) = state.withLock { (state: inout SendQueueState) -> (Outgoing[], Outgoing[]) in
+            state.failure = failure
+            if failure == none {
+                return ([], [])
+            }
+
+            let waiting = state.waiting.toArray()
+            state.waiting = Deque()
+
+            // At the end they stay in the store.
+            for one in waiting {
+                if isOver {
+                    state.byteCount -= one.byteCount
+                } else {
+                    self.forget(&state, one)
+                }
+            }
+
+            let sent = state.sent.values.toArray()
+            if !isOver {
+                for one in sent {
+                    state.sent[one.packetID]!.answer = none
+                }
+
+                return (waiting, sent)
+            }
+
+            state.sent = [:]
+            state.again = Deque()
+            state.byteCount = 0
+            return (waiting, sent)
+        }
+
+        if let failure {
+            for one in waiting {
+                one.answer?.send(.Err(failure))
+            }
+
+            for one in sent {
+                one.answer?.send(.Err(.Lost(why: failure.description())))
+            }
+        }
+
+        room.wakeAll()
+        work.wakeAll()
+    }
+
+    // This packet is the last, after what waits or at once.
+    package fn end(with packet: MqttPacket?, flushes: Bool) {
+        state.withLock { (state: inout SendQueueState) in
+            if !state.isEnding {
+                state.last = packet
+                state.flushes = flushes
+                state.isEnding = true
+            }
+        }
+
+        work.wakeAll()
+    }
+
+    // Writes what is to be sent at the buffer's end, waited for: false once
+    // there will be no more.
+    package async fn take(into buffer: inout ByteBuffer) -> Bool {
+        while true {
+            let ticket = work.ticket
+            var told: (Oneshot<Outcome<MqttReasonCode, MqttClientError>>, MqttClientError?)[] = []
+            let (goesOn, hasRoom) = state.withLock { (state: inout SendQueueState) in
+                self.fill(&state, &buffer, &told)
+            }
+
+            for (answer, failure) in told {
+                if let failure {
+                    answer.send(.Err(failure))
+                } else {
+                    answer.send(.Ok(.success))
+                }
+            }
+
+            if hasRoom {
+                room.wakeAll()
+            }
+
+            if !goesOn || !buffer.isEmpty {
+                return goesOn
+            }
+
+            await work.parkCancellably(since: ticket)
+            if Task.isCanceled {
+                return false
+            }
+        }
+    }
+
+    // Whether there is more to come, and whether there is more room than before.
+    // Who is to be told of what is added to 'told'.
+    fn fill(_ state: inout SendQueueState, _ buffer: inout ByteBuffer, _ told: inout (Oneshot<Outcome<MqttReasonCode, MqttClientError>>, MqttClientError?)[]) -> (Bool, Bool) {
+        if !state.isOpen {
+            return (false, false)
+        }
+
+        // What is not a message was made here, and can be written.
+        while let packet = state.packets.removeFirst() {
+            try? packet.encode(into: &buffer, version)
+        }
+
+        var hasRoom = false
+        if !state.isEnding || state.flushes {
+            let time = state.waiting.isEmpty && state.again.isEmpty ? .zero : now()
+            while buffer.count < Self.batchByteCount, let packetID = state.again.removeFirst() {
+                guard let one = state.sent[packetID] else {
+                    continue
+                }
+
+                if one.state == .Received {
+                    try? MqttPacket.PubRel(MqttAck(packetID)).encode(into: &buffer, version)
+                } else {
+                    _ = write(one, time, &state, &buffer, isDuplicate: state.hasSession)
+                }
+            }
+
+            while buffer.count < Self.batchByteCount && state.again.isEmpty, var one = state.waiting.first {
+                let hasNumber = one.message.quality != .AtMostOnce
+                if hasNumber && !state.hasWindow {
+                    break
+                }
+
+                state.waiting.removeFirst()
+                var failure = refusal(one, time, state.peer)
+                if failure == none {
+                    if hasNumber {
+                        one.packetID = state.takeID()
+                        one.state = .Sent
+                    }
+
+                    failure = write(one, time, &state, &buffer, isDuplicate: false)
+                }
+
+                if failure == none && hasNumber {
+                    state.sent[one.packetID] = one
+                    log?.add(.Saved(one.saved))
+                    continue
+                }
+
+                forget(&state, one)
+                hasRoom = true
+                if let answer = one.answer {
+                    told.append((answer, failure))
+                }
+            }
+        }
+
+        // Those that wait for an answer are not waited for.
+        let isDone = !state.flushes || state.again.isEmpty && (state.waiting.isEmpty || state.waiting[0].message.quality != .AtMostOnce && !state.hasWindow)
+        if state.isEnding && isDone {
+            if let last = state.last {
+                try? last.encode(into: &buffer, version)
+            }
+
+            state.isOpen = false
+            return (false, hasRoom)
+        }
+
+        return (true, hasRoom)
+    }
+
+    // Why it is not sent, if it is not.
+    fn refusal(_ one: Outgoing, _ time: Duration, _ peer: PeerLimits) -> MqttClientError? {
+        if let expiry = one.message.properties.messageExpiry, time - one.since >= expiry {
+            return .Expired
+        }
+
+        if one.message.quality.level > peer.maximumQuality.level {
+            return .NotAvailable(what: "the server takes no messages above level \(peer.maximumQuality.level)")
+        }
+
+        return one.message.isRetained && !peer.isRetainAvailable ? .NotAvailable(what: "the server keeps no messages") : none
+    }
+
+    fn write(_ one: Outgoing, _ time: Duration, _ state: inout SendQueueState, _ buffer: inout ByteBuffer, isDuplicate: Bool) -> MqttClientError? {
+        var publish = MqttPublish(one.message, packetID: one.packetID)
+        publish.isDuplicate = isDuplicate
+        if version.hasProperties {
+            if let expiry = one.message.properties.messageExpiry {
+                let left = expiry - (time - one.since)
+                publish.message.properties.messageExpiry = left > .zero ? left : .seconds(1)
+            }
+
+            state.aliases.shorten(&publish.message)
+        }
+
+        do {
+            try PacketEncoder(version, maximumByteCount: state.peer.maximumPacketByteCount).encode(publish, into: &buffer)
+        } catch {
+            // Its topic's number was not told.
+            state.aliases.forget(one.message.topic)
+            return .Packet(error)
+        }
+
+        return none
+    }
+
+    // ---- The answers ---------------------------------------------------------
+
+    // Whether the answer was to be expected. An answer to nothing is no error for
+    // a message: the other side may answer what it was sent twice.
+    @discardable
+    package fn answered(_ packet: MqttPacket) -> Bool {
+        let (isKnown, answer, reason) = state.withLock { (state: inout SendQueueState) in
+            match packet {
+                case .PubAck(let ack)  => return self.finish(&state, ack, .AtLeastOnce)
+                case .PubComp(let ack) => return self.finish(&state, ack, .ExactlyOnce)
+                case .PubRec(let ack) => {
+                    guard var one = state.sent[ack.packetID], one.message.quality == .ExactlyOnce else {
+                        state.packets.append(.PubRel(MqttAck(ack.packetID, self.version.hasProperties ? .packetIDNotFound : .success)))
+                        return (false, none, ack.reason)
+                    }
+
+                    if ack.reason.isError {
+                        return self.finish(&state, ack, .ExactlyOnce)
+                    }
+
+                    // The other side has it: what it says is not needed again.
+                    state.byteCount -= one.message.payload.count
+                    one.message.payload = []
+                    one.state = .Received
+                    state.sent[ack.packetID] = one
+                    self.log?.add(.Saved(one.saved))
+                    state.packets.append(.PubRel(MqttAck(ack.packetID)))
+                    return (true, none, ack.reason)
+                }
+                case .SubAck(let ack), .UnsubAck(let ack) => return (state.requests.remove(ack.packetID), none, .success)
+                default                                   => return (false, none, .success)
+            }
+        }
+
+        answer?.send(.Ok(reason))
+        work.wakeAll()
+        room.wakeAll()
+        return isKnown
+    }
+
+    fn finish(_ state: inout SendQueueState, _ ack: MqttAck, _ quality: MqttQuality) -> (Bool, Oneshot<Outcome<MqttReasonCode, MqttClientError>>?, MqttReasonCode) {
+        guard let one = state.sent[ack.packetID], one.message.quality == quality else {
+            return (false, none, ack.reason)
+        }
+
+        state.sent.remove(ack.packetID)
+        forget(&state, one)
+        return (true, one.answer, ack.reason)
+    }
+}

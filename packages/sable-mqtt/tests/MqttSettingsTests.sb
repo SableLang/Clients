@@ -1,0 +1,47 @@
+module MqttSettingsTests
+
+import Mqtt
+import Sable.Testing
+import Sable.Time
+
+@test(arguments: [
+    ("mqtt://localhost", "localhost:1883", MqttVersion.Mqtt5), ("mqtts://u:p%40@h", "u@h:8883", .Mqtt5), ("ws://h", "h:80/", .Mqtt5), ("wss://h:444/mqtt?version=3.1.1", "h:444/mqtt", .Mqtt311),
+    ("mqtt://[::1]:5/?version=5.0", "[::1]:5", .Mqtt5),
+])
+fn whatAnAddressSays(_ text: String, _ description: String, _ version: MqttVersion) throws {
+    let settings = try MqttSettings.parse(text)
+    expect(settings.description() == description && settings.version == version)
+}
+
+@test
+fn whatIsInItsQuery() throws {
+    let settings = try MqttSettings.parse("mqtt://u:p%2Fw@h?client_id=a%26b&keep_alive=5")
+    expect(settings.clientID == "a&b" && settings.keepAlive == .seconds(5) && settings.password == "p/w")
+    expect((try MqttSettings.parse("mqtt://h?keep_alive=0")).keepAlive == none)
+    expect(!settings.debugDescription().contains("p/w"))
+}
+
+@test(arguments: [
+    "h", "http://h", "mqtt://", "mqtt://h/path", "mqtt://h#x", "mqtt://h?version=4", "mqtt://h?keep_alive=x", "mqtt://h?keep_alive=65536", "mqtt://h?secret=hunter2", "mqtt://:hunter2@h?version=3.1.1",
+])
+fn whatIsNoAddress(_ text: String) {
+    let error = expectThrows(MqttClientError.self) { _ = try MqttSettings.parse(text) }
+    expect(!error!.description().contains("hunter2"))
+}
+
+@test
+async fn settingsThatDoNotGoTogether() {
+    let changes: ((inout MqttSettings) -> ())[] = [
+        { $0.sessionLifetime = .hours(1) }, { $0.receiveMaximum = 0 }, { $0.sendMaximum = 0 }, { $0.maximumUnreadMessages = 0 }, { $0.keepAlive = .milliseconds(5) }, { $0.lastWill = MqttMessage("a/#") },
+        { $0.topicAliasMaximum = 65536 },
+    ]
+    for change in changes {
+        var settings = MqttSettings(host: "localhost")
+        change(&settings)
+        let given = settings
+        let error = await expectThrows(MqttClientError.self) { _ = try await MqttClient.connect(given) }
+        guard case .Some(.Settings(_)) = error else {
+            fail("\(error:?)")
+        }
+    }
+}

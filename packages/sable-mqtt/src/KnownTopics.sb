@@ -1,0 +1,38 @@
+module Mqtt
+
+// The topics the other side has numbers for, in this connection.
+package struct KnownTopics {
+    package let maximum: Int
+    var topics: String[] = []
+
+    package init(maximum: Int) {
+        self.maximum = maximum
+    }
+
+    // The topic put in the place of its number.
+    package mutating fn restore(_ message: inout MqttMessage) throws(MqttPacketError) {
+        guard let number = message.properties.topicAlias else {
+            return
+        }
+
+        message.properties.topicAlias = none
+        if number > maximum {
+            throw MqttPacketError(.topicAliasInvalid, "a topic alias above the \(maximum) that may be")
+        }
+
+        if !message.topic.isEmpty {
+            while topics.count < number {
+                topics.append("")
+            }
+
+            topics[number - 1] = message.topic
+            return
+        }
+
+        if number > topics.count || topics[number - 1].isEmpty {
+            throw MqttPacketError(.protocolError, "a topic alias that stands for nothing")
+        }
+
+        message.topic = topics[number - 1]
+    }
+}

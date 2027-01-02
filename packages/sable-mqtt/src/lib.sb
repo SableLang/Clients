@@ -10,8 +10,10 @@ module Mqtt
 // be by themselves is checked there, in both directions; what they mean together
 // is not.
 //
-// Planned: the client (#50), sessions that survive a lost connection (#51),
-// benchmarks (#52), and a server in the module `Mqtt.Server` (#102).
+// `MqttClient` is over them (#50). What outlives its connection (#51) is in
+// `SendQueue`, for what goes out, in `Receipts`, for what came and is to be
+// answered, and in `SubscriptionHub`; `ClientLink` is one connection, and
+// `ClientKeeper` makes the next.
 //
-// This file is the module's index and declares nothing: each type has a file
-// of its own, named after it.
+// Planned: benchmarks (#52), and a server in the module `Mqtt.Server` (#102).
+// Of 5.0 there is no authentication beyond user names and certificates.

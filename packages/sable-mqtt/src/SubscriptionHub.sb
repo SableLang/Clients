@@ -1,0 +1,287 @@
+module Mqtt
+
+import Sable.Collections
+import Sable.Concurrency
+
+// A client's subscriptions: asks the server for them, again where it has lost
+// them, and gives each what is for it.
+@immutable
+final class SubscriptionHub {
+    let settings: MqttSettings
+    let queue: SendQueue
+    let receipts: Receipts
+    let state: Mutex<HubState> = Mutex(HubState())
+
+    init(_ settings: MqttSettings, _ queue: SendQueue, _ receipts: Receipts) {
+        self.settings = settings
+        self.queue = queue
+        self.receipts = receipts
+    }
+
+    // ---- What the server is asked for ----------------------------------------
+
+    // The levels the server gives, once it has the subscription.
+    async fn add(_ mailbox: SubscriptionMailbox) throws -> MqttQuality[] {
+        try start(mailbox)
+        guard let outcome = await mailbox.granted.receive() else {
+            remove(mailbox, unsubscribes: true)
+            throw CancellationError()
+        }
+
+        return try outcome.get()
+    }
+
+    fn start(_ mailbox: SubscriptionMailbox) throws(MqttClientError) {
+        let failure = state.withLock { (state: inout HubState) -> MqttClientError? in
+            if let failure = state.failure ?? state.outage {
+                return failure
+            }
+
+            for request in mailbox.requests {
+                if state.places.contains(where: { $0.mailbox.requests.contains(where: { $0.filter == request.filter }) }) {
+                    return .AlreadySubscribed(filter: request.filter)
+                }
+
+                state.left.remove(request.filter)
+            }
+
+            state.lastID = state.lastID == 0xFFF_FFFF ? 1 : state.lastID + 1
+            state.places.append(SubscriptionPlace { mailbox: mailbox, id: state.lastID })
+
+            // What came for it before the program asked.
+            var own: MqttDelivery[] = []
+            var others: Deque<MqttDelivery> = Deque()
+            for delivery in state.unclaimed {
+                if mailbox.matches(delivery.topic) {
+                    own.append(delivery)
+                } else {
+                    others.append(delivery)
+                }
+            }
+
+            state.unclaimed = others
+            for delivery in own {
+                _ = mailbox.offer(delivery, isForced: true)
+            }
+
+            self.ask(&state, state.places.count - 1)
+            return none
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+
+    fn ask(_ state: inout HubState, _ i: Int) {
+        let place = state.places[i]
+        let hasIDs = queue.version.hasProperties && state.hasIDs
+        state.places[i].packetID = queue.request { packetID in
+            var subscribe = MqttSubscribe(packetID, place.mailbox.requests)
+            if hasIDs {
+                subscribe.properties.subscriptionIDs = [place.id]
+            }
+
+            return .Subscribe(subscribe)
+        }
+    }
+
+    // There is a connection.
+    fn open(hasSession: Bool, _ properties: MqttProperties) {
+        state.withLock { (state: inout HubState) in
+            state.outage = none
+            state.hasIDs = properties.areSubscriptionIDsAvailable ?? true
+            for i in 0..<state.places.count {
+                // One that was added just now has asked already.
+                if state.places[i].packetID == none && (!hasSession || !state.places[i].isGranted) {
+                    self.ask(&state, i)
+                }
+            }
+        }
+    }
+
+    // There is none any more, and no answer comes.
+    fn close() {
+        state.withLock { (state: inout HubState) in
+            for i in 0..<state.places.count {
+                state.places[i].packetID = none
+            }
+        }
+    }
+
+    // The server's answer to one of them.
+    fn answered(_ ack: MqttSubAck) -> Bool {
+        let (isRight, found) = state.withLock { (state: inout HubState) -> (Bool, SubscriptionMailbox?) in
+            guard let i = state.places.firstIndex(where: { $0.packetID == ack.packetID }) else {
+                // It was let go of meanwhile.
+                return (true, none)
+            }
+
+            let mailbox = state.places[i].mailbox
+            if ack.reasons.count != mailbox.requests.count {
+                return (false, none)
+            }
+
+            state.places[i].packetID = none
+            state.places[i].isGranted = true
+            return (true, mailbox)
+        }
+
+        guard let mailbox = found else {
+            return isRight
+        }
+
+        if let refusal = ack.reasons.first(where: { $0.isError }) {
+            let failure = MqttClientError.Refused(what: "subscription", refusal, text: ack.properties.reasonText)
+            remove(mailbox, unsubscribes: ack.reasons.contains(where: { !$0.isError }))
+            mailbox.end(failure)
+            mailbox.granted.send(.Err(failure))
+        } else {
+            mailbox.granted.send(.Ok(ack.reasons.map { MqttQuality.of(level: Int($0.value)) ?? .AtMostOnce }))
+        }
+
+        return true
+    }
+
+    // The program is done with it. Where the server is not to be told, it keeps
+    // the messages for it, and so does this.
+    fn remove(_ mailbox: SubscriptionMailbox, unsubscribes: Bool) {
+        let isThere = state.withLock { (state: inout HubState) in
+            guard let i = state.places.firstIndex(where: { $0.mailbox === mailbox }) else {
+                return false
+            }
+
+            state.places.remove(at: i)
+            if unsubscribes {
+                let filters = mailbox.requests.map { $0.filter }
+                for filter in filters {
+                    state.left.insert(filter)
+                }
+
+                _ = self.queue.request { packetID in .Unsubscribe(MqttUnsubscribe(packetID, filters)) }
+            }
+
+            return true
+        }
+
+        if !isThere {
+            return
+        }
+
+        for delivery in mailbox.empty() {
+            if unsubscribes {
+                delivery.acknowledge()
+            } else if delivery.receipt != none {
+                keep(delivery)
+            }
+        }
+    }
+
+    // No subscription any more.
+    fn end(_ failure: MqttClientError) {
+        let places = state.withLock { (state: inout HubState) in
+            state.failure = failure
+            let places = state.places
+            state.places = []
+            state.unclaimed = Deque()
+            return places
+        }
+
+        for place in places {
+            place.mailbox.granted.send(.Err(failure))
+            if case .Closed = failure {
+                place.mailbox.end(none)
+            } else {
+                place.mailbox.end(failure)
+            }
+        }
+    }
+
+    // There was no connection for so long that what waits for the server's word
+    // does not any more.
+    fn failWaiting(_ failure: MqttClientError) {
+        let waiting = state.withLock { (state: inout HubState) in
+            state.outage = failure
+            let waiting = state.places.filter { !$0.isGranted && !$0.mailbox.granted.isCompleted }
+            state.places = state.places.filter { $0.isGranted || $0.mailbox.granted.isCompleted }
+            return waiting
+        }
+
+        for place in waiting {
+            place.mailbox.granted.send(.Err(failure))
+        }
+    }
+
+    // ---- What comes ----------------------------------------------------------
+
+    // Gives the message to whom it is for, once there is room.
+    async fn deliver(_ message: MqttMessage, _ ticket: Int?) {
+        let (mailboxes, isLeft) = state.withLock { (state: inout HubState) in
+            let matching = state.places.filter { $0.mailbox.matches(message.topic) }
+            let ids = message.properties.subscriptionIDs
+            let named = ids.isEmpty ? [] : matching.filter { ids.contains($0.id) }
+            return ((named.isEmpty ? matching : named).map { $0.mailbox }, state.left.contains(where: { MqttTopic.matches($0, message.topic) }))
+        }
+
+        if mailboxes.isEmpty {
+            if let ticket {
+                if settings.sessionLifetime != none && !isLeft {
+                    // Of an earlier program: this one is yet to subscribe.
+                    keep(MqttDelivery(message, DeliveryReceipt(receipts, ticket)))
+                } else {
+                    receipts.finish(ticket)
+                }
+            }
+
+            return
+        }
+
+        let others = mailboxes.count == 1 ? none : Mutex((mailboxes.count, false))
+        for mailbox in mailboxes {
+            let delivery = MqttDelivery(message, ticket.map { DeliveryReceipt(receipts, $0, others: others) })
+            while true {
+                let turn = queue.wanted.ticket
+
+                // Where the program waits for an answer, what comes before it has
+                // to be read: it may not take a message until then.
+                if mailbox.offer(delivery, isForced: queue.isAwaited) || Task.isCanceled {
+                    break
+                }
+
+                await queue.wanted.parkCancellably(since: turn)
+            }
+        }
+    }
+
+    fn keep(_ delivery: MqttDelivery) {
+        // Let go of outside the lock, as that answers it.
+        let oldest = state.withLock { (state: inout HubState) -> MqttDelivery? in
+            if state.failure != none {
+                return delivery
+            }
+
+            state.unclaimed.append(delivery)
+            return state.unclaimed.count > self.settings.maximumUnreadMessages ? state.unclaimed.removeFirst() : none
+        }
+
+        _ = oldest
+    }
+}
+
+private struct HubState {
+    var places: SubscriptionPlace[] = []
+    var lastID: Int = 0
+
+    // Whether the server takes the subscriptions' numbers.
+    var hasIDs: Bool = true
+
+    // Messages above level 0 no subscription is there for yet.
+    var unclaimed: Deque<MqttDelivery> = Deque()
+
+    // The filters the program has ended: what still comes for them is of no use.
+    var left: Set<String> = Set()
+    var failure: MqttClientError? = none
+
+    // Why there has been no connection for too long, until there is one.
+    var outage: MqttClientError? = none
+}

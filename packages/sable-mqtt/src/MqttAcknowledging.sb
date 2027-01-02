@@ -1,0 +1,32 @@
+module Mqtt
+
+/// When a subscription's messages above level 0 are acknowledged, and the server
+/// may forget them.
+///
+/// ```sable
+/// fn store(_ client: MqttClient) async throws {
+///     var batch: MqttDelivery[] = []
+///     let readings = try await client.subscribe([MqttSubscriptionRequest("readings/#", .AtLeastOnce)], acknowledges: .ByProgram)
+///     for try await reading in readings {
+///         batch.append(reading)
+///         if batch.count == 100 {
+///             // … saved, all at once …
+///             for one in batch {
+///                 one.acknowledge()
+///             }
+///
+///             batch = []
+///         }
+///     }
+/// }
+/// ```
+@derive(Equatable, Debug)
+public enum MqttAcknowledging: Sendable {
+    /// Each as the next one is asked for, which is once the loop has done with it.
+    /// One the loop was left in is not.
+    WhenDone
+
+    /// Each by `MqttDelivery.acknowledge`. The server sends no more than
+    /// `MqttSettings.receiveMaximum` before that.
+    ByProgram
+}

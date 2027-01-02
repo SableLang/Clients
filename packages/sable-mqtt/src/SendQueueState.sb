@@ -1,0 +1,50 @@
+module Mqtt
+
+import Sable.Collections
+import Sable.Concurrency
+
+struct SendQueueState {
+    var packets: Deque<MqttPacket> = Deque()
+    var waiting: Deque<Outgoing> = Deque()
+
+    // Above level 0, by their numbers, until they are answered.
+    var sent: [Int: Outgoing] = [:]
+
+    // The numbers of those of 'sent' that are to be sent again.
+    var again: Deque<Int> = Deque()
+
+    // The numbers of packets that are no messages and have no answer yet.
+    var requests: Set<Int> = Set()
+    var byteCount: Int = 0
+    var lastMessage: Int = 0
+    var lastID: Int = 0
+
+    // Of the connection.
+    var isOpen: Bool = false
+    var hasSession: Bool = false
+    var peer: PeerLimits = PeerLimits()
+    var aliases: TopicAliases = TopicAliases(maximum: 0)
+
+    // It ends by this packet, with what waits before it or without.
+    var isEnding: Bool = false
+    var flushes: Bool = false
+    var last: MqttPacket? = none
+    var failure: MqttClientError? = none
+
+    var count: Int => waiting.count + sent.count
+
+    // A number nothing has. There are more of them than there may be messages
+    // on their way.
+    mutating fn takeID() -> Int {
+        while true {
+            lastID = lastID == 0xFFFF ? 1 : lastID + 1
+            if sent[lastID] == none && !requests.contains(lastID) {
+                return lastID
+            }
+        }
+    }
+
+    // Whether another message above level 0 may be on its way. Some of the
+    // numbers stay free for what is none.
+    var hasWindow: Bool => sent.count < peer.receiveMaximum.min(0xFF00)
+}

@@ -1,0 +1,33 @@
+module Mqtt
+
+import Sable.Concurrency
+
+// The changes on their way to a store, in their order.
+@immutable
+final class SessionLog {
+    let store: any MqttSessionStore
+    let changes: Mutex<MqttSessionChange[]> = Mutex([])
+    let gate: AsyncMutex = AsyncMutex()
+
+    init(_ store: any MqttSessionStore) {
+        self.store = store
+    }
+
+    fn add(_ change: MqttSessionChange) {
+        changes.withLock { $0.append(change) }
+    }
+
+    // Once it returns, all changes from before are saved. Those that were not
+    // stay for the next.
+    async fn flush() throws {
+        try await gate.withLock {
+            let batch = self.changes.withLock { $0 }
+            if batch.isEmpty {
+                return
+            }
+
+            try await self.store.save(batch)
+            self.changes.withLock { $0.removeSubrange(0..<batch.count) }
+        }
+    }
+}

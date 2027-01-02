@@ -1,0 +1,20 @@
+module Mqtt
+
+/// What became of a client's connection: `MqttSettings.onConnectionChange`.
+///
+/// ```sable
+/// var settings = MqttSettings(host: "localhost")
+/// settings.onConnectionChange = { change in
+///     if case .Lost(let why) = change {
+///         print("no connection: \(why)")
+///     }
+/// }
+/// ```
+public union MqttConnectionChange: Sendable {
+    /// There is one, and what the server said of it.
+    Made(MqttConnAck)
+
+    /// There is none, and the next is being made, unless the client was closed.
+    /// Told again for each try that fails.
+    Lost(why: String)
+}

@@ -1,0 +1,14 @@
+module Mqtt
+
+import Wire
+
+// Why no more packets come.
+package union PacketSourceError: Error {
+    Wire(WireError)
+    Packet(MqttPacketError)
+
+    package fn description() -> String => match self {
+        case .Wire(let error)   => error.description()
+        case .Packet(let error) => "it sent \(error.description())"
+    }
+}

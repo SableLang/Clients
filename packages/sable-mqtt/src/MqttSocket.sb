@@ -1,0 +1,94 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.IO
+import Wire
+
+/// What a connection is over: a socket, a WebSocket, or any stream in a test.
+///
+/// ```sable
+/// import Wire
+///
+/// fn opened(_ endpoint: WireEndpoint) async throws -> MqttSocket {
+///     let socket = try await WireSocket.connect(to: endpoint)
+///     return MqttSocket(socket) { socket.close() }
+/// }
+/// ```
+@immutable
+public final class MqttSocket: AsyncReader, AsyncWriter {
+    let stream: any AsyncReader & AsyncWriter & Sendable
+    let end: @Sendable () -> ()
+    let reads: Atomic<Int> = Atomic(0)
+
+    // What was read from it, and is to be read again.
+    let rest: Mutex<U8[]> = Mutex([])
+    let hasRest: Atomic<Bool> = Atomic(false)
+
+    /// Over the stream, which `close` is to end: a read or a write that waits
+    /// on it then throws.
+    public init(_ stream: any AsyncReader & AsyncWriter & Sendable, close: @escaping @Sendable () -> ()) {
+        self.stream = stream
+        end = close
+    }
+
+    // A real one.
+    static async fn connect(to endpoint: WireEndpoint) throws -> MqttSocket {
+        do {
+            let socket = try await WireSocket.connect(to: endpoint)
+            return MqttSocket(socket) { socket.close() }
+        } catch {
+            throw MqttClientError.CannotConnect(error)
+        }
+    }
+
+    // How many reads gave something: how it is seen that the other side sends.
+    package var readCount: Int => reads.load()
+
+    // Read before all that is still to come.
+    fn unread(_ bytes: U8[]) {
+        rest.withLock { $0 = bytes }
+        hasRest.store(!bytes.isEmpty)
+    }
+
+    fn takeRest(upTo count: Int) -> U8[] {
+        return rest.withLock { (rest: inout U8[]) in
+            let taken = rest.prefix(count).toArray()
+            rest.removeSubrange(0..<taken.count)
+            self.hasRest.store(!rest.isEmpty)
+            return taken
+        }
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if hasRest.load() {
+            return takeRest(upTo: count)
+        }
+
+        let bytes = try await stream.read(upTo: count)
+        reads.add(1)
+        return bytes
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if hasRest.load() {
+            let taken = takeRest(upTo: bytes.count)
+            for i in 0..<taken.count {
+                bytes[i] = taken[i]
+            }
+
+            return taken.count
+        }
+
+        let count = try await stream.read(into: &bytes)
+        reads.add(1)
+        return count
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await stream.write(bytes)
+    }
+
+    public fn close() {
+        end()
+    }
+}

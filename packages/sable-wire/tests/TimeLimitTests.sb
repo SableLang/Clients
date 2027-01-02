@@ -1,0 +1,41 @@
+module TimeLimitTests
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+import Wire
+
+@test
+async fn whatIsInTimeIsGiven() throws {
+    let clock = TestClock()
+    expect((try await TimeLimit.run(.seconds(1), { try await clock.sleep(for: $0) }) { 7 }) == 7)
+}
+
+@test
+async fn whatIsLateIsCancelled() throws {
+    let clock = TestClock()
+    let isCancelled = Atomic(false)
+    let running = Task.spawn {
+        try? await TimeLimit.run(.seconds(1), { try await clock.sleep(for: $0) }) { () async throws in
+            let never = Oneshot<Int>()
+            let value = await never.receive()
+            isCancelled.store(Task.isCanceled)
+            try Task.checkCancellation()
+            return value ?? 0
+        }
+    }
+
+    try await clock.waitForSleepers()
+    await clock.advance(by: .seconds(1))
+    expect((await running.value) == none && isCancelled.load())
+}
+
+@test
+async fn whatItThrowsIsThrown() async {
+    let clock = TestClock()
+    await expectThrows(WireError.self) {
+        _ = try await TimeLimit.run(.seconds(1), { try await clock.sleep(for: $0) }) { () async throws -> Int in
+            throw WireError.ClosedMidway
+        }
+    }
+}

@@ -1,0 +1,173 @@
+module Mqtt
+
+import Sable.Collections
+import Sable.Concurrency
+
+// The messages that came above level 0, and are to be answered: in the order
+// they came, each once whoever it is for is done with it. It outlives the
+// connection, as what came at level 2 is not to be given twice.
+@immutable
+package final class Receipts {
+    let queue: SendQueue
+    let state: Mutex<ReceiptsState> = Mutex(ReceiptsState())
+
+    package init(_ queue: SendQueue) {
+        self.queue = queue
+    }
+
+    // How many were not answered.
+    package var count: Int => state.withLock { $0.entries.count - $0.voidCount }
+
+    // What to say once it is done with; none for one that was given already.
+    package fn begin(_ publish: MqttPublish) -> Int? {
+        let quality = publish.message.quality
+        let (ticket, isAnswered) = state.withLock { (state: inout ReceiptsState) -> (Int?, Bool) in
+            if quality == .ExactlyOnce {
+                if let isAnswered = state.known[publish.packetID] {
+                    return (none, isAnswered)
+                }
+
+                state.known[publish.packetID] = false
+            }
+
+            state.entries.append(Receipt { packetID: publish.packetID, quality: quality, isDone: false, reason: .success })
+            return (state.first + state.entries.count - 1, false)
+        }
+
+        if isAnswered {
+            queue.send(.PubRec(MqttAck(publish.packetID)))
+        }
+
+        return ticket
+    }
+
+    package fn finish(_ ticket: Int, _ reason: MqttReasonCode = .success) {
+        state.withLock { (state: inout ReceiptsState) in
+            guard let i = state.open(ticket) else {
+                return
+            }
+
+            state.entries[i].isDone = true
+            state.entries[i].reason = reason
+            self.answer(&state)
+        }
+    }
+
+    // It is never answered, for the other side to send it again over the next
+    // connection.
+    package fn abandon(_ ticket: Int) {
+        state.withLock { (state: inout ReceiptsState) in
+            guard let i = state.open(ticket) else {
+                return
+            }
+
+            if state.entries[i].quality == .ExactlyOnce {
+                state.known.remove(state.entries[i].packetID)
+            }
+
+            state.entries[i].isDone = true
+            state.void(i)
+            self.answer(&state)
+        }
+    }
+
+    // Within the lock, as they go in their order.
+    fn answer(_ state: inout ReceiptsState) {
+        while let first = state.entries.first, first.isDone {
+            state.entries.removeFirst()
+            state.first += 1
+            match first.quality {
+                case .AtMostOnce  => state.voidCount -= 1
+                case .AtLeastOnce => queue.send(.PubAck(MqttAck(first.packetID, first.reason)))
+                case .ExactlyOnce => {
+                    if first.reason.isError {
+                        state.known.remove(first.packetID)
+                    } else {
+                        state.known[first.packetID] = true
+                        queue.log?.add(.Received(packetID: first.packetID))
+                    }
+
+                    queue.send(.PubRec(MqttAck(first.packetID, first.reason)))
+                }
+            }
+        }
+    }
+
+    // PUBREL: the other side lets go of the number.
+    package fn release(_ packetID: Int) {
+        let isKnown = state.withLock { (state: inout ReceiptsState) in
+            let isKnown = state.known.remove(packetID) != none
+            if isKnown {
+                self.queue.log?.add(.Released(packetID: packetID))
+            }
+
+            return isKnown
+        }
+
+        queue.send(.PubComp(MqttAck(packetID, isKnown || !queue.version.hasProperties ? .success : .packetIDNotFound)))
+    }
+
+    // What a store had.
+    fn restore(_ received: Int[]) {
+        state.withLock { (state: inout ReceiptsState) in
+            for packetID in received {
+                state.known[packetID] = true
+            }
+        }
+    }
+
+    // Another connection. What was not answered at level 1 comes again, and is
+    // not to be answered twice; without the session so does all.
+    package fn open(hasSession: Bool) {
+        state.withLock { (state: inout ReceiptsState) in
+            for i in 0..<state.entries.count {
+                let quality = state.entries[i].quality
+                if quality == .AtLeastOnce || quality == .ExactlyOnce && !hasSession {
+                    state.void(i)
+                }
+            }
+
+            if !hasSession {
+                if !state.known.isEmpty {
+                    self.queue.log?.add(.Forgotten)
+                }
+
+                state.known = [:]
+            }
+        }
+    }
+}
+
+private struct ReceiptsState {
+    var entries: Deque<Receipt> = Deque()
+
+    // The ticket of the first of them.
+    var first: Int = 0
+
+    // How many of them get no answer. They are at level 0.
+    var voidCount: Int = 0
+
+    // The numbers of those of level 2 the other side has not let go of, and
+    // whether they were answered.
+    var known: [Int: Bool] = [:]
+
+    // Where the one of the ticket is, if it is not done.
+    fn open(_ ticket: Int) -> Int? {
+        let i = ticket - first
+        return i >= 0 && i < entries.count && !entries[i].isDone ? i : none
+    }
+
+    mutating fn void(_ i: Int) {
+        if entries[i].quality != .AtMostOnce {
+            entries[i].quality = .AtMostOnce
+            voidCount += 1
+        }
+    }
+}
+
+private struct Receipt {
+    let packetID: Int
+    var quality: MqttQuality
+    var isDone: Bool
+    var reason: MqttReasonCode
+}

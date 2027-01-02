@@ -127,6 +127,26 @@ public final class WireReader<R: AsyncReader> {
         return bytes
     }
 
+    /// The bytes that have come and were not taken: for another reader that is
+    /// to go on after this one.
+    public var buffered: U8[] => buffer[start..<end].toArray()
+
+    /// Takes so many of the bytes that have come, which were peeked at.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// fn skipBlank<R: AsyncReader>(_ reader: WireReader<R>) async throws(WireError) {
+    ///     if (try await reader.peekBytes(1))[0] == 0x20 {
+    ///         reader.skipBuffered(1)
+    ///     }
+    /// }
+    /// ```
+    public fn skipBuffered(_ count: Int) {
+        precondition(count >= 0 && count <= bufferedByteCount, "\(count) bytes of \(bufferedByteCount) skipped")
+        start += count
+    }
+
     public fn readU8() async throws(WireError) -> U8 {
         return (try await readBytes(1))[0]
     }

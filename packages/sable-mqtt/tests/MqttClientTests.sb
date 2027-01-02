@@ -1,0 +1,579 @@
+module MqttClientTests
+
+import ClientTesting
+import Mqtt
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Wire
+
+// ---- Servers from a script ----------------------------------------------------
+
+fn bytes(_ packets: MqttPacket[], _ version: MqttVersion = .Mqtt5) -> U8[] {
+    var buffer = ByteBuffer()
+    for packet in packets {
+        try! packet.encode(into: &buffer, version)
+    }
+
+    return buffer.bytes.toArray()
+}
+
+fn sent(_ packets: MqttPacket...) -> ScriptStep => .Expect(bytes(packets.toArray()))
+fn answers(_ packets: MqttPacket...) -> ScriptStep => .Send(bytes(packets.toArray()))
+
+/// A peer closes the connection once it has nothing more to send: where the client
+/// has the last word, a PINGRESP after it has the peer wait for that.
+///
+/// What keeps a peer from closing the connection as its script ends.
+let staysOpen: ScriptStep[] = [.Expect([0]), .Send([0])]
+
+/// A server that stays once the steps are played.
+fn open(_ steps: ScriptStep[]) -> ScriptedPeer {
+    var all = steps
+    all.append(contentsOf: staysOpen)
+    return ScriptedPeer(all)
+}
+
+fn settings(_ change: (inout MqttSettings) -> () = { _ in }) -> MqttSettings {
+    var settings = MqttSettings(host: "localhost")
+    settings.clientID = "me"
+    settings.keepAlive = none
+    settings.timeout = none
+    change(&settings)
+    return settings
+}
+
+fn hello(_ settings: MqttSettings, isClean: Bool) -> MqttPacket {
+    var connect = MqttConnect(settings.version, clientID: settings.clientID)
+    connect.isClean = isClean
+    connect.keepAlive = settings.keepAlive
+    connect.properties.sessionExpiry = settings.sessionLifetime ?? .minutes(5)
+    connect.properties.receiveMaximum = settings.receiveMaximum
+    connect.properties.topicAliasMaximum = settings.topicAliasMaximum
+    connect.properties.maximumPacketByteCount = settings.maximumPacketByteCount
+    return .Connect(connect)
+}
+
+fn welcome(hasSession: Bool = false, _ change: (inout MqttProperties) -> () = { _ in }) -> MqttPacket {
+    var answer = MqttConnAck()
+    answer.hasSession = hasSession
+    change(&answer.properties)
+    return .ConnAck(answer)
+}
+
+fn goodbye() -> MqttPacket {
+    var notice = MqttNotice()
+    notice.properties.sessionExpiry = .zero
+    return .Disconnect(notice)
+}
+
+/// A client over the first of the peers, and over the next as each is lost; after
+/// the last there is none to be had.
+async fn connect(_ settings: MqttSettings, _ clock: TestClock<Instant>, _ peers: ScriptedPeer[]) throws -> MqttClient {
+    let left = Mutex(peers)
+    return try await .connect(settings, clock: clock) {
+        let next = left.withLock { (left: inout ScriptedPeer[]) in left.isEmpty ? none : left.remove(at: 0) }
+        if let next {
+            return MqttSocket(next) { next.close() }
+        }
+
+        throw MqttClientError.CannotConnect(.Io(.ConnectionRefused(address: "the test's")))
+    }
+}
+
+fn message(_ topic: String, _ text: String, _ quality: MqttQuality) -> MqttMessage {
+    var message = MqttMessage(topic, text)
+    message.quality = quality
+    return message
+}
+
+fn publish(_ topic: String, _ text: String, _ quality: MqttQuality, _ packetID: Int = 0, isDuplicate: Bool = false) -> MqttPacket {
+    var publish = MqttPublish(message(topic, text, quality), packetID: packetID)
+    publish.isDuplicate = isDuplicate
+    return .Publish(publish)
+}
+
+/// Advances the clock whenever something waits by it, until the work is done.
+async fn withTime<T: Sendable>(_ clock: TestClock<Instant>, _ work: @escaping @Sendable async () throws -> T) throws -> T {
+    let ticking = Task.spawn {
+        while !Task.isCanceled {
+            if (try? await clock.waitForSleepers()) == none {
+                return
+            }
+
+            if let next = clock.nextDeadline {
+                await clock.advance(to: next)
+            }
+        }
+    }
+
+    defer {
+        ticking.cancel()
+    }
+
+    return try await withTimeout(.seconds(30)) { try await work() }
+}
+
+// ---- A lost connection ---------------------------------------------------------
+
+/// The connection ends after each packet of an exchange of level 2, in turn, and
+/// the message arrives once.
+@test(arguments: [0, 1, 2, 3])
+async fn aMessageOfLevel2IsSentOnce(_ lostAfter: Int) throws {
+    let clock = TestClock()
+    let settings = settings()
+    let exchange = [sent(publish("a", "x", .ExactlyOnce, 1)), answers(.PubRec(MqttAck(1))), sent(.PubRel(MqttAck(1))), answers(.PubComp(MqttAck(1)))]
+    var first = [sent(hello(settings, isClean: true)), answers(welcome())]
+    first.append(contentsOf: exchange[0..<lostAfter.max(1)])
+    first.append(answers(.PingResp))
+
+    // What was sent is in the server's hands only if it read it: with 0, it did
+    // not.
+    var second = [sent(hello(settings, isClean: false)), answers(welcome(hasSession: true))]
+    if lostAfter <= 1 {
+        second.append(contentsOf: [sent(publish("a", "x", .ExactlyOnce, 1, isDuplicate: true)), answers(.PubRec(MqttAck(1)))])
+    }
+
+    second.append(contentsOf: exchange[2...])
+    second.append(contentsOf: [sent(goodbye()), answers(.PingResp)])
+    let peers = [ScriptedPeer(first), ScriptedPeer(second)]
+    try await withTime(clock) {
+        let client = try await connect(settings, clock, peers)
+        expect((try await client.publish(message("a", "x", .ExactlyOnce))) == .success)
+        await client.close()
+    }
+
+    try peers[1].finish()
+}
+
+/// The same the other way: what the server sends is given to the program once.
+@test(arguments: [0, 1, 2, 3])
+async fn aMessageOfLevel2IsTakenOnce(_ lostAfter: Int) throws {
+    let clock = TestClock()
+    let settings = settings()
+    var subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("a", .ExactlyOnce)])
+    subscribe.properties.subscriptionIDs = [1]
+    let exchange = [answers(publish("a", "x", .ExactlyOnce, 7)), sent(.PubRec(MqttAck(7))), answers(.PubRel(MqttAck(7))), sent(.PubComp(MqttAck(7)))]
+    var first = [sent(hello(settings, isClean: true)), answers(welcome()), sent(.Subscribe(subscribe)), answers(.SubAck(MqttSubAck(1, [.grantedExactlyOnce])))]
+    first.append(contentsOf: exchange[0...lostAfter])
+    first.append(answers(.PingResp))
+    var second = [sent(hello(settings, isClean: false)), answers(welcome(hasSession: true))]
+
+    // The server has not seen the answer, and says all again.
+    if lostAfter < 2 {
+        second.append(contentsOf: [answers(publish("a", "x", .ExactlyOnce, 7, isDuplicate: true)), sent(.PubRec(MqttAck(7)))])
+    }
+
+    let released = lostAfter >= 2 ? MqttAck(7, .packetIDNotFound) : MqttAck(7)
+    second.append(contentsOf: [answers(.PubRel(MqttAck(7))), sent(.PubComp(released)), answers(publish("a", "last", .AtMostOnce))])
+    second.append(contentsOf: staysOpen)
+    let peers = [ScriptedPeer(first), ScriptedPeer(second)]
+    let found = try await withTime(clock) { () async throws in
+        let client = try await connect(settings, clock, peers)
+        var all: String[] = []
+        for try await delivery in try await client.subscribe("a", .ExactlyOnce) {
+            all.append(delivery.text ?? "")
+            if all.last == "last" {
+                break
+            }
+        }
+
+        return all
+    }
+
+    expect(found == ["x", "last"])
+}
+
+/// Where the server lost the session, all is asked for and sent again, except
+/// what could arrive twice.
+@test
+async fn withoutTheSessionItBeginsAgain() throws {
+    let clock = TestClock()
+    let settings = settings()
+    var subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("a", .AtLeastOnce)])
+    subscribe.properties.subscriptionIDs = [1]
+    var again = subscribe
+    again.packetID = 4
+    let first = [
+        sent(hello(settings, isClean: true)), answers(welcome()), sent(.Subscribe(subscribe)), answers(.SubAck(MqttSubAck(1, [.grantedAtLeastOnce]))),
+        sent(publish("b", "1", .AtLeastOnce, 2), publish("b", "2", .ExactlyOnce, 3)), answers(.PingResp),
+    ]
+    let second = [
+        sent(hello(settings, isClean: false)), answers(welcome()), sent(.Subscribe(again)), sent(publish("b", "1", .AtLeastOnce, 2)),
+        answers(.SubAck(MqttSubAck(4, [.grantedAtLeastOnce])), .PubAck(MqttAck(2)), publish("a", "here", .AtMostOnce)),
+    ]
+    try await withTime(clock) {
+        let client = try await connect(settings, clock, [ScriptedPeer(first), open(second)])
+        let subscription = try await client.subscribe("a", .AtLeastOnce)
+        let error = await expectThrows(MqttClientError.self) { try await client.publish([message("b", "1", .AtLeastOnce), message("b", "2", .ExactlyOnce)]) }
+        guard case .Some(.Lost(_)) = error else {
+            fail("\(error:?)")
+        }
+
+        var all = subscription.makeAsyncIterator()
+        expect((try await all.next())?.text == "here")
+    }
+}
+
+/// What is published without a connection waits for one, up to a limit, and goes
+/// in its order; what is of no more use by then does not.
+@test
+async fn whatIsPublishedWithoutAConnectionWaits() throws {
+    let clock = TestClock()
+    var settings = settings { $0.maximumWaitingMessages = 3 }
+    let lost = Oneshot<Bool>()
+    settings.onConnectionChange = { change in
+        if case .Lost(_) = change {
+            lost.send(true)
+        }
+    }
+
+    settings.reconnectDelay = .seconds(10)
+    let second = ScriptedPeer([
+        sent(hello(settings, isClean: false)), answers(welcome(hasSession: true)), sent(publish("a", "1", .AtMostOnce), publish("a", "3", .AtLeastOnce, 1)), answers(.PubAck(MqttAck(1))),
+        sent(publish("a", "4", .AtMostOnce)), sent(goodbye()), answers(.PingResp),
+    ])
+    let client = try await connect(settings, clock, [ScriptedPeer([sent(hello(settings, isClean: true)), answers(welcome())]), second])
+    _ = await lost.receive()
+    var short = message("a", "2", .AtLeastOnce)
+    short.properties.messageExpiry = .seconds(1)
+    let given = short
+    let waiting = Task.spawn { await expectThrows(MqttClientError.self) { try await client.publish([message("a", "1", .AtMostOnce), given, message("a", "3", .AtLeastOnce)]) } }
+    while client.waitingCount < 3 {
+        await Task.yield()
+    }
+
+    // There is no room for a fourth.
+    let fourth = Task.spawn { _ = try? await client.publish(message("a", "4", .AtMostOnce)) }
+    for _ in 0..<50 {
+        await Task.yield()
+    }
+
+    expect(client.waitingCount == 3 && !client.isConnected)
+    try await withTime(clock) {
+        guard case .Some(.Expired) = await waiting.value else {
+            fail("it was sent")
+        }
+
+        await fourth.value
+        await client.close()
+    }
+
+    try second.finish()
+}
+
+@test
+async fn itMayWaitForSoLongOnly() throws {
+    let clock = TestClock()
+    let settings = settings { $0.outageTimeout = .seconds(60) }
+    try await withTime(clock) {
+        let client = try await connect(settings, clock, [ScriptedPeer([sent(hello(settings, isClean: true)), answers(welcome())])])
+        while client.isConnected {
+            await Task.yield()
+        }
+
+        let error = await expectThrows(MqttClientError.self) { _ = try await client.publish(message("a", "", .AtLeastOnce)) }
+        guard case .Some(.NotConnected(_)) = error else {
+            fail("\(error:?)")
+        }
+
+        await expectThrows(MqttClientError.self) { _ = try await client.subscribe("a") }
+        await client.close()
+    }
+}
+
+// ---- Across programs -----------------------------------------------------------
+
+@immutable
+final class TestStore: MqttSessionStore {
+    let bytes: Mutex<ByteBuffer> = Mutex(ByteBuffer())
+    let fails: Atomic<Bool> = Atomic(false)
+
+    // As from a file to whose end all is written.
+    fn load() async throws -> MqttSavedSession {
+        var session = MqttSavedSession()
+        let all = bytes.withLock { $0.bytes }
+        var start = 0
+        while let (change, count) = try MqttSessionChange.decode(all[start...]) {
+            session.apply(change)
+            start += count
+        }
+
+        return session
+    }
+
+    fn save(_ changes: MqttSessionChange[]) async throws {
+        if fails.load() {
+            throw WireError.ClosedMidway
+        }
+
+        try bytes.withLock { (bytes: inout ByteBuffer) in
+            for change in changes {
+                try change.encode(into: &bytes)
+            }
+        }
+    }
+}
+
+/// One program ends within its exchanges, and the next one of the same session
+/// ends them.
+@test
+async fn aStoreHasItSurviveTheProgram() throws {
+    let clock = TestClock()
+    let store = TestStore()
+    let settings = settings {
+        $0.sessionLifetime = .hours(1)
+        $0.store = store
+    }
+
+    let first = ScriptedPeer([
+        sent(hello(settings, isClean: false)), answers(welcome()), sent(publish("a", "1", .ExactlyOnce, 1)), answers(.PubRec(MqttAck(1))), sent(.PubRel(MqttAck(1))),
+        sent(publish("a", "2", .ExactlyOnce, 2)), sent(.Disconnect(MqttNotice())), answers(.PingResp),
+    ])
+    try await withTimeout(.seconds(10)) {
+        let client = try await connect(settings, clock, [first])
+        let one = Task.spawn { _ = try? await client.publish(message("a", "1", .ExactlyOnce)) }
+        while first.writtenByteCount < bytes([hello(settings, isClean: false), publish("a", "1", .ExactlyOnce, 1), .PubRel(MqttAck(1))]).count {
+            await Task.yield()
+        }
+
+        let two = Task.spawn { _ = try? await client.publish(message("a", "2", .ExactlyOnce)) }
+        while client.waitingCount < 2 {
+            await Task.yield()
+        }
+
+        await client.close()
+        await one.value
+        await two.value
+    }
+
+    try first.finish()
+    let saved = try await store.load()
+    expect(saved.messages.map { $0.packetID } == [1, 2] && saved.messages.map { $0.isReceived } == [true, false] && saved.messages[0].message.payload.isEmpty)
+    let second = ScriptedPeer([
+        sent(hello(settings, isClean: false)), answers(welcome(hasSession: true)), sent(.PubRel(MqttAck(1)), publish("a", "2", .ExactlyOnce, 2, isDuplicate: true)),
+        answers(.PubComp(MqttAck(1)), .PubRec(MqttAck(2))), sent(.PubRel(MqttAck(2))), answers(.PubComp(MqttAck(2))), sent(publish("a", "3", .AtLeastOnce, 1)), answers(.PubAck(MqttAck(1))),
+        sent(.Disconnect(MqttNotice())), answers(.PingResp),
+    ])
+    try await withTimeout(.seconds(10)) {
+        let client = try await connect(settings, clock, [second])
+        while client.waitingCount > 0 {
+            await Task.yield()
+        }
+
+        try await client.publish(message("a", "3", .AtLeastOnce))
+
+        await client.close()
+    }
+
+    try second.finish()
+    expect((try await store.load()).messages.isEmpty)
+}
+
+@test
+async fn nothingIsSentThatIsNotSaved() throws {
+    let clock = TestClock()
+    let store = TestStore()
+    let settings = settings {
+        $0.sessionLifetime = .hours(1)
+        $0.store = store
+    }
+
+    let peer = open([sent(hello(settings, isClean: false)), answers(welcome())])
+    let client = try await connect(settings, clock, [peer])
+    store.fails.store(true)
+    await expectThrows(WireError.self) { _ = try await client.publish(message("a", "1", .AtLeastOnce)) }
+    expect(peer.writtenByteCount == bytes([hello(settings, isClean: false)]).count)
+}
+
+// ---- Subscriptions --------------------------------------------------------------
+
+/// The answers go in the order the messages came, whatever the order the program
+/// is done with them; one it lets go of is not answered.
+@test
+async fn theProgramAcknowledges() throws {
+    let clock = TestClock()
+    let settings = settings()
+    var subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("a", .ExactlyOnce)])
+    subscribe.properties.subscriptionIDs = [1]
+    let peer = open([
+        sent(hello(settings, isClean: true)), answers(welcome()), sent(.Subscribe(subscribe)), answers(.SubAck(MqttSubAck(1, [.grantedExactlyOnce]))),
+        answers(publish("a", "1", .AtLeastOnce, 1), publish("a", "2", .AtLeastOnce, 2), publish("a", "3", .ExactlyOnce, 3), publish("a", "4", .AtLeastOnce, 4)),
+        sent(.PubAck(MqttAck(1)), .PubRec(MqttAck(3, .quotaExceeded)), .PubAck(MqttAck(4))),
+    ])
+    let whole = bytes([hello(settings, isClean: true), .Subscribe(subscribe), .PubAck(MqttAck(1)), .PubRec(MqttAck(3, .quotaExceeded)), .PubAck(MqttAck(4))]).count
+    try await withTime(clock) {
+        let client = try await connect(settings, clock, [peer])
+        let subscription = try await client.subscribe([MqttSubscriptionRequest("a", .ExactlyOnce)], acknowledges: .ByProgram)
+        var all = subscription.makeAsyncIterator()
+        var held: MqttDelivery[] = []
+        for _ in 0..<4 {
+            held.append(try await all.next()!)
+        }
+
+        held[3].acknowledge()
+        held[2].reject(.quotaExceeded)
+        held[0].acknowledge()
+        held = []
+        while peer.writtenByteCount < whole {
+            await Task.yield()
+        }
+
+        await client.close()
+    }
+}
+
+/// A subscriber that takes nothing has the server wait, and the program's own
+/// requests go on.
+@test
+async fn aSlowSubscriberHoldsUpReading() throws {
+    let clock = TestClock()
+    let settings = settings { $0.maximumUnreadMessages = 2 }
+    var subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("a")])
+    subscribe.properties.subscriptionIDs = [1]
+    var steps = [sent(hello(settings, isClean: true)), answers(welcome()), sent(.Subscribe(subscribe)), answers(.SubAck(MqttSubAck(1, [.success])))]
+    for i in 0..<6 {
+        steps.append(answers(publish("a", "\(i)", .AtMostOnce)))
+    }
+
+    steps.append(contentsOf: [sent(publish("b", "", .AtLeastOnce, 2)), answers(.PubAck(MqttAck(2)))])
+    let peer = open(steps)
+    let client = try await connect(settings, clock, [peer])
+    let subscription = try await client.subscribe("a")
+    let one = bytes([publish("a", "0", .AtMostOnce)]).count
+    let start = bytes([welcome(), .SubAck(MqttSubAck(1, [.success]))]).count
+    while peer.readByteCount < start + 3 * one {
+        await Task.yield()
+    }
+
+    for _ in 0..<200 {
+        await Task.yield()
+    }
+
+    // Two that wait, and a third that has no room.
+    expect(peer.readByteCount == start + 3 * one && subscription.missedCount == 0)
+    try await client.publish(message("b", "", .AtLeastOnce))
+    expect(subscription.missedCount == 4)
+    var all = subscription.makeAsyncIterator()
+    expect((try await all.next())?.text == "0" && (try await all.next())?.text == "1")
+}
+
+@test
+async fn whatTheServerRefuses() throws {
+    let clock = TestClock()
+    let settings = settings()
+    var subscribe = MqttSubscribe(1, [MqttSubscriptionRequest("a"), MqttSubscriptionRequest("b")])
+    subscribe.properties.subscriptionIDs = [1]
+    var refused = MqttSubAck(1, [.success, .notAuthorized])
+    refused.properties.reasonText = "not you"
+    let peer = open([
+        sent(hello(settings, isClean: true)), answers(welcome {
+            $0.maximumLevel = 1
+            $0.isRetainAvailable = false
+            $0.maximumPacketByteCount = 100
+        }), sent(.Subscribe(subscribe)), answers(.SubAck(refused)), sent(.Unsubscribe(MqttUnsubscribe(2, ["a", "b"]))), answers(.UnsubAck(MqttSubAck(2, [.success, .noSubscriptionExisted]))),
+        sent(publish("c", "", .AtLeastOnce, 3)), answers(.PubAck(MqttAck(3, .quotaExceeded))),
+    ])
+
+    let client = try await connect(settings, clock, [peer])
+    let error = await expectThrows(MqttClientError.self) { _ = try await client.subscribe([MqttSubscriptionRequest("a"), MqttSubscriptionRequest("b")]) }
+    expect(error?.description() == "the server refused the subscription: not allowed (0x87), not you")
+    await expectThrows(MqttClientError.self) { _ = try await client.publish(message("c", "", .ExactlyOnce)) }
+    var kept = MqttMessage("c")
+    kept.isRetained = true
+    let given = kept
+    await expectThrows(MqttClientError.self) { _ = try await client.publish(given) }
+    await expectThrows(MqttClientError.self) { _ = try await client.publish(MqttMessage("c", U8[](repeating: 0, count: 100))) }
+    await expectThrows(MqttClientError.self) { _ = try await client.publish(MqttMessage("c/#")) }
+    await expectThrows(MqttClientError.self) { _ = try await client.subscribe("c#") }
+    await expectThrows(MqttClientError.self) { _ = try await client.subscribe([]) }
+    await expectThrows(MqttClientError.self) { _ = try await client.subscribe([MqttSubscriptionRequest("c"), MqttSubscriptionRequest("c")]) }
+    let refusal = await expectThrows(MqttClientError.self) { _ = try await client.publish(message("c", "", .AtLeastOnce)) }
+    guard case .Some(.Refused(_, let reason, _)) = refusal else {
+        fail("it was not refused")
+    }
+
+    expect(reason == .quotaExceeded)
+}
+
+/// What the server may not send has it told so, and the connection made again.
+@test(arguments: [
+    (MqttPacket.PingReq, MqttReasonCode.protocolError), (publish("a", "", .ExactlyOnce, 1), .receiveMaximumExceeded), (.SubAck(MqttSubAck(9, [.success])), .success),
+])
+async fn aServerThatDoesWrongIsLeft(_ packet: MqttPacket, _ reason: MqttReasonCode) throws {
+    let clock = TestClock()
+    let settings = settings {
+        $0.receiveMaximum = 1
+        $0.sessionLifetime = .hours(1)
+    }
+
+    // The first message is of no subscription yet, and waits for one.
+    var steps = [sent(hello(settings, isClean: false)), answers(welcome(), publish("a", "", .AtLeastOnce, 5)), answers(packet)]
+    if reason == .success {
+        steps.append(contentsOf: [sent(.Disconnect(MqttNotice())), answers(.PingResp)])
+    } else {
+        steps.append(sent(.Disconnect(MqttNotice(reason))))
+    }
+
+    let peer = ScriptedPeer(steps)
+    try await withTimeout(.seconds(10)) {
+        let client = try await connect(settings, clock, [peer])
+        if reason == .success {
+            await client.close()
+        }
+
+        while peer.writtenByteCount < bytes([hello(settings, isClean: false), .Disconnect(MqttNotice(reason))]).count {
+            await Task.yield()
+        }
+
+        await client.close()
+    }
+
+    try peer.finish()
+}
+
+// ---- Signs of life ---------------------------------------------------------------
+
+@test
+async fn aSilentServerIsAskedForASignOfLife() throws {
+    let clock = TestClock()
+    let changes = Mutex(0)
+    let settings = settings {
+        $0.keepAlive = .seconds(60)
+        $0.onConnectionChange = { _ in
+            changes.withLock { $0 += 1 }
+        }
+    }
+
+    let peer = open([sent(hello(settings, isClean: true)), answers(welcome()), sent(.PingReq), answers(.PingResp), sent(.PingReq)])
+    let client = try await connect(settings, clock, [peer])
+    let start = bytes([hello(settings, isClean: true)]).count
+    for i in 1...2 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(30))
+        while peer.writtenByteCount < start + 2 * i {
+            await Task.yield()
+        }
+
+        try await clock.waitForSleepers()
+        expect(client.isConnected)
+        await clock.advance(by: .seconds(15))
+    }
+
+    while changes.withLock({ $0 }) < 2 {
+        await Task.yield()
+    }
+
+    expect(!client.isConnected)
+}
+
+@test
+async fn aServerThatTakesTooLongIsLeft() throws {
+    let clock = TestClock()
+    let settings = settings { $0.timeout = .seconds(5) }
+    let error = try await withTime(clock) { await expectThrows(MqttClientError.self) { _ = try await connect(settings, clock, [open([sent(hello(settings, isClean: true))])]) } }
+    guard case .Some(.TimedOut(_)) = error else {
+        fail("\(error:?)")
+    }
+}

@@ -1,0 +1,69 @@
+module Mqtt
+
+import Sable.IO
+import Wire
+
+// The packets that come on a connection, one after another.
+package final class PacketSource<R: AsyncReader> {
+    let reader: WireReader<R>
+    var decoder: MqttDecoder
+
+    package init(_ reader: WireReader<R>, _ decoder: MqttDecoder) {
+        self.reader = reader
+        self.decoder = decoder
+    }
+
+    package var version: MqttVersion? => decoder.version
+
+    // How long a packet may be, once that is agreed on.
+    package var maximumByteCount: Int {
+        get => decoder.maximumByteCount
+        set => decoder.maximumByteCount = newValue
+    }
+
+    // What was read from the connection, and is no packet yet.
+    var rest: U8[] => reader.buffered
+
+    // None where the other side closed the connection between two.
+    package async fn next() throws(PacketSourceError) -> MqttPacket? {
+        do {
+            if !(try await reader.hasMore()) {
+                return none
+            }
+        } catch {
+            throw .Wire(error)
+        }
+
+        var held = 2
+        while true {
+            let bytes: U8[:]
+            do {
+                bytes = try await reader.peekBytes(held)
+            } catch {
+                throw .Wire(error)
+            }
+
+            do {
+                guard let count = try decoder.byteCount(bytes) else {
+                    held += 1
+                    continue
+                }
+
+                if count <= held {
+                    let packet = try decoder.packet(bytes[0..<count])
+                    take(count)
+                    return packet
+                }
+
+                held = count
+            } catch {
+                throw .Packet(error)
+            }
+        }
+    }
+
+    // What was peeked at is there.
+    fn take(_ count: Int) {
+        reader.skipBuffered(count)
+    }
+}

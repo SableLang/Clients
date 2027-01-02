@@ -1,0 +1,237 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Text
+import Sable.Time
+import Wire
+
+// Holds a client's connection, makes it again when it is lost, and has what
+// outlives it.
+@immutable
+final class ClientKeeper {
+    let settings: MqttSettings
+    let clientID: String
+    let open: @Sendable async () throws -> MqttSocket
+    let sleep: @Sendable async (Duration) throws -> ()
+    let now: @Sendable () -> Duration
+    let log: SessionLog?
+    let queue: SendQueue
+    let receipts: Receipts
+    let hub: SubscriptionHub
+    let state: Mutex<KeeperState> = Mutex(KeeperState())
+
+    // Once nothing of it runs any more.
+    let isOver: Oneshot<Bool> = Oneshot()
+
+    init(_ settings: MqttSettings, _ now: @escaping @Sendable () -> Duration, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ open: @escaping @Sendable async () throws -> MqttSocket) {
+        self.settings = settings
+        self.now = now
+        self.sleep = sleep
+        self.open = open
+
+        // No longer than what every server takes.
+        clientID = settings.clientID.isEmpty ? "sable\(Hex.encode(SecureRandom.bytes(9)))" : settings.clientID
+        log = settings.store.map { SessionLog($0) }
+        queue = SendQueue(settings.version, maximumCount: settings.maximumWaitingMessages, maximumByteCount: settings.maximumWaitingByteCount, log: log, now: now)
+        receipts = Receipts(queue)
+        hub = SubscriptionHub(settings, queue, receipts)
+    }
+
+    var isConnected: Bool => state.withLock { $0.welcome != none }
+
+    async fn start() throws {
+        try settings.check()
+        if let store = settings.store {
+            let saved = try await store.load()
+            queue.restore(saved.messages)
+            receipts.restore(saved.received)
+        }
+
+        // What an earlier program had there is of use only where it was to stay.
+        let first = try await connect(isClean: settings.sessionLifetime == none)
+        begin(first)
+        let running = Task.detached { await self.keep(first) }
+        state.withLock { $0.running = running }
+    }
+
+    // ---- Connecting ----------------------------------------------------------
+
+    async fn connect(isClean: Bool) throws -> ClientLink {
+        guard let timeout = settings.timeout else {
+            return try await connectNow(isClean: isClean)
+        }
+
+        guard let link = try await TimeLimit.run(timeout, sleep, { try await self.connectNow(isClean: isClean) }) else {
+            throw MqttClientError.TimedOut(timeout)
+        }
+
+        return link
+    }
+
+    async fn connectNow(isClean: Bool) throws -> ClientLink {
+        let socket = try await open()
+        do {
+            return try await .connect(socket, settings, settings.connect(clientID, isClean: isClean))
+        } catch {
+            socket.close()
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    // What outlives the connection goes on with this one.
+    fn begin(_ link: ClientLink) {
+        let hasSession = link.welcome.hasSession
+        receipts.open(hasSession: hasSession)
+        queue.open(hasSession: hasSession, settings.limits(link.welcome))
+        hub.open(hasSession: hasSession, link.welcome.properties)
+        let isClosing = state.withLock { (state: inout KeeperState) in
+            state.welcome = link.welcome
+            return state.isClosing
+        }
+
+        if isClosing {
+            sayGoodbye()
+        }
+
+        settings.onConnectionChange?(.Made(link.welcome))
+    }
+
+    // ---- Keeping it ----------------------------------------------------------
+
+    async fn keep(_ first: ClientLink) {
+        var next: ClientLink? = first
+        var tries = 0
+        var end = MqttClientError.Closed
+        while let link = next {
+            let start = now()
+            let why = await link.run(self, sleep)
+            queue.close()
+            hub.close()
+            state.withLock { $0.welcome = none }
+            settings.onConnectionChange?(.Lost(why: Self.text(why)))
+
+            // One that is lost as soon as it is made is no reason to hurry.
+            if now() - start >= settings.maximumReconnectDelay {
+                tries = 0
+            }
+
+            if state.withLock({ $0.isClosing }) || Task.isCanceled {
+                break
+            }
+
+            // Another has the client's ID: they would take it from each other for
+            // ever.
+            if case .Refused(_, let reason, _) = why, reason == .sessionTakenOver {
+                end = why
+                break
+            }
+
+            next = await reconnect(&tries, Self.text(why))
+        }
+
+        queue.fail(end, isOver: true)
+        hub.end(end)
+        isOver.send(true)
+    }
+
+    static fn text(_ error: MqttClientError) -> String {
+        if case .Lost(let why) = error {
+            return why
+        }
+
+        return error.description()
+    }
+
+    // Tries until there is one, or the client is closed.
+    async fn reconnect(_ tries: inout Int, _ given: String) -> ClientLink? {
+        let why = Mutex(given)
+        let outage = settings.outageTimeout.map { limit in
+            Task.spawn {
+                if (try? await self.sleep(limit)) != none {
+                    let failure = MqttClientError.NotConnected(why: why.withLock { $0 })
+                    self.queue.fail(failure)
+                    self.hub.failWaiting(failure)
+                }
+            }
+        }
+
+        var link: ClientLink? = none
+        while link == none {
+            if (try? await sleep(settings.pause(after: tries))) == none {
+                break
+            }
+
+            tries += 1
+            do {
+                link = try await connect(isClean: !settings.version.hasProperties && settings.sessionLifetime == none)
+            } catch {
+                if Task.isCanceled {
+                    break
+                }
+
+                let text = error.description()
+                why.withLock { $0 = text }
+                settings.onConnectionChange?(.Lost(why: text))
+            }
+        }
+
+        outage?.cancel()
+        await outage?.value
+        if let link {
+            queue.fail(none)
+            begin(link)
+        }
+
+        return link
+    }
+
+    // ---- Closing -------------------------------------------------------------
+
+    fn sayGoodbye() {
+        var notice = MqttNotice()
+        if settings.version.hasProperties && settings.sessionLifetime == none {
+            // Nobody comes back for the session.
+            notice.properties.sessionExpiry = .zero
+        }
+
+        queue.end(with: .Disconnect(notice), flushes: true)
+    }
+
+    // What waits is sent, if there is a connection, and the server told that no
+    // more comes.
+    fn beginClosing() {
+        let (running, isConnected) = state.withLock { (state: inout KeeperState) in
+            state.isClosing = true
+            return (state.running, state.welcome != none)
+        }
+
+        if isConnected {
+            sayGoodbye()
+        } else {
+            running?.cancel()
+        }
+    }
+
+    async fn close() {
+        beginClosing()
+        let running = state.withLock { $0.running }
+        let limit = Task.detached {
+            if (try? await self.sleep(self.settings.timeout ?? .seconds(15))) != none {
+                running?.cancel()
+            }
+        }
+
+        _ = await isOver.receive()
+        limit.cancel()
+    }
+}
+
+private struct KeeperState {
+    var running: Task<()>? = none
+    var isClosing: Bool = false
+
+    // The server's answer to the connection there is.
+    var welcome: MqttConnAck? = none
+}

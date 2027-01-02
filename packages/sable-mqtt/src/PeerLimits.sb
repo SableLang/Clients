@@ -1,0 +1,20 @@
+module Mqtt
+
+// What the other side takes, as it said when the connection was made.
+package struct PeerLimits: Sendable {
+    package var receiveMaximum: Int = 0xFFFF
+    package var topicAliasMaximum: Int = 0
+    package var maximumPacketByteCount: Int? = none
+    package var maximumQuality: MqttQuality = .ExactlyOnce
+    package var isRetainAvailable: Bool = true
+
+    package init() { }
+
+    package init(_ properties: MqttProperties) {
+        receiveMaximum = properties.receiveMaximum ?? 0xFFFF
+        topicAliasMaximum = properties.topicAliasMaximum ?? 0
+        maximumPacketByteCount = properties.maximumPacketByteCount
+        maximumQuality = properties.maximumLevel.flatMap { MqttQuality.of(level: $0) } ?? .ExactlyOnce
+        isRetainAvailable = properties.isRetainAvailable ?? true
+    }
+}

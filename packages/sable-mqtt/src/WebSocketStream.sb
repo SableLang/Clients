@@ -1,0 +1,70 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+
+// A WebSocket's binary messages as a stream of bytes, which is what MQTT takes
+// them for: a packet may be in several, and several in one.
+@immutable
+package final class WebSocketStream: AsyncReader, AsyncWriter {
+    let socket: WebSocket
+
+    // What came and was not read, and from where on. Read by one task at a time.
+    let rest: Mutex<(U8[], Int)> = Mutex(([], 0))
+
+    package init(_ socket: WebSocket) {
+        self.socket = socket
+    }
+
+    package fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        var bytes = U8[](repeating: 0, count: count)
+        let length = try await read(into: &bytes[0...])
+        return bytes[0..<length].toArray()
+    }
+
+    package fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        var (message, start) = rest.withLock { (rest: inout (U8[], Int)) in
+            let taken = rest
+            rest = ([], 0)
+            return taken
+        }
+
+        while start == message.count {
+            start = 0
+            do {
+                guard let type = try await socket.receive(into: &message) else {
+                    return 0
+                }
+
+                if type == .text {
+                    throw .InvalidData(what: "a text message, where MQTT has binary ones")
+                }
+            } catch let error as IoError {
+                throw error
+            } catch {
+                throw .InvalidData(what: error.description())
+            }
+        }
+
+        let count = bytes.count.min(message.count - start)
+        for i in 0..<count {
+            bytes[i] = message[start + i]
+        }
+
+        rest.withLock { $0 = (message, start + count) }
+        return count
+    }
+
+    package fn write(_ bytes: U8[:]) async throws(IoError) {
+        do {
+            try await socket.send(binary: bytes)
+        } catch {
+            throw .InvalidData(what: error.description())
+        }
+    }
+}

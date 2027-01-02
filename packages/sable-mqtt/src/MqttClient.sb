@@ -1,0 +1,228 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.Time
+
+/// A connection to an MQTT server that a whole program shares: use it from any
+/// number of tasks at once.
+///
+/// A lost connection is made again, with growing pauses. The session goes on
+/// where the server kept it: subscriptions stay, what was published for them
+/// meanwhile comes, and messages on their way are sent again, one of level 2
+/// without arriving twice. Where the server did not, all is subscribed to again.
+/// What is published without a connection waits for one.
+///
+/// It is closed by `close()`, or as the last one lets go of it.
+///
+/// ```sable
+/// fn report() async throws {
+///     let client = try await MqttClient.connect(try MqttSettings.parse("mqtt://localhost"))
+///     var message = MqttMessage("home/kitchen/temperature", "21.5")
+///     message.quality = .AtLeastOnce
+///     try await client.publish(message)
+///     await client.close()
+/// }
+/// ```
+@immutable
+public final class MqttClient {
+    let keeper: ClientKeeper
+
+    // For 'request'.
+    let answers: AnswerBox
+
+    init(_ keeper: ClientKeeper) {
+        self.keeper = keeper
+        answers = AnswerBox(keeper)
+    }
+
+    deinit {
+        answers.close()
+        let keeper = self.keeper
+        _ = Task.detached { await keeper.close() }
+    }
+
+    /// A client of the settings, connected. It throws where the first connection
+    /// cannot be made.
+    public static async fn connect(_ settings: MqttSettings) throws -> MqttClient {
+        let endpoint = settings.endpoint
+        return try await connect(settings, clock: MonotonicClock()) { try await MqttSocket.connect(to: endpoint) }
+    }
+
+    /// One over the streams 'open' gives, each time a connection is made, and
+    /// which waits by the clock: for a test, or a way to the server that is not
+    /// a socket.
+    public static async fn connect<C: Clock>(_ settings: MqttSettings, clock: C, open: @escaping @Sendable async () throws -> MqttSocket) throws -> MqttClient {
+        let start = clock.now()
+        let keeper = ClientKeeper(settings, { clock.now() - start }, { duration in try await clock.sleep(for: duration) }, open)
+        try await keeper.start()
+        return MqttClient(keeper)
+    }
+
+    /// The ID the client has at the server: that of the settings, or the one made
+    /// up.
+    public var clientID: String => keeper.clientID
+
+    /// Whether there is a connection now.
+    public var isConnected: Bool => keeper.isConnected
+
+    /// How many messages wait to be sent or answered.
+    public var waitingCount: Int => keeper.queue.count
+
+    // ---- Publishing ----------------------------------------------------------
+
+    /// Publishes the message, and returns once the server has it: at level 0 once
+    /// it is on its way. It waits for room, and for a connection
+    /// (`MqttSettings.outageTimeout`).
+    ///
+    /// It gives the server's reason, such as `noMatchingSubscribers`, and throws
+    /// `MqttClientError.Refused` where that is an error. A task that is cancelled
+    /// waits no more; a message of its that was not sent is not, and one that was
+    /// still arrives.
+    @discardable
+    public async fn publish(_ message: MqttMessage) throws -> MqttReasonCode {
+        return try await finish(try await begin(message))
+    }
+
+    /// Publishes the messages, one after another and without waiting between, and
+    /// returns once the server has all. It throws the first error, once each was
+    /// answered.
+    public async fn publish(_ messages: MqttMessage[]) throws {
+        var answers: Oneshot<Outcome<MqttReasonCode, MqttClientError>>[] = []
+        var failure: (any Error)? = none
+        for message in messages {
+            do {
+                answers.append(try await begin(message))
+            } catch {
+                failure = error
+                break
+            }
+        }
+
+        for answer in answers {
+            do {
+                _ = try await finish(answer)
+            } catch {
+                failure = failure ?? error
+            }
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+
+    async fn begin(_ message: MqttMessage) throws -> Oneshot<Outcome<MqttReasonCode, MqttClientError>> {
+        if !MqttTopic.isValid(message.topic) {
+            throw MqttClientError.Packet(MqttPacketError(.topicNameInvalid, "'\(message.topic)' is no topic to publish to"))
+        }
+
+        let answer = Oneshot<Outcome<MqttReasonCode, MqttClientError>>()
+        try await keeper.queue.add(Outgoing(message, since: keeper.now(), answer: answer))
+        return answer
+    }
+
+    async fn finish(_ answer: Oneshot<Outcome<MqttReasonCode, MqttClientError>>) throws -> MqttReasonCode {
+        guard let outcome = await answer.receive() else {
+            keeper.queue.cancel(answer)
+            throw CancellationError()
+        }
+
+        let reason = try outcome.get()
+        if reason.isError {
+            throw MqttClientError.Refused(what: "message", reason, text: none)
+        }
+
+        return reason
+    }
+
+    // ---- Subscribing ---------------------------------------------------------
+
+    /// The messages of the topics that match the filter, from now on, and those
+    /// the server kept: it has the subscription as this returns.
+    public async fn subscribe(_ filter: String, _ quality: MqttQuality = .AtMostOnce) throws -> MqttSubscription {
+        return try await subscribe([MqttSubscriptionRequest(filter, quality)])
+    }
+
+    /// The messages that match any of the filters, in one sequence. It throws
+    /// where the server refuses one of them, and where the client has a
+    /// subscription to one already.
+    public async fn subscribe(_ requests: MqttSubscriptionRequest[], acknowledges: MqttAcknowledging = .WhenDone) throws -> MqttSubscription {
+        for i in 0..<requests.count {
+            let filter = requests[i].filter
+            if !MqttTopic.isValidFilter(filter) {
+                throw MqttClientError.Packet(MqttPacketError(.topicFilterInvalid, "'\(filter)' is no topic filter"))
+            }
+
+            if requests[0..<i].contains(where: { $0.filter == filter }) {
+                throw MqttClientError.AlreadySubscribed(filter: filter)
+            }
+        }
+
+        if requests.isEmpty {
+            throw MqttClientError.Packet(MqttPacketError(.protocolError, "a subscription to nothing"))
+        }
+
+        let mailbox = SubscriptionMailbox(requests, acknowledges, keeper.settings, room: keeper.queue.wanted)
+        let qualities = try await keeper.hub.add(mailbox)
+        return MqttSubscription(mailbox, qualities, keeper)
+    }
+
+    // ---- Requests ------------------------------------------------------------
+
+    /// Publishes the message and waits for the answer of whoever handles it, by
+    /// `respond`: the first one. Of 5.0. There may be nobody, so give it a limit.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// import Sable.Time
+    ///
+    /// fn lights(_ client: MqttClient) async throws -> String? {
+    ///     return try await withTimeout(.seconds(5)) {
+    ///         (try await client.request(MqttMessage("home/lights/state"))).text
+    ///     }
+    /// }
+    /// ```
+    public async fn request(_ message: MqttMessage) throws -> MqttMessage {
+        if !keeper.settings.version.hasProperties {
+            throw MqttClientError.NotAvailable(what: "3.1.1 has no requests")
+        }
+
+        let (number, answer, topic) = try await answers.expect(self)
+        var request = message
+        request.properties.responseTopic = topic
+        request.properties.correlationData = AnswerBox.bytes(number)
+        do {
+            try await publish(request)
+            guard let response = await answer.receive() else {
+                try Task.checkCancellation()
+                throw MqttClientError.Closed
+            }
+
+            return response
+        } catch {
+            answers.forget(number)
+            throw error
+        }
+    }
+
+    /// Answers a request, at its level. It throws where the message is none.
+    public async fn respond(to request: MqttMessage, _ payload: U8[]) throws {
+        guard let topic = request.properties.responseTopic else {
+            throw MqttClientError.NotAvailable(what: "the message asks for no answer")
+        }
+
+        var response = MqttMessage(topic, payload)
+        response.quality = request.quality
+        response.properties.correlationData = request.properties.correlationData
+        try await publish(response)
+    }
+
+    // ---- The end -------------------------------------------------------------
+
+    /// Sends what waits, tells the server, which then publishes no last will, and
+    /// closes the connection. Without a connection, or where the server does not
+    /// answer for `MqttSettings.timeout`, what waits fails.
+    public async fn close() {
+        await keeper.close()
+    }
+}

@@ -1,0 +1,42 @@
+module Mqtt
+
+/// A message that came, and the word that it is done with.
+///
+/// ```sable
+/// fn handle(_ delivery: MqttDelivery) {
+///     if delivery.message.text == none {
+///         delivery.reject(.payloadFormatInvalid)
+///     }
+/// }
+/// ```
+public struct MqttDelivery: Sendable {
+    public let message: MqttMessage
+
+    // None at level 0.
+    let receipt: DeliveryReceipt?
+
+    init(_ message: MqttMessage, _ receipt: DeliveryReceipt?) {
+        self.message = message
+        self.receipt = receipt
+    }
+
+    public var topic: String => message.topic
+    public var payload: U8[] => message.payload
+
+    /// The payload as text; none where it is not UTF-8.
+    public var text: String? => message.text
+
+    /// It is done with, and the server may forget it. The server is told in the
+    /// order the messages came, so one that is not acknowledged holds up those
+    /// after it, until it is let go of; the server then sends it again over the
+    /// next connection.
+    public fn acknowledge() {
+        receipt?.end(.success)
+    }
+
+    /// It is done with, and why it was of no use, which 5.0 tells the server.
+    /// It does not come again either.
+    public fn reject(_ reason: MqttReasonCode = .unspecifiedError) {
+        receipt?.end(receipt!.receipts.queue.version.hasProperties ? reason : .success)
+    }
+}

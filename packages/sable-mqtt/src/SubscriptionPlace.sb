@@ -1,0 +1,13 @@
+module Mqtt
+
+// A subscription among those of a client.
+struct SubscriptionPlace: Sendable {
+    let mailbox: SubscriptionMailbox
+
+    // By which 5.0 says what a message is for.
+    let id: Int
+
+    // Whether the server has it, and the number of the packet that asks for it.
+    var isGranted: Bool = false
+    var packetID: Int? = none
+}

@@ -1,0 +1,36 @@
+module Mqtt
+
+// Numbers for topics, which 5.0 has so that a long topic is sent once in a
+// connection. The first topics get them, as many as the other side takes.
+struct TopicAliases {
+    let maximum: Int
+    var numbers: [String: Int] = [:]
+
+    init(maximum: Int) {
+        self.maximum = maximum
+    }
+
+    // The topic's number put in its place, or beside it the first time.
+    mutating fn shorten(_ message: inout MqttMessage) {
+        message.properties.topicAlias = none
+        if maximum == 0 {
+            return
+        }
+
+        if let number = numbers[message.topic] {
+            message.topic = ""
+            message.properties.topicAlias = number
+        } else if numbers.count < maximum {
+            let number = numbers.count + 1
+            numbers[message.topic] = number
+            message.properties.topicAlias = number
+        }
+    }
+
+    // The last one that got a number, and was not sent after all.
+    mutating fn forget(_ topic: String) {
+        if numbers[topic] == numbers.count {
+            numbers[topic] = none
+        }
+    }
+}

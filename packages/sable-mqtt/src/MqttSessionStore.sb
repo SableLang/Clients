@@ -1,0 +1,35 @@
+module Mqtt
+
+/// Keeps the messages that are on their way, for a program that is to go on with
+/// them after it was ended: each message above level 0 arrives, and each of level
+/// 2 once, also where the program stopped within.
+///
+/// It is given the changes in their order, and before what depends on them is
+/// sent: once `save` returns they are to be safe. One client uses it at a time.
+///
+/// ```sable
+/// import Sable.Concurrency
+///
+/// @immutable
+/// final class InMemory: MqttSessionStore {
+///     let session: Mutex<MqttSavedSession> = Mutex(MqttSavedSession())
+///
+///     fn load() async throws -> MqttSavedSession => session.withLock { $0 }
+///
+///     fn save(_ changes: MqttSessionChange[]) async throws {
+///         session.withLock { (session: inout MqttSavedSession) in
+///             for change in changes {
+///                 session.apply(change)
+///             }
+///         }
+///     }
+/// }
+/// ```
+public protocol MqttSessionStore: Sendable {
+    /// What was saved.
+    fn load() async throws -> MqttSavedSession
+
+    /// Saves the changes. Where it throws, the connection is closed, and nothing
+    /// is sent until it does not.
+    fn save(_ changes: MqttSessionChange[]) async throws
+}

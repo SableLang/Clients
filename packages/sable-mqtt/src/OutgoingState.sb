@@ -1,0 +1,15 @@
+module Mqtt
+
+// How far a message is on its way.
+@derive(Equatable, Debug)
+enum OutgoingState: Sendable {
+    // Not sent.
+    Waiting
+
+    // Sent, and not answered.
+    Sent
+
+    // Of level 2, and the other side has it: PUBREC came. What is left is to let
+    // go of its number.
+    Received
+}

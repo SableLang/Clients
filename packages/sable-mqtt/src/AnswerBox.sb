@@ -1,0 +1,86 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Text
+
+// The answers to a client's requests, which come on a topic of its own. That is
+// subscribed to with the first of them.
+@immutable
+final class AnswerBox {
+    let topic: String
+    let state: Mutex<AnswerState> = Mutex(AnswerState())
+    let gate: AsyncMutex = AsyncMutex()
+
+    init(_ keeper: ClientKeeper) {
+        // Not to be guessed, as anyone who may publish there may answer.
+        topic = "answers/\(keeper.clientID.replacing("+", with: "-").replacing("#", with: "-"))/\(Hex.encode(SecureRandom.bytes(8)))"
+    }
+
+    async fn expect(_ client: MqttClient) throws -> (Int, Oneshot<MqttMessage>, String) {
+        try await gate.withLock {
+            if self.state.withLock({ $0.reading != none }) {
+                return
+            }
+
+            let subscription = try await client.subscribe(self.topic, .AtLeastOnce)
+            let reading = Task.detached {
+                while let delivery = try? await subscription.mailbox.next() {
+                    delivery.acknowledge()
+                    self.take(delivery.message)
+                }
+
+                self.close()
+            }
+
+            self.state.withLock { $0.reading = reading }
+        }
+
+        let answer = Oneshot<MqttMessage>()
+        let number = state.withLock { (state: inout AnswerState) in
+            state.last += 1
+            state.waiting[state.last] = answer
+            return state.last
+        }
+
+        return (number, answer, topic)
+    }
+
+    fn take(_ message: MqttMessage) {
+        let answer = state.withLock { (state: inout AnswerState) -> Oneshot<MqttMessage>? in
+            guard let data = message.properties.correlationData, data.count == 8 else {
+                return none
+            }
+
+            return state.waiting.remove(data.reduce(0) { $0 << 8 | Int($1) })
+        }
+
+        answer?.send(message)
+    }
+
+    fn forget(_ number: Int) {
+        state.withLock { _ = $0.waiting.remove(number) }
+    }
+
+    // None comes any more.
+    fn close() {
+        let (reading, waiting) = state.withLock { (state: inout AnswerState) in
+            let waiting = state.waiting.values.toArray()
+            state.waiting = [:]
+            return (state.reading, waiting)
+        }
+
+        reading?.cancel()
+        for answer in waiting {
+            answer.close()
+        }
+    }
+
+    static fn bytes(_ number: Int) -> U8[] => (0..<8).map { U8(number >> (56 - 8 * $0) & 0xFF) }
+}
+
+private struct AnswerState {
+    var reading: Task<()>? = none
+    var waiting: [Int: Oneshot<MqttMessage>] = [:]
+    var last: Int = 0
+}

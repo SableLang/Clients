@@ -7,8 +7,12 @@ import Sable.Time
 struct PacketEncoder {
     let version: MqttVersion
 
-    init(_ version: MqttVersion) {
+    // How long a packet the other side takes, where it said so.
+    let maximumByteCount: Int?
+
+    init(_ version: MqttVersion, maximumByteCount: Int? = none) {
         self.version = version
+        self.maximumByteCount = maximumByteCount
     }
 
     mutating fn encode(_ packet: MqttPacket, into buffer: inout ByteBuffer) throws(MqttPacketError) {
@@ -108,6 +112,10 @@ struct PacketEncoder {
         let length = 2 + topic.count + (hasNumber ? 2 : 0) + properties.count + message.payload.count
         if length > 0xFFF_FFFF {
             throw MqttPacketError(.packetTooLarge, "a message of \(length) bytes is too long")
+        }
+
+        if let most = maximumByteCount, 1 + Self.byteCount(ofLength: length) + length > most {
+            throw MqttPacketError(.packetTooLarge, "the message is longer than the \(most) bytes the other side takes")
         }
 
         buffer.writeU8(U8(0x30 | (publish.isDuplicate && hasNumber ? 8 : 0) | message.quality.level << 1 | (message.isRetained ? 1 : 0)))
@@ -277,6 +285,9 @@ struct PacketEncoder {
         buffer.writeU8(U8(number >> 8))
         buffer.writeU8(U8(number & 0xFF))
     }
+
+    // How many bytes a length is written in.
+    static fn byteCount(ofLength length: Int) -> Int => length < 0x80 ? 1 : length < 0x4000 ? 2 : length < 0x20_0000 ? 3 : 4
 
     static fn write(length: Int, _ buffer: inout ByteBuffer) throws(MqttPacketError) {
         if length > 0xFFF_FFFF {

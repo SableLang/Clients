@@ -1,0 +1,17 @@
+module MqttClientErrorTests
+
+import Mqtt
+import Sable.Testing
+
+@test
+fn eachSaysWhatItIs() {
+    let errors: MqttClientError[] = [
+        .Settings(what: "x"), .CannotConnect(.ClosedMidway), .Refused(what: "message", .quotaExceeded, text: "later"), .TimedOut(.seconds(1)),
+        .NotConnected(why: "x"), .Lost(why: "x"), .Expired, .AlreadySubscribed(filter: "a/#"), .NotAvailable(what: "x"), .Closed,
+    ]
+    for error in errors {
+        expect(!error.description().isEmpty)
+    }
+
+    expect(errors[2].description().hasSuffix(", later") && errors[7].description().contains("a/#"))
+}

@@ -1,0 +1,38 @@
+module Mqtt
+
+import Sable.Concurrency
+import Sable.Time
+
+// A message on its way to the other side.
+package struct Outgoing: Sendable {
+    package var message: MqttMessage
+
+    // The time it came, for one that is of use for so long only.
+    package var since: Duration
+
+    // Told what came of it; none where nobody asks.
+    package var answer: Oneshot<Outcome<MqttReasonCode, MqttClientError>>? = none
+
+    // Counts up in the order they came, which is that they are sent in.
+    var id: Int = 0
+    var packetID: Int = 0
+    var state: OutgoingState = .Waiting
+
+    package init(_ message: MqttMessage, since: Duration, answer: Oneshot<Outcome<MqttReasonCode, MqttClientError>>? = none) {
+        self.message = message
+        self.since = since
+        self.answer = answer
+    }
+
+    // About what it takes here.
+    var byteCount: Int => message.topic.utf8Count + message.payload.count
+
+    var saved: MqttSavedMessage {
+        get {
+            var saved = MqttSavedMessage(id: id, message)
+            saved.packetID = packetID == 0 ? none : packetID
+            saved.isReceived = state == .Received
+            return saved
+        }
+    }
+}

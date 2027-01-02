@@ -1,0 +1,139 @@
+module Mqtt
+
+import Sable.Collections
+import Sable.Concurrency
+
+// A subscription: what the server was asked for, and what came of it and was not
+// taken yet.
+@immutable
+final class SubscriptionMailbox {
+    let requests: MqttSubscriptionRequest[]
+    let acknowledges: MqttAcknowledging
+    let maximumCount: Int
+    let maximumByteCount: Int
+    let state: Mutex<MailboxState> = Mutex(MailboxState())
+    let arrived: WaitList = WaitList()
+
+    // Woken as there is room.
+    let room: WaitList
+
+    // Once the server has it, the levels it gives; or why it has not.
+    let granted: Oneshot<Outcome<MqttQuality[], MqttClientError>> = Oneshot()
+
+    init(_ requests: MqttSubscriptionRequest[], _ acknowledges: MqttAcknowledging, _ settings: MqttSettings, room: WaitList) {
+        self.requests = requests
+        self.acknowledges = acknowledges
+        self.room = room
+        maximumCount = settings.maximumUnreadMessages
+        maximumByteCount = settings.maximumUnreadByteCount
+    }
+
+    fn matches(_ topic: String) -> Bool => requests.contains(where: { MqttTopic.matches($0.filter, topic) })
+
+    var missedCount: Int => state.withLock { $0.missedCount }
+
+    // Whether it was taken: false where there is no room. One that is forced in
+    // is, or is lost where it is of level 0.
+    fn offer(_ delivery: MqttDelivery, isForced: Bool) -> Bool {
+        let isTaken = state.withLock { (state: inout MailboxState) in
+            if state.isEnded {
+                return true
+            }
+
+            let byteCount = delivery.payload.count
+            if !state.deliveries.isEmpty && (state.deliveries.count >= self.maximumCount || state.byteCount + byteCount > self.maximumByteCount) {
+                if !isForced {
+                    return false
+                }
+
+                if delivery.receipt == none {
+                    state.missedCount += 1
+                    return true
+                }
+            }
+
+            state.deliveries.append(delivery)
+            state.byteCount += byteCount
+            return true
+        }
+
+        if isTaken {
+            arrived.wakeAll()
+        }
+
+        return isTaken
+    }
+
+    // No more comes: what is there is given, and then the error, if any.
+    fn end(_ failure: MqttClientError?) {
+        state.withLock { (state: inout MailboxState) in
+            if !state.isEnded {
+                state.isEnded = true
+                state.failure = failure
+            }
+        }
+
+        arrived.wakeAll()
+        room.wakeAll()
+    }
+
+    // What is there is not given any more.
+    fn empty() -> MqttDelivery[] {
+        let deliveries = state.withLock { (state: inout MailboxState) in
+            let deliveries = state.deliveries.toArray()
+            state.isEnded = true
+            state.deliveries = Deque()
+            state.byteCount = 0
+            return deliveries
+        }
+
+        arrived.wakeAll()
+        room.wakeAll()
+        return deliveries
+    }
+
+    // The next one, waited for; none at the end, or where the task is cancelled.
+    async fn next() throws -> MqttDelivery? {
+        while true {
+            let ticket = arrived.ticket
+            let (delivery, isEnded, failure) = state.withLock { (state: inout MailboxState) -> (MqttDelivery?, Bool, MqttClientError?) in
+                if let delivery = state.deliveries.removeFirst() {
+                    state.byteCount -= delivery.payload.count
+                    return (delivery, false, none)
+                }
+
+                // The error is given once.
+                let failure = state.failure
+                state.failure = none
+                return (none, state.isEnded, failure)
+            }
+
+            if let failure {
+                throw failure
+            }
+
+            if let delivery {
+                room.wakeAll()
+                return delivery
+            }
+
+            if isEnded || Task.isCanceled {
+                return none
+            }
+
+            await arrived.parkCancellably(since: ticket)
+        }
+    }
+}
+
+private struct MailboxState {
+    var deliveries: Deque<MqttDelivery> = Deque()
+
+    // Of the messages' payloads.
+    var byteCount: Int = 0
+
+    // How many of level 0 there was no room for.
+    var missedCount: Int = 0
+    var isEnded: Bool = false
+    var failure: MqttClientError? = none
+}

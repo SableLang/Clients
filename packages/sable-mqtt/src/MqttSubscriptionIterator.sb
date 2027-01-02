@@ -1,0 +1,33 @@
+module Mqtt
+
+/// Takes the messages of a `MqttSubscription`.
+///
+/// ```sable
+/// fn next(_ readings: MqttSubscription) async throws -> String? {
+///     var messages = readings.makeAsyncIterator()
+///     return (try await messages.next())?.text
+/// }
+/// ```
+public struct MqttSubscriptionIterator: AsyncIterator {
+    let subscription: MqttSubscription
+
+    // The one given last, which is done with as another is asked for.
+    var last: DeliveryReceipt? = none
+
+    init(_ subscription: MqttSubscription) {
+        self.subscription = subscription
+    }
+
+    /// The next message, waited for; none at the end, or where the task is
+    /// cancelled.
+    public mutating async fn next() throws -> MqttDelivery? {
+        last?.end(.success)
+        last = none
+        let delivery = try await subscription.mailbox.next()
+        if subscription.mailbox.acknowledges == .WhenDone {
+            last = delivery?.receipt
+        }
+
+        return delivery
+    }
+}

@@ -1,0 +1,116 @@
+module Mqtt
+
+/// What a `MqttSessionStore` is to save.
+///
+/// It can be written as bytes, and read from them: a store may be a file to whose
+/// end each change is written. `byteCount` says where the next one begins.
+///
+/// ```sable
+/// var bytes = ByteBuffer()
+/// try! MqttSessionChange.Received(packetID: 7).encode(into: &bytes)
+/// let (change, byteCount) = (try! MqttSessionChange.decode(bytes.bytes))!
+/// assert(change == .Received(packetID: 7) && byteCount == bytes.count)
+/// ```
+@derive(Equatable, Debug)
+public union MqttSessionChange: Sendable {
+    /// A new message, or another state of one there is, which has its `id`.
+    Saved(MqttSavedMessage)
+
+    /// The message of the `id` is done with.
+    Removed(id: Int)
+
+    /// A message of level 2 came, and is not to be taken again.
+    Received(packetID: Int)
+    Released(packetID: Int)
+
+    /// All that came is forgotten, as the server does not know it any more.
+    Forgotten
+
+    /// Writes it at the buffer's end.
+    public fn encode(into buffer: inout ByteBuffer) throws(MqttPacketError) {
+        var body = ByteBuffer()
+        match self {
+            case .Saved(let saved) => {
+                body.writeU8(0)
+                body.writeVarUInt(U64(saved.id))
+                body.writeU8(U8((saved.packetID == none ? 0 : 1) | (saved.isReceived ? 2 : 0)))
+
+                // As PUBLISH, which needs a number.
+                try MqttPacket.Publish(MqttPublish(saved.message, packetID: saved.packetID ?? 1)).encode(into: &body, .Mqtt5)
+            }
+            case .Removed(let id) => {
+                body.writeU8(1)
+                body.writeVarUInt(U64(id))
+            }
+            case .Received(let packetID) => {
+                body.writeU8(2)
+                body.writeVarUInt(U64(packetID))
+            }
+            case .Released(let packetID) => {
+                body.writeU8(3)
+                body.writeVarUInt(U64(packetID))
+            }
+            case .Forgotten => body.writeU8(4)
+        }
+
+        buffer.writeVarUInt(U64(body.count))
+        buffer.write(bytes: body.bytes)
+    }
+
+    /// The first change of the bytes, and how many it has; none where they end
+    /// within it, as they may where the program was ended while it wrote.
+    public static fn decode(_ bytes: U8[:]) throws(MqttPacketError) -> (MqttSessionChange, Int)? {
+        guard let (length, start) = try number(bytes) else {
+            return none
+        }
+
+        if bytes.count - start < length {
+            return none
+        }
+
+        let end = start + length
+        guard length > 0, let (id, at) = length == 1 ? (0, 1) : try number(bytes[start + 1..<end]) else {
+            throw .malformed("a saved change that is cut short")
+        }
+
+        let change: MqttSessionChange
+        match bytes[start] {
+            case 0 => {
+                let flags = start + 1 + at
+                var decoder = MqttDecoder(.Mqtt5)
+                guard flags < end, let (packet, count) = try decoder.next(bytes[flags + 1..<end]), case .Publish(let publish) = packet, flags + 1 + count == end else {
+                    throw .malformed("a saved message that is none")
+                }
+
+                var saved = MqttSavedMessage(id: id, publish.message)
+                saved.packetID = (bytes[flags] & 1) != 0 ? publish.packetID : none
+                saved.isReceived = (bytes[flags] & 2) != 0
+                change = .Saved(saved)
+            }
+            case 1  => change = .Removed(id: id)
+            case 2  => change = .Received(packetID: id)
+            case 3  => change = .Released(packetID: id)
+            case 4  => change = .Forgotten
+            default => throw .malformed("a saved change of a kind there is not")
+        }
+
+        return (change, end)
+    }
+
+    // A number, and how many bytes it has; none where they end within it.
+    static fn number(_ bytes: U8[:]) throws(MqttPacketError) -> (Int, Int)? {
+        var value = 0
+        for i in 0..<bytes.count {
+            if i == 8 {
+                throw .malformed("a number that is too long")
+            }
+
+            value |= Int(bytes[i] & 0x7F) << (7 * i)
+            if bytes[i] < 0x80 {
+                return (value, i + 1)
+            }
+        }
+
+        return none
+    }
+}

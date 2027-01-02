@@ -1,0 +1,265 @@
+module Mqtt
+
+import Sable.Net
+import Sable.Text
+import Sable.Time
+import Wire
+
+/// What a client is made with: where the server is, who it is there, and how
+/// long and how much waits.
+///
+/// ```sable
+/// let settings = try! MqttSettings.parse("mqtts://sensor:pencil@broker.example?client_id=sensor-7")
+/// assert(settings.port == 8883 && settings.clientID == "sensor-7")
+/// assert(settings.description() == "sensor@broker.example:8883")
+/// ```
+public struct MqttSettings: Sendable, Debug {
+    /// The server's name or address, or the path of its Unix socket, which
+    /// begins with a `/`.
+    public var host: String
+    public var port: Int
+    public var version: MqttVersion = .Mqtt5
+
+    /// Who the client is to the server, which has one connection for each: with
+    /// another of the same ID the first is closed. Empty for one made up.
+    public var clientID: String = ""
+    public var userName: String? = none
+    public var password: String? = none
+
+    /// TLS; none for what `TlsSettings.standard(for:)` says of the host. MQTT has
+    /// a port for TLS and one without, and no way to ask which one is:
+    /// `Preferred`, the standard for this machine, is without. A certificate of
+    /// the client's is among its options.
+    public var tls: TlsSettings? = none
+
+    /// The path of the server's WebSocket, such as `/mqtt`; none for a plain
+    /// connection.
+    public var webSocketPath: String? = none
+
+    /// What the server publishes where the connection is lost, and not where
+    /// the client is closed.
+    public var lastWill: MqttMessage? = none
+
+    /// How long the server is to keep what this client has there, its
+    /// subscriptions and the messages for them, once the program has gone. The
+    /// next one of the same `clientID` goes on with it. None where it ends with
+    /// the client. 3.1.1 cannot say how long; the server decides.
+    public var sessionLifetime: Duration? = none
+
+    /// Where the messages on their way are kept, so that they survive the
+    /// program too. It needs a `sessionLifetime`.
+    public var store: (any MqttSessionStore)? = none
+
+    /// The longest neither side hears of the other; none for as long as it
+    /// takes, and then a connection that is gone may not be noticed. Whole
+    /// seconds.
+    public var keepAlive: Duration? = .seconds(60)
+
+    /// How long the server has for a sign of life when it is asked for one. No
+    /// more than half of `keepAlive` counts.
+    public var responseTimeout: Duration = .seconds(15)
+
+    /// How long until a connection is ready, all told; none to wait on.
+    public var timeout: Duration? = .seconds(15)
+
+    /// How long what is to be sent waits for a lost connection to be made again,
+    /// before it fails; none to wait for as long as it takes. A message that was
+    /// sent and not answered fails as `Lost`, and is still sent again.
+    public var outageTimeout: Duration? = none
+
+    /// The pause before a lost connection is made again. It doubles with each
+    /// try that fails up to the longest, each a quarter shorter or longer by
+    /// chance, so that not all clients come back at the same time.
+    public var reconnectDelay: Duration = .milliseconds(50)
+    public var maximumReconnectDelay: Duration = .seconds(10)
+
+    /// How many messages may wait to be sent or answered, and how many bytes
+    /// they may have. One more waits for room.
+    public var maximumWaitingMessages: Int = 10_000
+    public var maximumWaitingByteCount: Int = 64 << 20
+
+    /// How many messages above level 0 are sent before the server has acknowledged
+    /// them. None for what the server says it takes; 3.1.1 cannot say, and there it
+    /// is 20, as Mosquitto acknowledges those of level 2 beyond that and loses them.
+    public var sendMaximum: Int? = none
+
+    /// How many messages above level 0 the server may send before they are
+    /// acknowledged. 3.1.1 cannot tell it.
+    public var receiveMaximum: Int = 1000
+
+    /// How many messages may wait in a subscription to be taken, and how many
+    /// bytes they may have, before no more are read.
+    public var maximumUnreadMessages: Int = 10_000
+    public var maximumUnreadByteCount: Int = 64 << 20
+
+    /// The longest packet taken.
+    public var maximumPacketByteCount: Int = 64 << 20
+
+    /// How many topics the server may give numbers, so that it need not repeat
+    /// them.
+    public var topicAliasMaximum: Int = 100
+
+    /// Beside all this in CONNECT, for 5.0: user properties, say.
+    public var properties: MqttProperties = MqttProperties()
+
+    /// Told as the connection is made and lost. It holds up the client while it
+    /// runs.
+    public var onConnectionChange: (@Sendable (MqttConnectionChange) -> ())? = none
+
+    public init(host: String, port: Int = 1883) {
+        self.host = host
+        self.port = port
+    }
+
+    /// Where the server listens.
+    public var endpoint: WireEndpoint => host.hasPrefix("/") ? .Unix(path: host) : .Tcp(host: host, port: port)
+
+    /// Who connects where, without the password.
+    public fn description() -> String {
+        let user = userName.map { "\($0)@" } ?? ""
+        return "\(user)\(endpoint.description())\(webSocketPath ?? "")"
+    }
+
+    public fn debugDescription() -> String => "MqttSettings(\(description()))"
+
+    /// The settings of an address: `mqtt://`, `mqtts://`, `ws://` or `wss://`,
+    /// then `user:password@host:port`. After a `?` there may be `client_id`,
+    /// `version` (`3.1.1` or `5.0`) and `keep_alive` in seconds. What is special
+    /// in a part of it is written as %XX. The error quotes none of it.
+    public static fn parse(_ text: String) throws(MqttClientError) -> MqttSettings {
+        guard let url = try? Url.parse(text), url.fragment == none, !url.hostname.isEmpty else {
+            throw .Settings(what: "the address is not of the form 'mqtt://user:password@host:port'")
+        }
+
+        let isSecure = url.scheme == "mqtts" || url.scheme == "wss"
+        let isWebSocket = url.scheme == "ws" || url.scheme == "wss"
+        if !isSecure && !isWebSocket && url.scheme != "mqtt" {
+            throw .Settings(what: "the address begins with none of mqtt://, mqtts://, ws:// and wss://")
+        }
+
+        // An IPv6 address without its brackets.
+        let host = PercentEncoding.decodeText(url.hostname.trimmingPrefix("[").trimmingSuffix("]").toString())
+        let standard = isWebSocket ? (isSecure ? 443 : 80) : (isSecure ? 8883 : 1883)
+        var settings = MqttSettings(host: host, port: url.port.map { Int($0) } ?? standard)
+        settings.tls = TlsSettings(isSecure ? .Verified : .Off)
+        if isWebSocket {
+            settings.webSocketPath = url.path.isEmpty ? "/" : url.path
+        } else if !url.path.isEmpty && url.path != "/" {
+            throw .Settings(what: "an address of MQTT has no path")
+        }
+
+        if !url.username.isEmpty {
+            settings.userName = PercentEncoding.decodeText(url.username)
+        }
+
+        if !url.password.isEmpty {
+            settings.password = PercentEncoding.decodeText(url.password)
+        }
+
+        // Not 'queryItems', which takes a '+' for a space.
+        for part in (url.query ?? "").split("&", omittingEmpty: true) {
+            let pair = part.split("=", maxSplits: 1)
+            let value = pair.count == 2 ? PercentEncoding.decodeText(pair[1].toString()) : ""
+            match pair[0].toString() {
+                case "client_id" => settings.clientID = value
+                case "version" => {
+                    guard value == "3.1.1" || value == "5.0" || value == "5" else {
+                        throw .Settings(what: "version is 3.1.1 or 5.0")
+                    }
+
+                    settings.version = value == "3.1.1" ? .Mqtt311 : .Mqtt5
+                }
+                case "keep_alive" => {
+                    guard let seconds = try? Int.parse(value), seconds >= 0 && seconds <= 0xFFFF else {
+                        throw .Settings(what: "keep_alive is a whole number of seconds from 0 to 65535")
+                    }
+
+                    settings.keepAlive = seconds == 0 ? none : .seconds(seconds)
+                }
+                default => throw .Settings(what: "the address's query has a setting this client does not have")
+            }
+        }
+
+        try settings.check()
+        return settings
+    }
+
+    fn check() throws(MqttClientError) {
+        if version == .Mqtt311 && password != none && userName == none {
+            throw .Settings(what: "3.1.1 has no password without a user name")
+        }
+
+        if sessionLifetime != none && clientID.isEmpty {
+            throw .Settings(what: "a session that outlives the client needs a clientID, by which it is found again")
+        }
+
+        if store != none && sessionLifetime == none {
+            throw .Settings(what: "a store is of use only with a sessionLifetime")
+        }
+
+        if let sendMaximum, sendMaximum < 1 {
+            throw .Settings(what: "sendMaximum is at least 1")
+        }
+
+        if receiveMaximum < 1 || receiveMaximum > 0xFFFF || topicAliasMaximum < 0 || topicAliasMaximum > 0xFFFF {
+            throw .Settings(what: "receiveMaximum is from 1 to 65535, and topicAliasMaximum from 0")
+        }
+
+        if maximumPacketByteCount < 2 || maximumWaitingMessages < 1 || maximumUnreadMessages < 1 {
+            throw .Settings(what: "a limit that leaves room for nothing")
+        }
+
+        if let keepAlive, keepAlive < .seconds(1) || keepAlive > .seconds(0xFFFF) {
+            throw .Settings(what: "keepAlive is from 1 to 65535 seconds")
+        }
+
+        if let lastWill, !MqttTopic.isValid(lastWill.topic) {
+            throw .Settings(what: "the topic of the last will is none to publish to")
+        }
+    }
+
+    // How long to wait before another try: twice as long each time, and a quarter
+    // of it either way.
+    fn pause(after tries: Int, _ random: F64 = .random(in: 0...1)) -> Duration {
+        var delay = reconnectDelay
+        for _ in 0..<tries {
+            if delay >= maximumReconnectDelay {
+                break
+            }
+
+            delay = delay * 2
+        }
+
+        delay = delay < maximumReconnectDelay ? delay : maximumReconnectDelay
+        return delay * (750 + Int(random * 500)) / 1000
+    }
+
+    // What the server takes, as far as it says.
+    fn limits(_ welcome: MqttConnAck) -> PeerLimits {
+        var limits = PeerLimits(welcome.properties)
+        limits.receiveMaximum = limits.receiveMaximum.min(sendMaximum ?? (version.hasProperties ? 0xFFFF : 20))
+        return limits
+    }
+
+    // While the client is there its session is to survive a lost connection.
+    static let shortLifetime: Duration = .minutes(5)
+
+    // The first packet: one that forgets what the server has, or goes on with it.
+    fn connect(_ clientID: String, isClean: Bool) -> MqttConnect {
+        var connect = MqttConnect(version, clientID: clientID)
+        connect.isClean = isClean
+        connect.keepAlive = keepAlive
+        connect.userName = userName
+        connect.password = password?.utf8Bytes()
+        connect.lastWill = lastWill
+        if version.hasProperties {
+            connect.properties = properties
+            connect.properties.sessionExpiry = sessionLifetime ?? Self.shortLifetime
+            connect.properties.receiveMaximum = receiveMaximum
+            connect.properties.topicAliasMaximum = topicAliasMaximum
+            connect.properties.maximumPacketByteCount = maximumPacketByteCount
+        }
+
+        return connect
+    }
+}

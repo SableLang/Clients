@@ -1,0 +1,59 @@
+module Mqtt
+
+/// The messages of some topics, from the time it was made: go through it by `for
+/// try await`. `MqttClient.subscribe` gives it.
+///
+/// It outlives a lost connection. What was published meanwhile comes too, above
+/// level 0, as long as the server keeps the session. It ends by `close()`, when
+/// the client is closed, and with an error where the server no more allows it.
+///
+/// Messages that are not taken wait, up to `MqttSettings.maximumUnreadMessages`.
+/// Then no more are read, for no other subscription either, until some were
+/// taken; the server keeps them or, at level 0, may drop them. Only where the
+/// program waits for the server's word itself is the connection read on, and
+/// messages of level 0 that have no room are lost: `missedCount`.
+///
+/// Each message goes to one loop. A message that several subscriptions match goes
+/// to each of them, as the server says in 5.0; in 3.1.1 it may come more often.
+///
+/// ```sable
+/// fn first(_ client: MqttClient) async throws -> String? {
+///     let readings = try await client.subscribe("home/+/temperature", .AtLeastOnce)
+///     for try await reading in readings {
+///         return reading.text
+///     }
+///
+///     return none
+/// }
+/// ```
+@immutable
+public final class MqttSubscription: AsyncSequence {
+    /// The level the server gives each filter, which may be lower than asked.
+    public let qualities: MqttQuality[]
+    let mailbox: SubscriptionMailbox
+    let keeper: ClientKeeper
+
+    init(_ mailbox: SubscriptionMailbox, _ qualities: MqttQuality[], _ keeper: ClientKeeper) {
+        self.mailbox = mailbox
+        self.qualities = qualities
+        self.keeper = keeper
+    }
+
+    // Where the session outlives the program, the messages are for the next one.
+    deinit {
+        keeper.hub.remove(mailbox, unsubscribes: keeper.settings.sessionLifetime == none)
+    }
+
+    /// How many messages of level 0 were lost, as there was no room.
+    public var missedCount: Int => mailbox.missedCount
+
+    /// Ends it: the server sends no more, and what waits is let go of. Without it
+    /// that is so as the subscription is let go of, unless the session has a
+    /// `MqttSettings.sessionLifetime`: then the server keeps it, and the messages
+    /// for it, for the next to subscribe.
+    public fn close() {
+        keeper.hub.remove(mailbox, unsubscribes: true)
+    }
+
+    public fn makeAsyncIterator() -> MqttSubscriptionIterator => MqttSubscriptionIterator(self)
+}

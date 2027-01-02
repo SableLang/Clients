@@ -1,0 +1,68 @@
+module Mqtt
+
+import Sable.Time
+import Wire
+
+/// Why something could not be done, or why there is no connection.
+///
+/// None holds a password.
+///
+/// ```sable
+/// let error = MqttClientError.Refused(what: "PUBLISH", .notAuthorized, text: none)
+/// assert(error.description() == "the server refused the PUBLISH: not allowed (0x87)")
+/// ```
+public union MqttClientError: Error {
+    /// The settings are not in their form, or do not go together.
+    Settings(what: String)
+
+    /// No connection could be made.
+    CannotConnect(WireError)
+
+    /// The server did not do what the packet asks for. A CONNECT it refused is
+    /// no connection. The text is the server's own, in 5.0.
+    Refused(what: String, MqttReasonCode, text: String?)
+
+    /// What came is not in the protocol's form, or what was to be sent is not.
+    Packet(MqttPacketError)
+
+    /// Connecting took longer than the settings allow.
+    TimedOut(Duration)
+
+    /// There is no connection, and was none for longer than the settings allow.
+    /// What was to be done was not.
+    NotConnected(why: String)
+
+    /// The connection was lost, and with it whether it was done: a message of
+    /// level 2 may have arrived, and sent again could arrive twice.
+    Lost(why: String)
+
+    /// The message was of no more use before it could be sent
+    /// (`MqttProperties.messageExpiry`).
+    Expired
+
+    /// The client is subscribed to the filter already, and a server has one
+    /// subscription for each.
+    AlreadySubscribed(filter: String)
+
+    /// The server, or the version of the protocol, does not have it.
+    NotAvailable(what: String)
+
+    /// The client was closed by the program.
+    Closed
+
+    public fn description() -> String {
+        return match self {
+            case .Settings(let what)                      => what
+            case .CannotConnect(let error)                => "no connection could be made: \(error.description())"
+            case .Refused(let what, let reason, let text) => "the server refused the \(what): \(reason.description())\(text.map { ", \($0)" } ?? "")"
+            case .Packet(let error)                       => error.description()
+            case .TimedOut(let limit)                     => "there was no connection within \(limit)"
+            case .NotConnected(let why)                   => "there is no connection: \(why)"
+            case .Lost(let why)                           => "the connection was lost before the answer came, and the message may have arrived: \(why)"
+            case .Expired                                 => "the message was of no more use before it could be sent"
+            case .AlreadySubscribed(let filter)           => "there is a subscription to '\(filter)' already"
+            case .NotAvailable(let what)                  => what
+            case .Closed                                  => "the client is closed"
+        }
+    }
+}

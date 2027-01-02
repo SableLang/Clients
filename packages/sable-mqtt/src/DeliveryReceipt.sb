@@ -1,0 +1,51 @@
+module Mqtt
+
+import Sable.Concurrency
+
+// One subscriber's part in the answer to a message. Let go of without a word, it
+// has the message not answered.
+@immutable
+final class DeliveryReceipt {
+    let receipts: Receipts
+    let ticket: Int
+    let isDone: Atomic<Bool> = Atomic(false)
+
+    // Where several have the message: how many have not done with it, and whether
+    // one of them never will.
+    let others: Mutex<(Int, Bool)>?
+
+    init(_ receipts: Receipts, _ ticket: Int, others: Mutex<(Int, Bool)>? = none) {
+        self.receipts = receipts
+        self.ticket = ticket
+        self.others = others
+    }
+
+    deinit {
+        end(none)
+    }
+
+    // The reason, or none where it is abandoned.
+    fn end(_ reason: MqttReasonCode?) {
+        if isDone.exchange(true) {
+            return
+        }
+
+        var isLast = true
+        var isAbandoned = reason == none
+        if let others {
+            (isLast, isAbandoned) = others.withLock { (state: inout (Int, Bool)) in
+                state.0 -= 1
+                state.1 = state.1 || reason == none
+                return (state.0 == 0, state.1)
+            }
+        }
+
+        if isLast {
+            if isAbandoned {
+                receipts.abandon(ticket)
+            } else {
+                receipts.finish(ticket, reason!)
+            }
+        }
+    }
+}
