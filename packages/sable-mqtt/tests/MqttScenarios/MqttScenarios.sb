@@ -125,7 +125,10 @@ public async fn sessionsAndWills(_ settings: MqttSettings) throws {
     await client.close()
     let other = try await MqttClient.connect(settings)
     let wills = try await other.subscribe("wills", .AtLeastOnce)
-    try await other.publish([message("mine/1", "a", .AtLeastOnce), message("mine/2", "b", .ExactlyOnce)])
+
+    // At level 2, as the connection is lost right after: the acknowledgement of one
+    // at level 1 may be lost with it, and the message comes again.
+    try await other.publish([message("mine/1", "a", .ExactlyOnce), message("mine/2", "b", .ExactlyOnce)])
 
     // It was subscribed while it was away, and has it before it asks again.
     lasting.lastWill = message("wills", "gone", .AtLeastOnce)

@@ -13,7 +13,18 @@ import Sable.Testing
 const count: Int = 1000
 
 async fn exchange(_ b: Bencher, _ quality: MqttQuality, _ byteCount: Int, isOneByOne: Bool = false) throws {
-    let server = MqttServer()
+    var limits = MqttServerSettings()
+
+    // What one round leaves unacknowledged is there beside the next.
+    limits.maximumWaitingByteCount = 1 << 30
+    limits.onEvent = { event in
+        // The receiver would wait for what was dropped for ever.
+        if case .Dropping(let client) = event {
+            fatalError("no room for \(client.waitingCount) messages")
+        }
+    }
+
+    let server = MqttServer(limits)
     let port = try server.listen(on: MqttListener(.v4Loopback, port: 0))
     var settings = MqttSettings(host: "127.0.0.1", port: port)
     settings.version = .Mqtt5

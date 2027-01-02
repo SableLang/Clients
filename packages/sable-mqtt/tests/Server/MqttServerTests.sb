@@ -275,6 +275,26 @@ async fn lettingGoOfAServerEndsIt() throws {
     await expectThrows(IoError.self) { _ = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port)) }
 }
 
+/// One that says goodbye closes the connection itself, and may have more to say
+/// before that, as a WebSocket has.
+@test
+async fn aClientThatDisconnectsClosesTheConnection() throws {
+    try await withServer { server, port in
+        for _ in 0..<20 {
+            let (client, _) = try await RawClient.connect(port)
+            try await client.send(.Disconnect(MqttNotice()))
+            try await until { server.clients.isEmpty }
+            for _ in 0..<3 {
+                try await client.stream.write([0xC0, 0])
+                await Task.yield()
+            }
+
+            client.stream.finishWriting()
+            expect((try await client.stream.read(upTo: 10)).isEmpty)
+        }
+    }
+}
+
 // ---- Limits ------------------------------------------------------------------------
 
 /// One that reads nothing holds up no other, and has no more waiting than it may.

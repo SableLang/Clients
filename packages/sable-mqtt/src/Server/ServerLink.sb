@@ -53,8 +53,8 @@ final class ServerLink {
         }
     }
 
-    // Until it is over: why, and whether the client wished it. Nothing of it runs
-    // any more once this returns.
+    // Until it is over: why, and whether the client wished it, which then has the
+    // connection still, to close it. Nothing of it runs any more once this returns.
     async fn run() -> (String, Bool) {
         let writer = Task.spawn {
             let failure = await self.session.queue.write(to: self.stream)
@@ -79,7 +79,10 @@ final class ServerLink {
         watch?.cancel()
         reader.cancel()
         writer.cancel()
-        stream.close()
+        if !why.1 {
+            stream.close()
+        }
+
         await reader.value
         await writer.value
         await watch?.value

@@ -74,13 +74,32 @@ final class ServerCore {
                 let connect = try await self.hello(stream)
                 limit.cancel()
                 _ = self.state.withLock { $0.strangers.remove(number) }
-                await self.serve(stream, connect, address, certificate)
+                if await self.serve(stream, connect, address, certificate) {
+                    await self.linger(stream, number)
+                }
             } catch {
                 limit.cancel()
                 let why = isLate.load() ? "it did not say who it is in time" : error.description()
                 self.settings.onEvent?(.Refused(why: why))
             }
         }, onCancel: { raw.close() })
+    }
+
+    // The client said goodbye, and closes the connection: a WebSocket has more to
+    // say before that, which would find it reset. It has a moment for that.
+    async fn linger(_ stream: MqttSocket, _ number: Int) {
+        let isStopping = state.withLock { (state: inout CoreState) in
+            state.strangers.insert(number)
+            return state.isStopping
+        }
+
+        if !isStopping {
+            _ = try? await TimeLimit.run(.seconds(1), sleep) {
+                while !(try await stream.read(upTo: 65536)).isEmpty { }
+            }
+        }
+
+        stream.close()
     }
 
     async fn hello(_ stream: MqttSocket) throws -> MqttConnect {
@@ -103,18 +122,19 @@ final class ServerCore {
         }
     }
 
-    async fn serve(_ stream: MqttSocket, _ connect: MqttConnect, _ address: SocketAddress?, _ certificate: Certificate?) {
+    // Whether the client ended it, and is to close the connection.
+    async fn serve(_ stream: MqttSocket, _ connect: MqttConnect, _ address: SocketAddress?, _ certificate: Certificate?) -> Bool {
         let clientID = connect.clientID.isEmpty ? "auto-\(Hex.encode(SecureRandom.bytes(12)))" : connect.clientID
         let client = MqttServerClient { clientID: clientID, userName: connect.userName, version: connect.version, address: address, certificate: certificate }
         let refusal = await refusal(connect, client)
         if refusal.isError {
             await answer(stream, MqttConnAck(refusal), connect.version)
             settings.onEvent?(.Refused(why: "\(clientID): \(refusal.description())"))
-            return
+            return false
         }
 
         guard (try? await claim(clientID)) != none else {
-            return
+            return false
         }
 
         defer {
@@ -146,7 +166,7 @@ final class ServerCore {
 
         if !(await answer(stream, welcome, connect.version)) {
             await leave(session, none)
-            return
+            return false
         }
 
         let link = ServerLink(stream, session, self, keepAlive: keepAlive)
@@ -178,6 +198,7 @@ final class ServerCore {
         session.state.withLock { $0.link = none }
         settings.onEvent?(.Disconnected(session.description, why: why, isOrderly: isOrderly))
         await leave(session, isOrderly ? none : connect.lastWill)
+        return isOrderly
     }
 
     async fn refusal(_ connect: MqttConnect, _ client: MqttServerClient) -> MqttReasonCode {
