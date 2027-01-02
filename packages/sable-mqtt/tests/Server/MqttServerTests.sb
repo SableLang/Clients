@@ -98,20 +98,28 @@ async fn itListensByWebSocketAndTls(_ version: MqttVersion) throws {
 @test(arguments: [MqttVersion.Mqtt311, .Mqtt5])
 async fn aWebApplicationTakesItsClients(_ version: MqttVersion) throws {
     let server = MqttServer()
-    let app = WebApplication()
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.server.endpoints = [.loopback(port: 0)]
+    let app = try await builder.build()
     var options = WebSocketOptions()
     options.subprotocols = ["mqtt"]
     app.webSocket("/mqtt", options: options) { socket, context in
         await server.serve(MqttSocket(socket))
     }
 
-    let web = Sable.Web.TestServer(app)
-    let asked = options
-    let client = try await MqttClient.connect(settings(1, version), clock: MonotonicClock()) { MqttSocket(try await web.webSocket("/mqtt", options: asked)) }
-    let all = try await client.subscribe("a", .ExactlyOnce)
-    try server.publish(message("a", "x", .ExactlyOnce))
-    expect((try await take(1, all)).map { $0.text } == ["x"])
+    let running = Task.spawn { try? await app.run() }
+    try await until { !app.ports.isEmpty }
+    var settings = settings(app.ports[0], version)
+    settings.webSocketPath = "/mqtt"
+    try await allLevels(settings)
+
+    // One that is there as the server stops is ended too, and the application has
+    // nothing left to wait for.
+    let client = try await MqttClient.connect(settings)
     await server.stop()
+    app.requestStop()
+    try await withTimeout(.seconds(30)) { _ = await running.value }
     await client.close()
 }
 
