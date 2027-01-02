@@ -15,5 +15,8 @@ module Mqtt
 // answered, and in `SubscriptionHub`; `ClientLink` is one connection, and
 // `ClientKeeper` makes the next.
 //
-// Planned: benchmarks (#52), and a server in the module `Mqtt.Server` (#102).
+// The module `Mqtt.Server` is a server over the same parts (#102), for a program
+// that has no other beside it.
+//
+// Planned: benchmarks (#52).
 // Of 5.0 there is no authentication beyond user names and certificates.

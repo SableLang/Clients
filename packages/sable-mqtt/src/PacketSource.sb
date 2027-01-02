@@ -22,7 +22,7 @@ package final class PacketSource<R: AsyncReader> {
     }
 
     // What was read from the connection, and is no packet yet.
-    var rest: U8[] => reader.buffered
+    package var rest: U8[] => reader.buffered
 
     // None where the other side closed the connection between two.
     package async fn next() throws(PacketSourceError) -> MqttPacket? {

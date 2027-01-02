@@ -1,0 +1,25 @@
+module Mqtt.Server
+
+/// What happens at a server, for a log: `MqttServerSettings.onEvent`.
+///
+/// ```sable
+/// var settings = MqttServerSettings()
+/// settings.onEvent = { event in
+///     if case .Dropping(let client) = event {
+///         print("\(client.clientID) is too slow")
+///     }
+/// }
+/// ```
+public union MqttServerEvent: Sendable {
+    Connected(MqttServerClient)
+
+    /// Why, and whether it was the client's own wish.
+    Disconnected(MqttServerClient, why: String, isOrderly: Bool)
+
+    /// A connection that did not become a client's.
+    Refused(why: String)
+
+    /// There is no room for a message to the client: told for the first of each
+    /// connection.
+    Dropping(MqttServerClient)
+}

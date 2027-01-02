@@ -1,0 +1,14 @@
+module Mqtt.Server
+
+// An MQTT server within a program, for 3.1.1 and 5.0 on the same port, over TCP,
+// TLS and WebSocket: for a program whose parts talk to each other and to a
+// browser, or for devices that report to it. MQTTnet's server is the .NET
+// counterpart.
+//
+// It is written over what the client has: `SendQueue` is what waits for a client,
+// and `Receipts` what it is owed an answer to. `Router` has the sessions, the
+// subscriptions and the kept messages under one lock, so that a message and a
+// subscription come in one order for everybody. `ServerLink` is one connection.
+//
+// All of it is in memory: kept messages and sessions are gone with the program.
+// It does not pass messages on to other servers.

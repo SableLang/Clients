@@ -19,7 +19,7 @@ public struct MqttPacketError: Error {
     public let reason: MqttReasonCode
     public let what: String
 
-    init(_ reason: MqttReasonCode, _ what: String) {
+    package init(_ reason: MqttReasonCode, _ what: String) {
         self.reason = reason
         self.what = what
     }

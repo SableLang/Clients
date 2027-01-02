@@ -7,6 +7,12 @@ package union PacketSourceError: Error {
     Wire(WireError)
     Packet(MqttPacketError)
 
+    // What was wrong with what came, if it was that.
+    package var packet: MqttPacketError? => match self {
+        case .Packet(let error) => error
+        case .Wire(_)           => none
+    }
+
     package fn description() -> String => match self {
         case .Wire(let error)   => error.description()
         case .Packet(let error) => "it sent \(error.description())"

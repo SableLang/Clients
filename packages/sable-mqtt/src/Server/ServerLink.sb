@@ -1,0 +1,208 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Concurrency
+import Sable.Time
+import Wire
+
+// One connection of a client, which said who it is.
+@immutable
+final class ServerLink {
+    let stream: MqttSocket
+    let session: ServerSession
+    let server: ServerCore
+    let keepAlive: Duration?
+
+    // Whether nothing is read, as the program is asked about a message.
+    let isAsking: Atomic<Bool> = Atomic(false)
+
+    // What it is over by, and by whose wish.
+    let over: Oneshot<(String, Bool)> = Oneshot()
+
+    // Whether the client sent what it may not, and the rest of it is passed over.
+    let isWrong: Atomic<Bool> = Atomic(false)
+
+    // Sent as nothing more is written.
+    let isWritten: Oneshot<Bool> = Oneshot()
+
+    // Why it is being ended from here.
+    let ending: Mutex<String?> = Mutex(none)
+
+    init(_ stream: MqttSocket, _ session: ServerSession, _ server: ServerCore, keepAlive: Duration?) {
+        self.stream = stream
+        self.session = session
+        self.server = server
+        self.keepAlive = keepAlive
+    }
+
+    var version: MqttVersion => session.client.version
+
+    // Ends it, telling the client why where there is a way to.
+    fn end(_ reason: MqttReasonCode, why: String) {
+        if !version.hasProperties {
+            over.send((why, false))
+            return
+        }
+
+        ending.withLock { $0 = $0 ?? why }
+        session.queue.end(with: .Disconnect(MqttNotice(reason)), flushes: false)
+        _ = Task.detached {
+            // One that reads nothing does not get that either.
+            try? await self.server.sleep(.seconds(1))
+            self.over.send((why, false))
+        }
+    }
+
+    // Until it is over: why, and whether the client wished it. Nothing of it runs
+    // any more once this returns.
+    async fn run() -> (String, Bool) {
+        let writer = Task.spawn {
+            let failure = await self.session.queue.write(to: self.stream)
+            self.isWritten.send(true)
+            if let failure {
+                self.over.send((self.ending.withLock { $0 } ?? failure, false))
+            } else if !self.isWrong.load(), let why = self.ending.withLock({ $0 }) {
+                self.over.send((why, false))
+            }
+        }
+
+        let reader = Task.spawn {
+            let (why, isOrderly) = await self.read()
+            self.over.send((self.ending.withLock { $0 } ?? why, isOrderly))
+        }
+
+        let watch = keepAlive.map { keepAlive in
+            Task.spawn { await self.watch(keepAlive) }
+        }
+
+        let why = await over.receive() ?? ("the server stops", false)
+        watch?.cancel()
+        reader.cancel()
+        writer.cancel()
+        stream.close()
+        await reader.value
+        await writer.value
+        await watch?.value
+        return why
+    }
+
+    // A client is gone where nothing came for one and a half times as long as it
+    // said it would.
+    async fn watch(_ keepAlive: Duration) {
+        while true {
+            let before = stream.readCount
+            if (try? await server.sleep(keepAlive * 3 / 2)) == none {
+                return
+            }
+
+            if stream.readCount == before && !isAsking.load() {
+                end(.keepAliveTimeout, why: "it was silent for too long")
+                return
+            }
+        }
+    }
+
+    async fn read() -> (String, Bool) {
+        let settings = server.settings
+        let source = PacketSource(WireReader(stream, maximumByteCount: settings.maximumPacketByteCount), MqttDecoder(version, maximumByteCount: settings.maximumPacketByteCount))
+        var topics = KnownTopics(maximum: version.hasProperties ? settings.topicAliasMaximum : 0)
+        do {
+            while true {
+                // One that reads no answers gets no more of them.
+                await session.queue.settle()
+                guard let packet = try await source.next() else {
+                    return ("it closed the connection", false)
+                }
+
+                match packet {
+                    case .Publish(let given) => {
+                        var publish = given
+                        try topics.restore(&publish.message)
+                        await take(publish)
+                    }
+                    case .PubAck(_), .PubRec(_), .PubComp(_) => session.queue.answered(packet)
+                    case .PubRel(let ack)                    => session.receipts.release(ack.packetID)
+                    case .Subscribe(let subscribe)           => await take(subscribe)
+                    case .Unsubscribe(let unsubscribe)       => server.router.unsubscribe(session, unsubscribe)
+                    case .PingReq                            => session.queue.send(.PingResp)
+                    case .Disconnect(let notice) => {
+                        if let lifetime = notice.properties.sessionExpiry {
+                            if session.lifetime == .zero && lifetime != .zero {
+                                throw MqttPacketError(.protocolError, "a session kept after all")
+                            }
+
+                            session.setLifetime(lifetime, settings)
+                        }
+
+                        let isOrderly = notice.reason != .disconnectWithLastWill
+                        return (isOrderly ? "it disconnected" : "it disconnected, with its last will", isOrderly)
+                    }
+                    default => throw MqttPacketError(.protocolError, "a packet only a server sends")
+                }
+            }
+        } catch {
+            let wrong = (error as? MqttPacketError) ?? (error as? PacketSourceError)?.packet
+            if let wrong {
+                isWrong.store(true)
+                end(wrong.reason, why: "it sent \(wrong.description())")
+
+                // Closing it with something unread would take from the client what
+                // it was just told.
+                _ = await isWritten.receive()
+                while let more = try? await stream.read(upTo: 65536), !more.isEmpty { }
+            }
+
+            return ((error as any Error).description(), false)
+        }
+    }
+
+    async fn take(_ publish: MqttPublish) {
+        var ticket: Int? = none
+        if publish.message.quality != .AtMostOnce {
+            ticket = session.receipts.begin(publish)
+            if ticket == none {
+                return
+            }
+        }
+
+        isAsking.store(true)
+        let reason = await server.publish(publish.message, from: session)
+        isAsking.store(false)
+        if let ticket {
+            // 3.1.1 has no way to refuse one.
+            session.receipts.finish(ticket, version.hasProperties ? reason : .success)
+        }
+    }
+
+    async fn take(_ subscribe: MqttSubscribe) {
+        var reasons: MqttReasonCode[] = []
+        isAsking.store(true)
+        for request in subscribe.requests {
+            reasons.append(await reason(for: request))
+        }
+
+        isAsking.store(false)
+        server.router.subscribe(session, subscribe, reasons)
+    }
+
+    async fn reason(for request: MqttSubscriptionRequest) -> MqttReasonCode {
+        let asked = MqttReasonCode(U8(request.quality.level))
+        if server.router.isTooDeep(request.filter) {
+            return .topicFilterInvalid
+        }
+
+        guard let onSubscribe = server.settings.onSubscribe else {
+            return asked
+        }
+
+        do {
+            guard let given = try await onSubscribe(request, session.description) else {
+                return asked
+            }
+
+            return given.isError ? given : given.value < asked.value ? given : asked
+        } catch {
+            return .notAuthorized
+        }
+    }
+}

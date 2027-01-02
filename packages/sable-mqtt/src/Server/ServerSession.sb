@@ -1,0 +1,48 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Time
+
+// What a server has of a client, while it is connected and after.
+@immutable
+final class ServerSession {
+    let client: MqttServerClient
+    let queue: SendQueue
+    let receipts: Receipts
+    let isConnected: Atomic<Bool> = Atomic(false)
+    let droppedCount: Atomic<Int> = Atomic(0)
+    let hasToldOfDropping: Atomic<Bool> = Atomic(false)
+
+    // The message being routed that it was last found for, and its place among
+    // those it goes to. Under the router's lock.
+    let routed: Atomic<Int> = Atomic(0)
+    let place: Atomic<Int> = Atomic(0)
+    let state: Mutex<SessionState> = Mutex(SessionState())
+
+    init(_ client: MqttServerClient, _ settings: MqttServerSettings, _ now: @escaping @Sendable () -> Duration) {
+        self.client = client
+        queue = SendQueue(client.version, maximumCount: settings.maximumWaitingMessages, maximumByteCount: settings.maximumWaitingByteCount, now: now)
+        receipts = Receipts(queue)
+    }
+
+    var lifetime: Duration => state.withLock { $0.lifetime }
+
+    // As long as the client asks, and the server allows.
+    fn setLifetime(_ asked: Duration, _ settings: MqttServerSettings) {
+        let given = asked < settings.maximumSessionLifetime ? asked : settings.maximumSessionLifetime
+        state.withLock { $0.lifetime = given }
+    }
+
+    // As it is now.
+    var description: MqttServerClient {
+        get {
+            var client = self.client
+            client.isConnected = isConnected.load()
+            client.waitingCount = queue.count
+            client.droppedCount = droppedCount.load()
+            return client
+        }
+    }
+}

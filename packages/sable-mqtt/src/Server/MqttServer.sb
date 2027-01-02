@@ -1,0 +1,210 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Concurrency
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Time
+
+/// An MQTT server within the program, for clients of 3.1.1 and 5.0.
+///
+/// A message goes to each client that subscribed to it, in the order messages
+/// came; of those that share a subscription, to one that is connected. Nobody
+/// waits for a slow client: messages for it wait, up to
+/// `MqttServerSettings.maximumWaitingMessages`, and then some are dropped.
+///
+/// It listens where `listen` says, and can `serve` a connection made elsewhere,
+/// such as a WebSocket of the program's web server. It stops by `stop()`, or as it
+/// is let go of.
+///
+/// ```sable
+/// import Mqtt
+/// import Sable.Net
+///
+/// fn run() async throws {
+///     let server = MqttServer()
+///     try server.listen(on: MqttListener(.v4Loopback, port: 1883))
+///     var browsers = MqttListener(.v4Loopback, port: 8083)
+///     browsers.webSocketPath = "/mqtt"
+///     try server.listen(on: browsers)
+///     try server.publish(MqttMessage("hello", "from the server"))
+///     // …
+///     await server.stop()
+/// }
+/// ```
+@immutable
+public final class MqttServer {
+    let core: ServerCore
+    let listeners: Mutex<(TcpListener[], Bool)> = Mutex(([], false))
+
+    public convenience init(_ settings: MqttServerSettings = MqttServerSettings()) {
+        self.init(settings, clock: MonotonicClock())
+    }
+
+    /// One that waits by the clock, for a test.
+    public init<C: Clock>(_ settings: MqttServerSettings = MqttServerSettings(), clock: C) {
+        let start = clock.now()
+        core = ServerCore(settings, { clock.now() - start }, { duration in try await clock.sleep(for: duration) })
+    }
+
+    deinit {
+        closeListeners()
+        core.abort()
+        core.router.stop()
+    }
+
+    // ---- Connections ---------------------------------------------------------
+
+    /// Listens there from now on, and gives the port.
+    @discardable
+    public fn listen(on listener: MqttListener) throws(IoError) -> Int {
+        let socket = try TcpListener.bind(listener.address)
+        let isOver = listeners.withLock { (all: inout (TcpListener[], Bool)) in
+            all.0.append(socket)
+            return all.1
+        }
+
+        if isOver {
+            socket.close()
+            throw .Disconnected
+        }
+
+        let core = self.core
+        _ = Task.detached {
+            while let connection = try? await socket.accept() {
+                _ = Task.detached { await Self.serve(core, connection, listener) }
+            }
+        }
+
+        return socket.port
+    }
+
+    fn closeListeners() {
+        let all = listeners.withLock { (all: inout (TcpListener[], Bool)) in
+            let sockets = all.0
+            all = ([], true)
+            return sockets
+        }
+
+        for socket in all {
+            socket.close()
+        }
+    }
+
+    static async fn serve(_ core: ServerCore, _ connection: TcpStream, _ listener: MqttListener) {
+        let raw = MqttSocket(connection) { connection.close() }
+        await core.serve(raw, connection.peerAddress) {
+            var stream = raw
+            var certificate: Certificate? = none
+            if let options = listener.tls {
+                let tls = try await TlsStream.accept(raw, options: options)
+                certificate = tls.peerCertificates.first
+                stream = MqttSocket(tls) { raw.close() }
+            }
+
+            if let path = listener.webSocketPath {
+                stream = try await Self.webSocket(stream, path, listener.allowedOrigins, core.settings) { raw.close() }
+            }
+
+            return (stream, certificate)
+        }
+    }
+
+    static async fn webSocket(_ stream: MqttSocket, _ path: String, _ origins: String[], _ settings: MqttServerSettings, close: @escaping @Sendable () -> ()) throws -> MqttSocket {
+        let reader = Http1Reader(stream)
+        guard let head = try await reader.readRequestHead() else {
+            throw IoError.UnexpectedEof
+        }
+
+        var options = WebSocketOptions()
+        options.allowedOrigins = origins
+        var status: HttpStatus? = none
+        if head.target.split("?", maxSplits: 1)[0].toString() != path {
+            status = .notFound
+        } else if let refusal = WebSocket.refusal(head.method, head.headers) {
+            status = refusal.status
+        } else if !options.allows(origin: head.headers["Origin"]) {
+            status = .forbidden
+        }
+
+        if let status {
+            try await stream.write(try Http1.responseHead(Http1ResponseHead(status, headers: HttpHeaders([HttpField("Content-Length", "0"), HttpField("Connection", "close")]))))
+            throw HttpError.MalformedRequest("no WebSocket there, or not for it: \(status)")
+        }
+
+        let socket = try await WebSocket.accept(head, reader: reader, writer: stream, subprotocols: ["mqtt"], maxMessageSize: settings.maximumPacketByteCount, ending: close)
+        return MqttSocket(WebSocketStream(socket), close: close)
+    }
+
+    /// Serves a client over the connection until either side ends it, or the task
+    /// is cancelled. A web application of the program's takes browsers so:
+    ///
+    /// ```sable
+    /// import Mqtt
+    /// import Sable.Net.Http
+    /// import Sable.Web
+    ///
+    /// fn routes(_ app: WebApplication, _ server: MqttServer) {
+    ///     var options = WebSocketOptions()
+    ///     options.subprotocols = ["mqtt"]
+    ///     app.webSocket("/mqtt", options: options) { socket, context in
+    ///         await server.serve(MqttSocket(socket))
+    ///     }
+    /// }
+    /// ```
+    public async fn serve(_ socket: MqttSocket, from address: SocketAddress? = none) {
+        await core.serve(socket, address) { (socket, none) }
+    }
+
+    // ---- From the program ----------------------------------------------------
+
+    /// Publishes the message to those who subscribed, without asking
+    /// `MqttServerSettings.onPublish`. It throws for a topic that is none, and
+    /// where a kept one has no room.
+    @discardable
+    public fn publish(_ message: MqttMessage) throws(MqttClientError) -> MqttReasonCode {
+        if !MqttTopic.isValid(message.topic) || core.router.isTooDeep(message.topic) {
+            throw .Settings(what: "'\(message.topic)' is no topic to publish to, or has too many levels")
+        }
+
+        let reason = core.router.route(message, from: none)
+        if reason.isError {
+            throw .Refused(what: "message", reason, text: "there is no room to keep it")
+        }
+
+        return reason
+    }
+
+    /// The kept messages whose topics match the filter, in no order.
+    public fn retainedMessages(_ filter: String = "#") -> MqttMessage[] => core.router.retained(filter)
+
+    /// Forgets the kept messages whose topics match the filter: how many. Nobody
+    /// is told.
+    @discardable
+    public fn removeRetainedMessages(_ filter: String) -> Int => core.router.removeRetained(filter)
+
+    /// The clients that are connected, and those whose session is kept.
+    public var clients: MqttServerClient[] => core.router.clients
+
+    /// Ends the client's connection: whether it had one. It may connect again,
+    /// unless `MqttServerSettings.onConnect` has something against it.
+    @discardable
+    public fn disconnect(_ clientID: String, _ reason: MqttReasonCode = .administrativeAction) -> Bool {
+        guard let link = core.router.link(of: clientID) else {
+            return false
+        }
+
+        link.end(reason, why: "the program ended it")
+        return true
+    }
+
+    /// Listens no more, tells each client, and returns once all connections are
+    /// closed. No last will is published. It does not start again.
+    public async fn stop() {
+        closeListeners()
+        await core.stop()
+    }
+}

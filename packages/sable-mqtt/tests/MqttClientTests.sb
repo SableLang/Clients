@@ -242,6 +242,7 @@ async fn whatIsPublishedWithoutAConnectionWaits() throws {
     let waiting = Task.spawn { await expectThrows(MqttClientError.self) { try await client.publish([message("a", "1", .AtMostOnce), given, message("a", "3", .AtLeastOnce)]) } }
     while client.waitingCount < 3 {
         await Task.yield()
+        try Task.checkCancellation()
     }
 
     // There is no room for a fourth.
@@ -271,6 +272,7 @@ async fn itMayWaitForSoLongOnly() throws {
         let client = try await connect(settings, clock, [ScriptedPeer([sent(hello(settings, isClean: true)), answers(welcome())])])
         while client.isConnected {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         let error = await expectThrows(MqttClientError.self) { _ = try await client.publish(message("a", "", .AtLeastOnce)) }
@@ -336,11 +338,13 @@ async fn aStoreHasItSurviveTheProgram() throws {
         let one = Task.spawn { _ = try? await client.publish(message("a", "1", .ExactlyOnce)) }
         while first.writtenByteCount < bytes([hello(settings, isClean: false), publish("a", "1", .ExactlyOnce, 1), .PubRel(MqttAck(1))]).count {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         let two = Task.spawn { _ = try? await client.publish(message("a", "2", .ExactlyOnce)) }
         while client.waitingCount < 2 {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         await client.close()
@@ -360,6 +364,7 @@ async fn aStoreHasItSurviveTheProgram() throws {
         let client = try await connect(settings, clock, [second])
         while client.waitingCount > 0 {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         try await client.publish(message("a", "3", .AtLeastOnce))
@@ -418,6 +423,7 @@ async fn theProgramAcknowledges() throws {
         held = []
         while peer.writtenByteCount < whole {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         await client.close()
@@ -445,6 +451,7 @@ async fn aSlowSubscriberHoldsUpReading() throws {
     let start = bytes([welcome(), .SubAck(MqttSubAck(1, [.success]))]).count
     while peer.readByteCount < start + 3 * one {
         await Task.yield()
+        try Task.checkCancellation()
     }
 
     for _ in 0..<200 {
@@ -525,6 +532,7 @@ async fn aServerThatDoesWrongIsLeft(_ packet: MqttPacket, _ reason: MqttReasonCo
 
         while peer.writtenByteCount < bytes([hello(settings, isClean: false), .Disconnect(MqttNotice(reason))]).count {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         await client.close()
@@ -554,6 +562,7 @@ async fn aSilentServerIsAskedForASignOfLife() throws {
         await clock.advance(by: .seconds(30))
         while peer.writtenByteCount < start + 2 * i {
             await Task.yield()
+            try Task.checkCancellation()
         }
 
         try await clock.waitForSleepers()
@@ -563,6 +572,7 @@ async fn aSilentServerIsAskedForASignOfLife() throws {
 
     while changes.withLock({ $0 }) < 2 {
         await Task.yield()
+        try Task.checkCancellation()
     }
 
     expect(!client.isConnected)

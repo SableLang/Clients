@@ -1,0 +1,78 @@
+module ExchangeBench
+
+import Mqtt
+import Mqtt.Server
+import Sable.Concurrency
+import Sable.Net
+import Sable.Testing
+
+// Messages from one client to another by way of the server, all in this process
+// and over loopback: what a publish and its delivery cost, for both ends and the
+// server together.
+
+const count: Int = 1000
+
+async fn exchange(_ b: Bencher, _ quality: MqttQuality, _ byteCount: Int, isOneByOne: Bool = false) throws {
+    let server = MqttServer()
+    let port = try server.listen(on: MqttListener(.v4Loopback, port: 0))
+    var settings = MqttSettings(host: "127.0.0.1", port: port)
+    settings.version = .Mqtt5
+    settings.sendMaximum = 1000
+    var message = MqttMessage("bench/a", U8[](repeating: 0x78, count: byteCount))
+    message.quality = quality
+    let messages = MqttMessage[](repeating: message, count: count)
+    b.itemsPerIteration = count
+    b.bytesPerIteration = count * byteCount
+    let sender = try await MqttClient.connect(settings)
+    let receiver = try await MqttClient.connect(settings)
+    let all = try await receiver.subscribe("bench/#", quality)
+    try await b.iterateAsync { () async throws in
+        let sending = Task.spawn {
+            if isOneByOne {
+                for one in messages {
+                    try! await sender.publish(one)
+                }
+            } else {
+                _ = try! await sender.publish(messages)
+            }
+        }
+
+        var left = count
+        for try await delivery in all {
+            _ = delivery.message
+            left -= 1
+            if left == 0 {
+                delivery.acknowledge()
+                break
+            }
+        }
+
+        await sending.value
+    }
+
+    await sender.close()
+    await receiver.close()
+    await server.stop()
+}
+
+@bench
+async fn level0Small(_ b: Bencher) throws { try await exchange(b, .AtMostOnce, 16) }
+
+@bench
+async fn level1Small(_ b: Bencher) throws { try await exchange(b, .AtLeastOnce, 16) }
+
+@bench
+async fn level2Small(_ b: Bencher) throws { try await exchange(b, .ExactlyOnce, 16) }
+
+@bench
+async fn level0Large(_ b: Bencher) throws { try await exchange(b, .AtMostOnce, 10_000) }
+
+@bench
+async fn level1Large(_ b: Bencher) throws { try await exchange(b, .AtLeastOnce, 10_000) }
+
+@bench
+async fn level2Large(_ b: Bencher) throws { try await exchange(b, .ExactlyOnce, 10_000) }
+
+/// Each published once the one before it is acknowledged.
+@bench
+async fn level1OneByOne(_ b: Bencher) throws { try await exchange(b, .AtLeastOnce, 16, isOneByOne: true) }

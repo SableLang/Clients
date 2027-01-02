@@ -1,0 +1,165 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Text
+
+// All subscriptions, by the levels of their filters: what a message goes to is
+// found without looking at the others. Under the router's lock.
+final class FilterTree {
+    let root: FilterNode = FilterNode()
+
+    init() { }
+
+    // In place of the one the session has to the filter: whether it had none.
+    fn add(_ subscription: ServerSubscription) -> Bool {
+        let isNew = !remove(subscription.session, subscription.request.filter)
+        let (group, filter) = Self.parts(subscription.request.filter)
+        let (levels, isBelow) = Self.levels(filter)
+        var node = root
+        for level in levels {
+            if level == "+" {
+                let next = node.any ?? FilterNode()
+                node.any = next
+                node = next
+            } else {
+                let next = node.children[level] ?? FilterNode()
+                node.children[level] = next
+                node = next
+            }
+        }
+
+        if let group {
+            if isBelow {
+                node.sharedBelow[group, default: SharedGroup()].members.append(subscription)
+            } else {
+                node.sharedHere[group, default: SharedGroup()].members.append(subscription)
+            }
+        } else if isBelow {
+            node.below.append(subscription)
+        } else {
+            node.here.append(subscription)
+        }
+
+        return isNew
+    }
+
+    // Whether there was one.
+    @discardable
+    fn remove(_ session: ServerSession, _ given: String) -> Bool {
+        let (group, filter) = Self.parts(given)
+        let (levels, isBelow) = Self.levels(filter)
+        var path = [root]
+        for level in levels {
+            guard let next = level == "+" ? path.last!.any : path.last!.children[level] else {
+                return false
+            }
+
+            path.append(next)
+        }
+
+        let node = path.last!
+        var wasThere = false
+        if let group {
+            var members = isBelow ? node.sharedBelow[group] : node.sharedHere[group]
+            if let i = members?.members.firstIndex(where: { $0.session === session }) {
+                members!.members.remove(at: i)
+                wasThere = true
+                let left = members!.members.isEmpty ? none : members
+                if isBelow {
+                    node.sharedBelow[group] = left
+                } else {
+                    node.sharedHere[group] = left
+                }
+            }
+        } else if isBelow {
+            if let i = node.below.firstIndex(where: { $0.session === session }) {
+                node.below.remove(at: i)
+                wasThere = true
+            }
+        } else if let i = node.here.firstIndex(where: { $0.session === session }) {
+            node.here.remove(at: i)
+            wasThere = true
+        }
+
+        // What is for nobody any more goes.
+        var i = levels.count
+        while i > 0 && path[i].isEmpty {
+            i -= 1
+            if levels[i] == "+" {
+                path[i].any = none
+            } else {
+                path[i].children[levels[i]] = none
+            }
+        }
+
+        return wasThere
+    }
+
+    // Each subscription the topic matches; of those shared, one of each group.
+    fn match(_ topic: String, _ found: inout ServerSubscription[]) {
+        let levels = topic.split("/").map { $0.toString() }
+
+        // One that begins by a '$' is matched by no wildcard in its place.
+        let isHidden = topic.hasPrefix("$")
+        var nodes = [root]
+        for i in 0..<levels.count {
+            var next: FilterNode[] = []
+            for node in nodes {
+                let takesAny = i > 0 || !isHidden
+                if takesAny {
+                    Self.take(node.below, &node.sharedBelow, &found)
+                }
+
+                if let child = node.children[levels[i]] {
+                    next.append(child)
+                }
+
+                if takesAny, let any = node.any {
+                    next.append(any)
+                }
+            }
+
+            if next.isEmpty {
+                return
+            }
+
+            nodes = next
+        }
+
+        for node in nodes {
+            Self.take(node.here, &node.sharedHere, &found)
+
+            // '#' is for the level above it too.
+            Self.take(node.below, &node.sharedBelow, &found)
+        }
+    }
+
+    static fn take(_ own: ServerSubscription[], _ groups: inout [String: SharedGroup], _ found: inout ServerSubscription[]) {
+        found.append(contentsOf: own)
+        if !groups.isEmpty {
+            for name in groups.keys.toArray() {
+                found.append(groups[name]!.next())
+            }
+        }
+    }
+
+    // The group of a shared one, and its filter. Each filter shared is a group of
+    // its own, which its place in the tree has it be.
+    static fn parts(_ filter: String) -> (String?, String) {
+        guard let (group, rest) = MqttTopic.shared(filter) else {
+            return (none, filter)
+        }
+
+        return (group, rest)
+    }
+
+    static fn levels(_ filter: String) -> (String[], Bool) {
+        var levels = filter.split("/").map { $0.toString() }
+        let isBelow = levels.last == "#"
+        if isBelow {
+            levels.removeLast()
+        }
+
+        return (levels, isBelow)
+    }
+}

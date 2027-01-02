@@ -2,6 +2,7 @@ module Mqtt
 
 import Sable.Concurrency
 import Sable.IO
+import Sable.Net.Http
 import Wire
 
 /// What a connection is over: a socket, a WebSocket, or any stream in a test.
@@ -19,6 +20,7 @@ public final class MqttSocket: AsyncReader, AsyncWriter {
     let stream: any AsyncReader & AsyncWriter & Sendable
     let end: @Sendable () -> ()
     let reads: Atomic<Int> = Atomic(0)
+    let writes: Atomic<Int> = Atomic(0)
 
     // What was read from it, and is to be read again.
     let rest: Mutex<U8[]> = Mutex([])
@@ -29,6 +31,12 @@ public final class MqttSocket: AsyncReader, AsyncWriter {
     public init(_ stream: any AsyncReader & AsyncWriter & Sendable, close: @escaping @Sendable () -> ()) {
         self.stream = stream
         end = close
+    }
+
+    /// Over a WebSocket of the subprotocol `mqtt`: one that a web server of the
+    /// program's took, for `MqttServer.serve`.
+    public convenience init(_ socket: WebSocket) {
+        self.init(WebSocketStream(socket)) { socket.abort() }
     }
 
     // A real one.
@@ -44,8 +52,11 @@ public final class MqttSocket: AsyncReader, AsyncWriter {
     // How many reads gave something: how it is seen that the other side sends.
     package var readCount: Int => reads.load()
 
+    // How many writes went through.
+    package var writeCount: Int => writes.load()
+
     // Read before all that is still to come.
-    fn unread(_ bytes: U8[]) {
+    package fn unread(_ bytes: U8[]) {
         rest.withLock { $0 = bytes }
         hasRest.store(!bytes.isEmpty)
     }
@@ -86,6 +97,7 @@ public final class MqttSocket: AsyncReader, AsyncWriter {
 
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         try await stream.write(bytes)
+        writes.add(1)
     }
 
     public fn close() {

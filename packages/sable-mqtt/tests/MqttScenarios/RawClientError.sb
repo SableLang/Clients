@@ -1,0 +1,5 @@
+module MqttScenarios
+
+public enum RawClientError: Error {
+    NoAnswer
+}

@@ -1,0 +1,24 @@
+module Mqtt.Server
+
+// One level of the topic filters there are, with those that end here. All under
+// the router's lock.
+final class FilterNode {
+    // A tree: none of them has one above it.
+    // sable:allow reference_cycle
+    var children: [String: FilterNode] = [:]
+
+    // The child '+', which is for any level.
+    var any: FilterNode? = none
+
+    // Those that end here, and those that end by a '#' below here.
+    var here: ServerSubscription[] = []
+    var below: ServerSubscription[] = []
+
+    // The same of shared ones, by their groups.
+    var sharedHere: [String: SharedGroup] = [:]
+    var sharedBelow: [String: SharedGroup] = [:]
+
+    init() { }
+
+    var isEmpty: Bool => children.isEmpty && any == none && here.isEmpty && below.isEmpty && sharedHere.isEmpty && sharedBelow.isEmpty
+}

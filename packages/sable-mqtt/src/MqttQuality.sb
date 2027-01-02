@@ -29,7 +29,7 @@ public enum MqttQuality: Sendable {
     /// The lower of the two.
     public fn limited(to most: MqttQuality) -> MqttQuality => level <= most.level ? self : most
 
-    static fn of(level: Int) -> MqttQuality? => match level {
+    package static fn of(level: Int) -> MqttQuality? => match level {
         case 0  => .AtMostOnce
         case 1  => .AtLeastOnce
         case 2  => .ExactlyOnce

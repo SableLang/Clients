@@ -1,0 +1,94 @@
+module ForeignClientTests
+
+import ClientTesting
+import Mqtt
+import Mqtt.Server
+import MqttScenarios
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+
+// The server with clients that are not ours.
+
+const mosquitto: String = "eclipse-mosquitto:2.1.4-alpine"
+
+// Node-RED comes with MQTT.js, which is what a browser has.
+const mqttJs: String = "nodered/node-red:4.1.2-minimal"
+
+/// A server the containers reach, on a port for MQTT and one for WebSocket. On
+/// Linux they are on its own network; elsewhere Docker passes them on to loopback.
+async fn withServer(_ body: async (MqttServer, Int, Int) throws -> ()) throws {
+    let server = MqttServer()
+    let port = try server.listen(on: MqttListener(.v4Loopback, port: 0))
+    var browsers = MqttListener(.v4Loopback, port: 0)
+    browsers.webSocketPath = "/mqtt"
+    let webSocketPort = try server.listen(on: browsers)
+    do {
+        try await body(server, port, webSocketPort)
+    } catch {
+        await server.stop()
+        throw error
+    }
+
+    await server.stop()
+}
+
+@test(arguments: [("311", 0), ("311", 1), ("311", 2), ("5", 0), ("5", 1), ("5", 2)])
+async fn mosquittosClients(_ version: String, _ level: Int) throws {
+    try await withServer { server, port, _ in
+        fn arguments(_ program: String, _ own: String...) -> String[] {
+            var all = [program, "-h", TestTool.host, "-p", "\(port)", "-V", version, "-q", "\(level)"]
+            all.append(contentsOf: own.toArray())
+            return all
+        }
+
+        // Theirs publishes, ours has it.
+        let client = try await MqttClient.connect(settings(port, version == "5" ? .Mqtt5 : .Mqtt311))
+        let all = try await client.subscribe("from/#", .ExactlyOnce)
+        _ = try await TestTool.run(mosquitto, arguments("mosquitto_pub", "-t", "from/them", "-m", "дом", "-r"))
+        let found = (try await take(1, all))[0]
+        expect(found.text == "дом" && found.quality.level == level && !found.isRetained)
+        expect(server.retainedMessages().map { $0.topic } == ["from/them"])
+        await client.close()
+
+        // Theirs subscribes: to one kept, and then to what comes.
+        let sending = Task.spawn {
+            while !Task.isCanceled && (try? server.publish(message("from/us", "live", .ExactlyOnce))) != .success {
+                _ = try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        defer {
+            sending.cancel()
+        }
+
+        let output = try await TestTool.run(mosquitto, arguments("mosquitto_sub", "-t", "from/#", "-C", "2", "-W", "30", "-F", "%t %q %r %p"))
+        expect(output.split("\n").map { $0.toString() }.filter { !$0.isEmpty } == ["from/them \(level) 1 дом", "from/us \(level) 0 live"])
+    }
+}
+
+@test(arguments: [4, 5])
+async fn mqttJsByWebSocket(_ version: Int) throws {
+    try await withServer { server, _, port in
+        try server.publish(message("plant/a", "kept", .AtLeastOnce, isRetained: true))
+        let script = """
+            const mqtt = require('/usr/src/node-red/node_modules/mqtt');
+            const client = mqtt.connect('ws://\(TestTool.host):\(port)/mqtt', { protocolVersion: \(version), reconnectPeriod: 0 });
+            const fail = e => { console.error(String(e)); process.exit(1); };
+            setTimeout(() => fail('too late'), 30000);
+            client.on('error', fail);
+            client.on('connect', () => client.subscribe('plant/#', { qos: 2 }, e => {
+                if (e) fail(e);
+                for (const qos of [0, 1, 2]) client.publish('plant/b', 'level ' + qos, { qos });
+            }));
+            let count = 0;
+            client.on('message', (topic, payload, packet) => {
+                console.log(topic, packet.qos, packet.retain, payload.toString());
+                if (++count == 4) client.end(false, () => process.exit(0));
+            });
+            """
+        let output = try await TestTool.run(mqttJs, ["node", "-e", script])
+        let lines = output.split("\n").map { $0.toString() }.filter { !$0.isEmpty }
+        expect(lines == ["plant/a 1 true kept", "plant/b 0 false level 0", "plant/b 1 false level 1", "plant/b 2 false level 2"])
+    }
+}

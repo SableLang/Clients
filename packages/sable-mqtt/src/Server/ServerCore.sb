@@ -1,0 +1,394 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Text
+import Sable.Time
+import Wire
+
+// The server without where it listens: takes connections from wherever.
+@immutable
+final class ServerCore {
+    let settings: MqttServerSettings
+    let router: Router
+    let sleep: @Sendable async (Duration) throws -> ()
+    let state: Mutex<CoreState> = Mutex(CoreState())
+
+    // Woken as a connection ends.
+    let ended: WaitList = WaitList()
+
+    init(_ settings: MqttServerSettings, _ now: @escaping @Sendable () -> Duration, _ sleep: @escaping @Sendable async (Duration) throws -> ()) {
+        self.settings = settings
+        self.sleep = sleep
+        router = Router(settings, now)
+    }
+
+    // ---- Connections ---------------------------------------------------------
+
+    // Serves a client over the connection, which 'prepare' makes the stream of
+    // packets of, until either side ends it. Cancelled, it ends it.
+    async fn serve(_ raw: MqttSocket, _ address: SocketAddress?, _ prepare: async () throws -> (MqttSocket, Certificate?)) {
+        let taken = state.withLock { (state: inout CoreState) -> Int? in
+            if state.isStopping || state.connections.count >= self.settings.maximumConnections {
+                return none
+            }
+
+            state.last += 1
+            state.connections[state.last] = raw
+            state.strangers.insert(state.last)
+            return state.last
+        }
+
+        guard let number = taken else {
+            raw.close()
+            settings.onEvent?(.Refused(why: "there are too many connections, or the server stops"))
+            return
+        }
+
+        defer {
+            raw.close()
+            state.withLock { (state: inout CoreState) in
+                state.connections.remove(number)
+                state.strangers.remove(number)
+            }
+
+            ended.wakeAll()
+        }
+
+        // All until CONNECT is there has to be done in time.
+        let isLate = Atomic(false)
+        let limit = Task.detached {
+            if (try? await self.sleep(self.settings.connectTimeout)) != none {
+                isLate.store(true)
+                raw.close()
+            }
+        }
+
+        await withTaskCancellationHandler(operation: {
+            do {
+                let (stream, certificate) = try await prepare()
+                let connect = try await self.hello(stream)
+                limit.cancel()
+                _ = self.state.withLock { $0.strangers.remove(number) }
+                await self.serve(stream, connect, address, certificate)
+            } catch {
+                limit.cancel()
+                let why = isLate.load() ? "it did not say who it is in time" : error.description()
+                self.settings.onEvent?(.Refused(why: why))
+            }
+        }, onCancel: { raw.close() })
+    }
+
+    async fn hello(_ stream: MqttSocket) throws -> MqttConnect {
+        let source = PacketSource(WireReader(stream, maximumByteCount: settings.maximumPacketByteCount), MqttDecoder(none, maximumByteCount: settings.maximumPacketByteCount))
+        do {
+            guard case .Some(.Connect(let connect)) = try await source.next() else {
+                throw MqttPacketError(.protocolError, "nothing, or something else than CONNECT")
+            }
+
+            stream.unread(source.rest)
+            return connect
+        } catch let error as PacketSourceError {
+            // Each version says so in its own way; 3.1.1's is what the older and
+            // the unknown ones have in common.
+            if let wrong = error.packet, wrong.reason == .unsupportedProtocolVersion {
+                try? await stream.write([0x20, 2, 0, 1])
+            }
+
+            throw error
+        }
+    }
+
+    async fn serve(_ stream: MqttSocket, _ connect: MqttConnect, _ address: SocketAddress?, _ certificate: Certificate?) {
+        let clientID = connect.clientID.isEmpty ? "auto-\(Hex.encode(SecureRandom.bytes(12)))" : connect.clientID
+        let client = MqttServerClient { clientID: clientID, userName: connect.userName, version: connect.version, address: address, certificate: certificate }
+        let refusal = await refusal(connect, client)
+        if refusal.isError {
+            await answer(stream, MqttConnAck(refusal), connect.version)
+            settings.onEvent?(.Refused(why: "\(clientID): \(refusal.description())"))
+            return
+        }
+
+        guard (try? await claim(clientID)) != none else {
+            return
+        }
+
+        defer {
+            release(clientID)
+        }
+
+        let (session, hasSession) = router.session(client, isClean: connect.isClean)
+        session.setLifetime(connect.version.hasProperties ? connect.properties.sessionExpiry ?? .zero : connect.isClean ? .zero : .max, settings)
+        var welcome = MqttConnAck()
+        welcome.hasSession = hasSession
+        var keepAlive = connect.keepAlive
+        if connect.version.hasProperties {
+            welcome.properties.receiveMaximum = settings.receiveMaximum
+            welcome.properties.topicAliasMaximum = settings.topicAliasMaximum
+            welcome.properties.maximumPacketByteCount = settings.maximumPacketByteCount
+            if connect.clientID.isEmpty {
+                welcome.properties.assignedClientID = clientID
+            }
+
+            if session.lifetime != (connect.properties.sessionExpiry ?? .zero) {
+                welcome.properties.sessionExpiry = session.lifetime
+            }
+
+            if let most = settings.maximumKeepAlive, keepAlive == none || keepAlive! > most {
+                keepAlive = most
+                welcome.properties.serverKeepAlive = most
+            }
+        }
+
+        if !(await answer(stream, welcome, connect.version)) {
+            await leave(session, none)
+            return
+        }
+
+        let link = ServerLink(stream, session, self, keepAlive: keepAlive)
+        session.receipts.open(hasSession: hasSession)
+        session.hasToldOfDropping.store(false)
+        var limits = PeerLimits(connect.properties)
+        if !connect.version.hasProperties {
+            limits.receiveMaximum = settings.sendMaximum
+        }
+
+        session.state.withLock { $0.link = link }
+        session.isConnected.store(true)
+        session.queue.open(hasSession: hasSession, limits)
+        settings.onEvent?(.Connected(session.description))
+        let (isUnwanted, isStopping) = state.withLock { (state: inout CoreState) in
+            state.claims[clientID]?.link = link
+            return (state.claims[clientID]?.isUnwanted ?? false, state.isStopping)
+        }
+
+        if isStopping {
+            link.end(.serverShuttingDown, why: "the server stops")
+        } else if isUnwanted {
+            link.end(.sessionTakenOver, why: "another connection has its ID")
+        }
+
+        let (why, isOrderly) = await link.run()
+        session.queue.close()
+        session.isConnected.store(false)
+        session.state.withLock { $0.link = none }
+        settings.onEvent?(.Disconnected(session.description, why: why, isOrderly: isOrderly))
+        await leave(session, isOrderly ? none : connect.lastWill)
+    }
+
+    async fn refusal(_ connect: MqttConnect, _ client: MqttServerClient) -> MqttReasonCode {
+        if connect.properties.authenticationMethod != none {
+            return .badAuthenticationMethod
+        }
+
+        if let lastWill = connect.lastWill, router.isTooDeep(lastWill.topic) {
+            return .topicNameInvalid
+        }
+
+        guard let onConnect = settings.onConnect else {
+            return .success
+        }
+
+        return (try? await onConnect(connect, client)) ?? .notAuthorized
+    }
+
+    // Whether the client could be told.
+    @discardable
+    async fn answer(_ stream: MqttSocket, _ answer: MqttConnAck, _ version: MqttVersion) -> Bool {
+        var bytes = ByteBuffer()
+        do {
+            try MqttPacket.ConnAck(answer).encode(into: &bytes, version)
+            try await stream.write(bytes.bytes)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // ---- One connection for each client --------------------------------------
+
+    // Ends the connection the client has, and waits until it is gone.
+    async fn claim(_ clientID: String) throws {
+        while true {
+            let ticket = ended.ticket
+            let (isFree, link) = state.withLock { (state: inout CoreState) -> (Bool, ServerLink?) in
+                if state.claims[clientID] == none {
+                    state.claims[clientID] = ClientClaim()
+                    return (true, none)
+                }
+
+                state.claims[clientID]!.isUnwanted = true
+                return (false, state.claims[clientID]!.link)
+            }
+
+            if isFree {
+                return
+            }
+
+            link?.end(.sessionTakenOver, why: "another connection has its ID")
+            await ended.parkCancellably(since: ticket)
+            try Task.checkCancellation()
+        }
+    }
+
+    fn release(_ clientID: String) {
+        state.withLock { $0.claims[clientID] = none }
+        ended.wakeAll()
+    }
+
+    // ---- A client that is away -----------------------------------------------
+
+    async fn leave(_ session: ServerSession, _ lastWill: MqttMessage?) {
+        let isKept = session.lifetime > .zero && router.hasRoomForAway && !state.withLock { $0.isStopping }
+        let lifetime = isKept ? session.lifetime : .zero
+        if let lastWill, !state.withLock({ $0.isStopping }) {
+            var message = lastWill
+            let asked = lastWill.properties.lastWillDelay ?? .zero
+            message.properties.lastWillDelay = none
+            let delay = asked < lifetime ? asked : lifetime
+            let given = message
+            if delay == .zero {
+                _ = await publish(given, from: session)
+            } else {
+                let will = Task.detached {
+                    if (try? await self.sleep(delay)) != none && session.state.withLock({ $0.will != none }) {
+                        _ = await self.publish(given, from: session)
+                    }
+                }
+
+                session.state.withLock { $0.will = will }
+            }
+        }
+
+        if !isKept {
+            router.forget(session)
+            return
+        }
+
+        let ending = Task.detached {
+            if (try? await self.sleep(lifetime)) != none {
+                self.expire(session)
+            }
+        }
+
+        session.state.withLock { $0.ending = ending }
+    }
+
+    // Unless its client is back.
+    fn expire(_ session: ServerSession) {
+        let clientID = session.client.clientID
+        let isFree = state.withLock { (state: inout CoreState) in
+            if state.claims[clientID] != none {
+                return false
+            }
+
+            state.claims[clientID] = ClientClaim()
+            return true
+        }
+
+        if isFree {
+            if session.state.withLock({ $0.ending != none }) {
+                router.forget(session)
+            }
+
+            release(clientID)
+        }
+    }
+
+    // ---- Messages ------------------------------------------------------------
+
+    // What a client published, if the program has nothing against it.
+    async fn publish(_ given: MqttMessage, from session: ServerSession) -> MqttReasonCode {
+        var message = given
+        if let onPublish = settings.onPublish {
+            do {
+                match try await onPublish(given, session.description) {
+                    case .Accept             => { }
+                    case .Replace(let other) => message = other
+                    case .Refuse(let reason) => return reason.isError ? reason : .unspecifiedError
+                }
+            } catch {
+                return .unspecifiedError
+            }
+        }
+
+        if !MqttTopic.isValid(message.topic) || router.isTooDeep(message.topic) {
+            return .topicNameInvalid
+        }
+
+        return router.route(message, from: session)
+    }
+
+    // ---- The end -------------------------------------------------------------
+
+    // All connections ended, each client told, and waited for.
+    async fn stop() {
+        let (links, strangers) = state.withLock { (state: inout CoreState) in
+            state.isStopping = true
+            let strangers = state.strangers.compactMap { state.connections[$0] }.toArray()
+            return (state.claims.values.compactMap { $0.link }.toArray(), strangers)
+        }
+
+        for stranger in strangers {
+            stranger.close()
+        }
+
+        for link in links {
+            link.end(.serverShuttingDown, why: "the server stops")
+        }
+
+        let limit = Task.detached {
+            if (try? await self.sleep(.seconds(2))) != none {
+                self.abort()
+            }
+        }
+
+        while true {
+            let ticket = ended.ticket
+            if state.withLock({ $0.connections.isEmpty }) {
+                break
+            }
+
+            await ended.park(since: ticket)
+        }
+
+        limit.cancel()
+        router.stop()
+    }
+
+    // All connections ended, as they are.
+    fn abort() {
+        let sockets = state.withLock { (state: inout CoreState) in
+            state.isStopping = true
+            return state.connections.values.toArray()
+        }
+
+        for socket in sockets {
+            socket.close()
+        }
+    }
+}
+
+private struct CoreState {
+    var connections: [Int: MqttSocket] = [:]
+    var last: Int = 0
+
+    // Those that have not said who they are.
+    var strangers: Set<Int> = Set()
+    var isStopping: Bool = false
+
+    // The clients that are connected, or about to be.
+    var claims: [String: ClientClaim] = [:]
+}
+
+// That a client's ID is in use.
+private struct ClientClaim {
+    var link: ServerLink? = none
+
+    // Whether another waits for it.
+    var isUnwanted: Bool = false
+}

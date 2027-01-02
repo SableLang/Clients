@@ -1,0 +1,12 @@
+module Mqtt.Server
+
+import Mqtt
+
+// A session's subscription to one filter.
+struct ServerSubscription: Sendable {
+    let session: ServerSession
+    let request: MqttSubscriptionRequest
+
+    // The number the client gave it, to be told with its messages.
+    let id: Int?
+}

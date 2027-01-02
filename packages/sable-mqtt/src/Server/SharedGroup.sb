@@ -1,0 +1,21 @@
+module Mqtt.Server
+
+// Those who share a subscription, and whose turn it is.
+struct SharedGroup {
+    var members: ServerSubscription[] = []
+    var turn: Int = 0
+
+    // The next of those that are connected; of all, where none is.
+    mutating fn next() -> ServerSubscription {
+        for i in 0..<members.count {
+            let member = members[(turn + i) % members.count]
+            if member.session.isConnected.load() {
+                turn = (turn + i + 1) % members.count
+                return member
+            }
+        }
+
+        turn = (turn + 1) % members.count
+        return members[turn]
+    }
+}

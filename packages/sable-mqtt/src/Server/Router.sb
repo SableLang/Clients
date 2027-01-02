@@ -1,0 +1,350 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Text
+import Sable.Time
+
+// The sessions, their subscriptions and the kept messages, and the way of a
+// message through them.
+@immutable
+final class Router {
+    let settings: MqttServerSettings
+    let now: @Sendable () -> Duration
+    let state: Mutex<RouterState> = Mutex(RouterState())
+
+    init(_ settings: MqttServerSettings, _ now: @escaping @Sendable () -> Duration) {
+        self.settings = settings
+        self.now = now
+    }
+
+    // ---- Messages ------------------------------------------------------------
+
+    fn isTooDeep(_ topic: String) -> Bool => topic.utf8Bytes().count(where: { $0 == 0x2F }) >= settings.maximumTopicLevels
+
+    // Gives the message to all who subscribed to it: what the one who published it
+    // is told. None of them holds this up.
+    fn route(_ given: MqttMessage, from sender: ServerSession?) -> MqttReasonCode {
+        var message = given
+        let isRetained = message.isRetained
+
+        // What is between the sender and this server.
+        message.properties.subscriptionIDs = []
+        message.properties.topicAlias = none
+        let time = now()
+        let (slow, reason) = state.withLock { (state: inout RouterState) -> (ServerSession[], MqttReasonCode) in
+            var reason = MqttReasonCode.success
+            if isRetained && !self.keep(&state, message, time) {
+                reason = .quotaExceeded
+            }
+
+            state.found.removeAll(keepingCapacity: true)
+            state.tree.match(message.topic, &state.found)
+            if state.found.isEmpty {
+                return ([], reason.isError ? reason : .noMatchingSubscribers)
+            }
+
+            // Once for each session, with the numbers of all its subscriptions.
+            state.last += 1
+            var copies: RoutedCopy[] = []
+            for one in state.found {
+                if one.request.skipsOwn && one.session === sender {
+                    continue
+                }
+
+                let keepsRetained = isRetained && one.request.keepsRetained
+                let quality = message.quality.limited(to: one.request.quality)
+                if one.session.routed.load() == state.last {
+                    let i = one.session.place.load()
+                    copies[i].quality = quality.level > copies[i].quality.level ? quality : copies[i].quality
+                    copies[i].isRetained = copies[i].isRetained || keepsRetained
+                    if let id = one.id {
+                        copies[i].ids.append(id)
+                    }
+                } else {
+                    one.session.routed.store(state.last)
+                    one.session.place.store(copies.count)
+                    copies.append(RoutedCopy { session: one.session, quality: quality, isRetained: keepsRetained, ids: one.id.map { [$0] } ?? [] })
+                }
+            }
+
+            var slow: ServerSession[] = []
+            for copy in copies {
+                var own = message
+                own.quality = copy.quality
+                own.isRetained = copy.isRetained
+                if !copy.ids.isEmpty {
+                    own.properties.subscriptionIDs = copy.ids
+                }
+
+                if !self.give(own, time, to: copy.session) {
+                    slow.append(copy.session)
+                }
+            }
+
+            return (slow, reason)
+        }
+
+        tell(of: slow)
+        return reason
+    }
+
+    // Whether there was room.
+    fn give(_ message: MqttMessage, _ time: Duration, to session: ServerSession) -> Bool {
+        let isConnected = session.isConnected.load()
+        if !isConnected && message.quality == .AtMostOnce {
+            return true
+        }
+
+        let one = Outgoing(message, since: time)
+        if (try? session.queue.offer(one)) ?? true {
+            return true
+        }
+
+        session.droppedCount.add(1)
+        if settings.whenFull != .DropNewest {
+            // A long one may need the room of several.
+            while session.queue.dropOldest() != none {
+                if (try? session.queue.offer(one)) ?? true {
+                    break
+                }
+            }
+        }
+
+        return false
+    }
+
+    fn tell(of slow: ServerSession[]) {
+        for session in slow {
+            if settings.whenFull == .Disconnect {
+                session.state.withLock { $0.link }?.end(.quotaExceeded, why: "too many messages waited for it")
+            }
+
+            if !session.hasToldOfDropping.exchange(true) {
+                settings.onEvent?(.Dropping(session.description))
+            }
+        }
+    }
+
+    // ---- Kept messages -------------------------------------------------------
+
+    // Whether there was room.
+    fn keep(_ state: inout RouterState, _ message: MqttMessage, _ time: Duration) -> Bool {
+        if state.retained.count >= settings.maximumRetainedMessages || state.retainedByteCount + message.payload.count > settings.maximumRetainedByteCount {
+            self.purge(&state, time)
+        }
+
+        let before = state.retained[message.topic]
+        let left = state.retainedByteCount - (before?.byteCount ?? 0)
+        if message.payload.isEmpty {
+            state.retained[message.topic] = none
+            state.retainedByteCount = left
+            return true
+        }
+
+        let new = RetainedMessage { message: message, since: time }
+        if before == none && state.retained.count >= settings.maximumRetainedMessages || left + new.byteCount > settings.maximumRetainedByteCount {
+            return false
+        }
+
+        state.retained[message.topic] = new
+        state.retainedByteCount = left + new.byteCount
+        return true
+    }
+
+    // Those whose time is over go as room is needed, but not at each message that
+    // finds none: to look at all of them for each would take long.
+    fn purge(_ state: inout RouterState, _ time: Duration) {
+        if let last = state.lastPurge, time - last < .seconds(1) {
+            return
+        }
+
+        state.lastPurge = time
+        for (topic, one) in state.retained.toArray() where one.isOver(time) {
+            state.retained[topic] = none
+            state.retainedByteCount -= one.byteCount
+        }
+    }
+
+    fn retained(_ state: RouterState, _ filter: String) -> RetainedMessage[] {
+        let time = now()
+        if !filter.contains("+") && !filter.contains("#") {
+            return state.retained[filter].map { $0.isOver(time) ? [] : [$0] } ?? []
+        }
+
+        return state.retained.values.filter { !$0.isOver(time) && MqttTopic.matches(filter, $0.message.topic) }.toArray()
+    }
+
+    fn retained(_ filter: String) -> MqttMessage[] => state.withLock { self.retained($0, filter).map { $0.message } }
+
+    fn removeRetained(_ filter: String) -> Int {
+        return state.withLock { (state: inout RouterState) in
+            let all = self.retained(state, filter)
+            for one in all {
+                state.retained[one.message.topic] = none
+                state.retainedByteCount -= one.byteCount
+            }
+
+            return all.count
+        }
+    }
+
+    // ---- Subscriptions -------------------------------------------------------
+
+    // Each request with what it is allowed: the answer to the client is given, and
+    // then the kept messages, before any that come later.
+    fn subscribe(_ session: ServerSession, _ subscribe: MqttSubscribe, _ given: MqttReasonCode[]) {
+        let time = now()
+        let id = subscribe.properties.subscriptionIDs.first
+        let slow = state.withLock { (state: inout RouterState) in
+            var reasons = given
+            var kept: MqttMessage[] = []
+            for i in 0..<subscribe.requests.count {
+                if reasons[i].isError {
+                    continue
+                }
+
+                var request = subscribe.requests[i]
+                let isOver = session.state.withLock { (own: inout SessionState) in
+                    if !own.filters.contains(request.filter) && own.filters.count >= self.settings.maximumSubscriptions {
+                        return true
+                    }
+
+                    own.filters.insert(request.filter)
+                    return false
+                }
+
+                if isOver {
+                    reasons[i] = .quotaExceeded
+                    continue
+                }
+
+                request.quality = MqttQuality.of(level: Int(reasons[i].value)) ?? .AtMostOnce
+                let isNew = state.tree.add(ServerSubscription { session: session, request: request, id: id })
+                let isShared = MqttTopic.shared(request.filter) != none
+                if isShared || request.retained == .Never || request.retained == .WhenNew && !isNew {
+                    continue
+                }
+
+                for one in self.retained(state, request.filter) {
+                    var message = one.message
+                    message.quality = message.quality.limited(to: request.quality)
+                    message.isRetained = true
+                    if let id {
+                        message.properties.subscriptionIDs = [id]
+                    }
+
+                    if let expiry = message.properties.messageExpiry {
+                        message.properties.messageExpiry = expiry - (time - one.since)
+                    }
+
+                    kept.append(message)
+                }
+            }
+
+            session.queue.send(.SubAck(MqttSubAck(subscribe.packetID, reasons)))
+            var isSlow = false
+            for message in kept {
+                isSlow = !self.give(message, time, to: session) || isSlow
+            }
+
+            return isSlow
+        }
+
+        if slow {
+            tell(of: [session])
+        }
+    }
+
+    fn unsubscribe(_ session: ServerSession, _ unsubscribe: MqttUnsubscribe) {
+        state.withLock { (state: inout RouterState) in
+            var reasons: MqttReasonCode[] = []
+            for filter in unsubscribe.filters {
+                _ = session.state.withLock { $0.filters.remove(filter) }
+                reasons.append(state.tree.remove(session, filter) ? .success : .noSubscriptionExisted)
+            }
+
+            session.queue.send(.UnsubAck(MqttSubAck(unsubscribe.packetID, session.client.version.hasProperties ? reasons : [])))
+        }
+    }
+
+    // ---- Sessions ------------------------------------------------------------
+
+    // The session the client goes on with, and whether it is an old one. Of its
+    // earlier connection nothing runs any more.
+    fn session(_ client: MqttServerClient, isClean: Bool) -> (ServerSession, Bool) {
+        let old = state.withLock { $0.sessions[client.clientID] }
+        if let old {
+            old.state.withLock { (own: inout SessionState) in
+                own.ending?.cancel()
+                own.ending = none
+                own.will?.cancel()
+                own.will = none
+            }
+
+            // Who it is may have changed, and so what it may have.
+            if !isClean && old.client.version == client.version && old.client.userName == client.userName {
+                return (old, true)
+            }
+
+            forget(old)
+        }
+
+        let new = ServerSession(client, settings, now)
+        state.withLock { $0.sessions[client.clientID] = new }
+        return (new, false)
+    }
+
+    fn forget(_ session: ServerSession) {
+        state.withLock { (state: inout RouterState) in
+            if let current = state.sessions[session.client.clientID], current === session {
+                state.sessions[session.client.clientID] = none
+            }
+
+            for filter in session.state.withLock({ $0.filters }) {
+                state.tree.remove(session, filter)
+            }
+        }
+
+        session.queue.fail(.Closed, isOver: true)
+    }
+
+    var clients: MqttServerClient[] => state.withLock { $0.sessions.values.toArray() }.map { $0.description }
+
+    fn link(of clientID: String) -> ServerLink? => state.withLock { $0.sessions[clientID] }?.state.withLock { $0.link }
+
+    // Nothing waits for the clients that are away any more.
+    fn stop() {
+        for session in state.withLock({ $0.sessions.values.toArray() }) {
+            session.state.withLock { (own: inout SessionState) in
+                own.ending?.cancel()
+                own.will?.cancel()
+            }
+
+            session.queue.fail(.Closed, isOver: true)
+        }
+    }
+
+    // Whether it may be kept while its client is away.
+    var hasRoomForAway: Bool => state.withLock { $0.sessions.values.count(where: { !$0.isConnected.load() }) <= self.settings.maximumAwaySessions }
+}
+
+private struct RouterState {
+    var sessions: [String: ServerSession] = [:]
+    let tree: FilterTree = FilterTree()
+    var retained: [String: RetainedMessage] = [:]
+    var retainedByteCount: Int = 0
+    var lastPurge: Duration? = none
+
+    // How many messages were routed, and the room for what one goes to.
+    var last: Int = 0
+    var found: ServerSubscription[] = []
+}
+
+private struct RoutedCopy {
+    let session: ServerSession
+    var quality: MqttQuality
+    var isRetained: Bool
+    var ids: Int[]
+}

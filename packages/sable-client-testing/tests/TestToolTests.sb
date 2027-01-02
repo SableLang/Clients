@@ -1,0 +1,15 @@
+module TestToolTests
+
+import ClientTesting
+import Sable.Testing
+
+@test
+async fn itGivesWhatAProgramWrites() throws {
+    expect((try await TestTool.run("redis:8.12", ["redis-cli", "--version"])).hasPrefix("redis-cli 8.12"))
+}
+
+@test
+async fn aProgramThatFailsThrows() throws {
+    let error = await expectThrows(TestServerError.self) { _ = try await TestTool.run("redis:8.12", ["sh", "-c", "echo wrong >&2; exit 3"]) }
+    expect(error!.description().contains("wrong"))
+}

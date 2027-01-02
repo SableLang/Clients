@@ -20,7 +20,9 @@ final class ClientLink {
 
     // Whether the server is not read from, since a subscription has no room.
     let isHeld: Atomic<Bool> = Atomic(false)
-    let writes: Atomic<Int> = Atomic(0)
+
+    // Sent as nothing more is written.
+    let isWritten: Oneshot<Bool> = Oneshot()
 
     init(_ socket: MqttSocket, _ stream: MqttSocket, _ welcome: MqttConnAck, keepAlive: Duration?) {
         self.socket = socket
@@ -118,7 +120,9 @@ final class ClientLink {
     async fn run(_ keeper: ClientKeeper, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> MqttClientError {
         let over = Oneshot<MqttClientError>()
         let writer = Task.spawn {
-            if let failure = await self.write(keeper.queue, keeper.log) {
+            let failure = await keeper.queue.write(to: self.stream)
+            self.isWritten.send(true)
+            if let failure {
                 over.send(.Lost(why: failure))
             } else if !Task.isCanceled {
                 // All is sent. The server closes the connection, and has a while
@@ -128,7 +132,7 @@ final class ClientLink {
             }
         }
 
-        let reader = Task.spawn { _ = over.send(await self.read(keeper)) }
+        let reader = Task.spawn { _ = over.send(await self.read(keeper, sleep)) }
         let watch = keepAlive.map { keepAlive in
             Task.spawn {
                 if await self.watch(keeper.queue, keepAlive, keeper.settings.responseTimeout, sleep) {
@@ -148,12 +152,13 @@ final class ClientLink {
         return why ?? .Lost(why: "the client is closed")
     }
 
-    async fn read(_ keeper: ClientKeeper) -> MqttClientError {
+    async fn read(_ keeper: ClientKeeper, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> MqttClientError {
         let most = keeper.settings.maximumPacketByteCount
         let source = PacketSource(WireReader(stream, maximumByteCount: most), MqttDecoder(keeper.settings.version, maximumByteCount: most))
         var topics = KnownTopics(maximum: keeper.settings.version.hasProperties ? keeper.settings.topicAliasMaximum : 0)
         while true {
             do {
+                await keeper.queue.settle()
                 guard let packet = try await source.next() else {
                     return .Lost(why: "the server closed the connection")
                 }
@@ -183,10 +188,10 @@ final class ClientLink {
                     default => throw MqttPacketError(.protocolError, "a packet only a client sends")
                 }
             } catch let error as MqttPacketError {
-                return refuse(error, keeper)
+                return await refuse(error, keeper, sleep)
             } catch let error as PacketSourceError {
                 if case .Packet(let error) = error {
-                    return refuse(error, keeper)
+                    return await refuse(error, keeper, sleep)
                 }
 
                 return .Lost(why: error.description())
@@ -197,11 +202,16 @@ final class ClientLink {
     }
 
     // The server is told why, in 5.0, if it still listens.
-    fn refuse(_ error: MqttPacketError, _ keeper: ClientKeeper) -> MqttClientError {
+    async fn refuse(_ error: MqttPacketError, _ keeper: ClientKeeper, _ sleep: @escaping @Sendable async (Duration) throws -> ()) -> MqttClientError {
         if keeper.settings.version.hasProperties {
-            var bytes = ByteBuffer()
-            try? MqttPacket.Disconnect(MqttNotice(error.reason)).encode(into: &bytes, .Mqtt5)
             keeper.queue.end(with: .Disconnect(MqttNotice(error.reason)), flushes: false)
+
+            // The connection ends as this returns, and what was not written by then
+            // is lost: the server closes it once it has that, or has had its time.
+            _ = try? await TimeLimit.run(.seconds(1), sleep) {
+                _ = await self.isWritten.receive()
+                while !(try await self.stream.read(upTo: 65536)).isEmpty { }
+            }
         }
 
         return .Lost(why: "the server sent \(error.description())")
@@ -221,41 +231,6 @@ final class ClientLink {
         isHeld.store(false)
     }
 
-    // Why it could not write, if it was that.
-    async fn write(_ queue: SendQueue, _ log: SessionLog?) -> String? {
-        var output = ByteBuffer()
-        while true {
-            let goesOn = await queue.take(into: &output)
-            if Task.isCanceled {
-                return none
-            }
-
-            do {
-                if let log {
-                    try await log.flush()
-                }
-
-                if !output.isEmpty {
-                    try await stream.write(output.bytes)
-                    writes.add(1)
-                }
-            } catch {
-                return error.description()
-            }
-
-            if !goesOn {
-                return none
-            }
-
-            if output.count > 1 << 20 {
-                // The room of a long one is not kept.
-                output = ByteBuffer()
-            } else {
-                output.removeAll(keepingCapacity: true)
-            }
-        }
-    }
-
     // Asks the server for a sign of life where either side was silent for half of
     // the time it may be: whether it gave none.
     async fn watch(_ queue: SendQueue, _ keepAlive: Duration, _ given: Duration, _ sleep: @Sendable async (Duration) throws -> ()) -> Bool {
@@ -263,12 +238,12 @@ final class ClientLink {
         let patience = given < half ? given : half
         while true {
             let reads = stream.readCount
-            let writesBefore = writes.load()
+            let writesBefore = stream.writeCount
             if (try? await sleep(half)) == none {
                 return false
             }
 
-            if stream.readCount != reads && writes.load() != writesBefore {
+            if stream.readCount != reads && stream.writeCount != writesBefore {
                 continue
             }
 

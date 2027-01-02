@@ -1,0 +1,14 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Time
+
+// A message kept for those who subscribe later, and since when.
+struct RetainedMessage {
+    let message: MqttMessage
+    let since: Duration
+
+    var byteCount: Int => message.topic.utf8Count + message.payload.count
+
+    fn isOver(_ now: Duration) -> Bool => message.properties.messageExpiry.map { now - since >= $0 } ?? false
+}

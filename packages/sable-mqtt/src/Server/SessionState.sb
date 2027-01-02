@@ -1,0 +1,22 @@
+module Mqtt.Server
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Time
+
+// What changes of a session, under its own lock.
+struct SessionState {
+    // The filters it has.
+    var filters: Set<String> = Set()
+
+    // The connection it has, and how it is ended.
+    var link: ServerLink? = none
+
+    // How long the session is kept once its client is away.
+    var lifetime: Duration = .zero
+
+    // Waits for the end of the session, and until the last will is published,
+    // while it is away.
+    var ending: Task<()>? = none
+    var will: Task<()>? = none
+}

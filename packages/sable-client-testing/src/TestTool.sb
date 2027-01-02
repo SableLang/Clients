@@ -1,0 +1,40 @@
+module ClientTesting
+
+import Sable.Process
+
+/// A program of a container's image run to its end, for a test of a server that
+/// listens here: another client than ours. Where it cannot be, the test is
+/// skipped or fails, as `TestServer` says.
+///
+/// ```sable
+/// fn published(port: Int) async throws -> String {
+///     return try await TestTool.run("redis:8.12", ["redis-cli", "-h", TestTool.host, "-p", "\(port)", "PING"])
+/// }
+/// ```
+public struct TestTool {
+    /// The name by which the program reaches this machine's loopback.
+    public static var host: String => sharesNetwork ? "127.0.0.1" : "host.docker.internal"
+
+    // On Linux a container can have the machine's own network; elsewhere Docker
+    // is in a virtual machine, which has a name for it.
+    static var sharesNetwork: Bool => Platform.operatingSystem == .Linux
+
+    /// What it writes to its output. It throws where it fails, with its errors.
+    public static async fn run(_ image: String, _ command: String[]) throws -> String {
+        try await TestServer.requireDocker()
+        _ = try await TestServer.commandLine(of: TestServerImage(image, port: 1))
+        var arguments = ["run", "--rm", "--init", "--pull", "never"]
+        if sharesNetwork {
+            arguments.append(contentsOf: ["--network", "host"])
+        }
+
+        arguments.append(contentsOf: ["--entrypoint", command[0], image])
+        arguments.append(contentsOf: command[1...])
+        let result = try await Command("docker").arguments(arguments).output()
+        guard result.succeeded else {
+            throw TestServerError.Docker(what: "run \(image) \(command[0])", errors: result.errors)
+        }
+
+        return result.output
+    }
+}

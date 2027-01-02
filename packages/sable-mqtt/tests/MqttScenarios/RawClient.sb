@@ -1,0 +1,96 @@
+module MqttScenarios
+
+import Mqtt
+import Sable.Concurrency
+import Sable.Net
+import Sable.Text
+
+/// A client that sends the packets it is told to, also wrong ones.
+public final class RawClient {
+    public let stream: TcpStream
+    let version: MqttVersion
+    var decoder: MqttDecoder
+    var bytes: U8[] = []
+
+    init(_ stream: TcpStream, _ version: MqttVersion) {
+        self.stream = stream
+        self.version = version
+        decoder = MqttDecoder(version)
+    }
+
+    public static async fn open(_ port: Int, _ version: MqttVersion = .Mqtt5) throws -> RawClient {
+        return RawClient(try await TcpStream.connect(SocketAddress(.v4Loopback, port: port)), version)
+    }
+
+    /// Connected, and what the server said to that.
+    public static async fn connect(_ port: Int, _ version: MqttVersion = .Mqtt5, _ clientID: String = "raw", _ change: (inout MqttConnect) -> () = { _ in }) throws -> (RawClient, MqttConnAck) {
+        let client = try await open(port, version)
+        var connect = MqttConnect(version, clientID: clientID)
+        change(&connect)
+        try await client.send(.Connect(connect))
+        guard case .Some(.ConnAck(let answer)) = try await client.next() else {
+            throw RawClientError.NoAnswer
+        }
+
+        return (client, answer)
+    }
+
+    public async fn send(_ packets: MqttPacket...) throws {
+        var buffer = ByteBuffer()
+        for packet in packets {
+            try packet.encode(into: &buffer, version)
+        }
+
+        try await stream.write(buffer.bytes)
+    }
+
+    /// None once the server closed the connection.
+    public async fn next() throws -> MqttPacket? {
+        let stream = self.stream
+        while true {
+            if let (packet, count) = try decoder.next(bytes[0...]) {
+                bytes.removeSubrange(0..<count)
+                return packet
+            }
+
+            let more = try await withTimeout(.seconds(30)) { (try? await stream.read(upTo: 65536)) ?? [] }
+            if more.isEmpty {
+                return none
+            }
+
+            bytes.append(contentsOf: more)
+        }
+    }
+
+    public async fn subscribe(_ requests: MqttSubscriptionRequest...) throws -> MqttReasonCode[] {
+        try await send(.Subscribe(MqttSubscribe(1, requests.toArray())))
+        while let packet = try await next() {
+            // What came of earlier ones may still be on its way.
+            if case .SubAck(let answer) = packet {
+                return answer.reasons
+            }
+        }
+
+        throw RawClientError.NoAnswer
+    }
+
+    /// The next one, which is to be a message.
+    public async fn message() throws -> MqttMessage {
+        guard case .Some(.Publish(let publish)) = try await next() else {
+            throw RawClientError.NoAnswer
+        }
+
+        return publish.message
+    }
+
+    /// Why the server ended it, which is to be the next it says.
+    public async fn ending() throws -> MqttReasonCode? {
+        while let packet = try await next() {
+            if case .Disconnect(let notice) = packet {
+                return notice.reason
+            }
+        }
+
+        return none
+    }
+}

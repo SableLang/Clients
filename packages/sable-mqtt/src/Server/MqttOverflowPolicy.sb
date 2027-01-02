@@ -1,0 +1,21 @@
+module Mqtt.Server
+
+/// What becomes of a message for a client for which as many wait as may.
+///
+/// ```sable
+/// var settings = MqttServerSettings()
+/// settings.maximumWaitingMessages = 100
+/// settings.whenFull = .Disconnect
+/// ```
+@derive(Equatable, Debug)
+public enum MqttOverflowPolicy: Sendable {
+    /// The oldest that waits goes.
+    DropOldest
+
+    /// It goes itself.
+    DropNewest
+
+    /// The client is disconnected, and told so in 5.0. Where its session is kept,
+    /// the oldest goes while it is away.
+    Disconnect
+}

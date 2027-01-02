@@ -1,0 +1,23 @@
+module Mqtt.Server
+
+import Mqtt
+
+/// What `MqttServerSettings.onPublish` makes of a message.
+///
+/// ```sable
+/// var settings = MqttServerSettings()
+/// settings.onPublish = { message, client in
+///     message.topic.hasPrefix("clients/\(client.clientID)/") ? .Accept : .Refuse(.notAuthorized)
+/// }
+/// ```
+public union MqttPublishVerdict: Sendable {
+    /// It goes to those who subscribed.
+    Accept
+
+    /// Another goes in its place.
+    Replace(MqttMessage)
+
+    /// It goes to nobody. 5.0 tells the client why; 3.1.1 has no way to, and the
+    /// client takes it for done.
+    Refuse(MqttReasonCode)
+}

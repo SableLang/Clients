@@ -1,0 +1,88 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Time
+
+/// How a server treats its clients: who may do what, and how much.
+///
+/// Without `onConnect` anyone who reaches it may connect, and without `onPublish`
+/// and `onSubscribe` do everything: fine on loopback, and nowhere else.
+///
+/// ```sable
+/// var settings = MqttServerSettings()
+/// settings.onConnect = { connect, client in
+///     client.userName == "sensor" && connect.password == [1, 2, 3] ? .success : .badUserNameOrPassword
+/// }
+/// settings.maximumWaitingMessages = 100_000
+/// ```
+public struct MqttServerSettings: Sendable {
+    // ---- Who may do what -----------------------------------------------------
+
+    /// Whether the client may connect: `.success`, or why not. What it throws is
+    /// a no.
+    public var onConnect: (@Sendable async (MqttConnect, MqttServerClient) throws -> MqttReasonCode)? = none
+
+    /// Asked of each message a client publishes, and of its last will. The client
+    /// is told that the message is there only after that, so one that is saved
+    /// here is safe by then; its next message waits. What it throws refuses the
+    /// message.
+    public var onPublish: (@Sendable async (MqttMessage, MqttServerClient) throws -> MqttPublishVerdict)? = none
+
+    /// Whether the client may subscribe: none for as it asks, the reason of a
+    /// lower level, or of an error. What it throws is a no.
+    public var onSubscribe: (@Sendable async (MqttSubscriptionRequest, MqttServerClient) throws -> MqttReasonCode?)? = none
+
+    /// Told what happens. It holds up the client it is about.
+    public var onEvent: (@Sendable (MqttServerEvent) -> ())? = none
+
+    // ---- How much ------------------------------------------------------------
+
+    /// How many messages may wait for one client, and how many bytes they may
+    /// have, sent and not acknowledged ones too. One that subscribes is given all
+    /// kept messages that match at once, so this is to be more than those.
+    public var maximumWaitingMessages: Int = 10_000
+    public var maximumWaitingByteCount: Int = 16 << 20
+    public var whenFull: MqttOverflowPolicy = .DropOldest
+
+    public var maximumConnections: Int = 10_000
+
+    /// How many sessions are kept for clients that are away.
+    public var maximumAwaySessions: Int = 10_000
+
+    /// How many filters one client may have.
+    public var maximumSubscriptions: Int = 1000
+
+    /// How many messages are kept for those who subscribe later, and how many
+    /// bytes they may have. One more is passed on, and not kept: 5.0 is told.
+    public var maximumRetainedMessages: Int = 100_000
+    public var maximumRetainedByteCount: Int = 256 << 20
+
+    /// How many levels a topic may have.
+    public var maximumTopicLevels: Int = 128
+
+    /// The longest packet taken.
+    public var maximumPacketByteCount: Int = 16 << 20
+
+    /// How many messages above level 0 a client may send before they are
+    /// acknowledged, and how many are sent to one of 3.1.1, which cannot say.
+    public var receiveMaximum: Int = 1000
+    public var sendMaximum: Int = 100
+
+    /// How many topics a client may give numbers.
+    public var topicAliasMaximum: Int = 100
+
+    // ---- How long ------------------------------------------------------------
+
+    /// How long a client has from its connection to its CONNECT.
+    public var connectTimeout: Duration = .seconds(10)
+
+    /// The longest a client may be silent; one that asks for more, or for no end,
+    /// is given this in 5.0. None for as it asks.
+    public var maximumKeepAlive: Duration? = none
+
+    /// The longest a session is kept for a client that is away. That of a client
+    /// of 3.1.1 is, unless it asks for a clean one.
+    public var maximumSessionLifetime: Duration = .hours(24)
+
+    public init() { }
+}

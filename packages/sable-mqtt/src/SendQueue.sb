@@ -24,6 +24,9 @@ package final class SendQueue {
     let work: WaitList = WaitList()
     let room: WaitList = WaitList()
 
+    // Woken as answers were written.
+    let drained: WaitList = WaitList()
+
     // Woken as an answer is waited for, for whoever holds up reading.
     let wanted: WaitList = WaitList()
 
@@ -246,6 +249,7 @@ package final class SendQueue {
             state.isOpen = false
         }
 
+        drained.wakeAll()
         work.wakeAll()
     }
 
@@ -313,6 +317,57 @@ package final class SendQueue {
         work.wakeAll()
     }
 
+    // Writes to the stream what comes, until the end or the task is cancelled: why
+    // it could not, if it was that.
+    package async fn write(to stream: MqttSocket) -> String? {
+        var output = ByteBuffer()
+        while true {
+            let goesOn = await take(into: &output)
+            if Task.isCanceled {
+                return none
+            }
+
+            do {
+                if let log {
+                    try await log.flush()
+                }
+
+                if !output.isEmpty {
+                    try await stream.write(output.bytes)
+                }
+            } catch {
+                return error.description()
+            }
+
+            if !goesOn {
+                return none
+            }
+
+            if output.count > 1 << 20 {
+                // The room of a long one is not kept.
+                output = ByteBuffer()
+            } else {
+                output.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    // How many answers may wait before the other side is read on.
+    static const maximumAnswers: Int = 1000
+
+    // Waits while there are too many answers the other side does not read: each
+    // packet it sends would have another here.
+    package async fn settle() {
+        while true {
+            let ticket = drained.ticket
+            if state.withLock({ $0.packets.count < Self.maximumAnswers }) || Task.isCanceled {
+                return
+            }
+
+            await drained.parkCancellably(since: ticket)
+        }
+    }
+
     // Writes what is to be sent at the buffer's end, waited for: false once
     // there will be no more.
     package async fn take(into buffer: inout ByteBuffer) -> Bool {
@@ -354,6 +409,10 @@ package final class SendQueue {
         }
 
         // What is not a message was made here, and can be written.
+        if state.packets.count >= Self.maximumAnswers {
+            drained.wakeAll()
+        }
+
         while let packet = state.packets.removeFirst() {
             try? packet.encode(into: &buffer, version)
         }

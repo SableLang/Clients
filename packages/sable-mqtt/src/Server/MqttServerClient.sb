@@ -1,0 +1,31 @@
+module Mqtt.Server
+
+import Mqtt
+import Sable.Crypto.X509
+import Sable.Net
+
+/// A client as the server knows it.
+///
+/// ```sable
+/// fn isAdministrator(_ client: MqttServerClient) -> Bool => client.userName == "admin"
+/// ```
+public struct MqttServerClient: Sendable {
+    public let clientID: String
+    public let userName: String?
+    public let version: MqttVersion
+
+    /// Where it connects from; none where its connection was made by the program.
+    public let address: SocketAddress?
+
+    /// Its certificate, where TLS asked for one.
+    public let certificate: Certificate?
+
+    /// Whether it is connected now. One that is not has a session that is kept
+    /// for it.
+    public internal(set) var isConnected: Bool = false
+
+    /// How many messages wait for it, and how many were dropped as there was no
+    /// room.
+    public internal(set) var waitingCount: Int = 0
+    public internal(set) var droppedCount: Int = 0
+}

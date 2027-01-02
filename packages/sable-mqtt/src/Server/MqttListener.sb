@@ -1,0 +1,35 @@
+module Mqtt.Server
+
+import Sable.Net
+import Sable.Net.Tls
+
+/// Where a server listens, and by what.
+///
+/// ```sable
+/// import Sable.Net
+///
+/// let plain = MqttListener(.v4Loopback, port: 1883)
+/// var browsers = MqttListener(.v4Any, port: 8083)
+/// browsers.webSocketPath = "/mqtt"
+/// assert(plain.address.port == 1883 && plain.webSocketPath == none)
+/// ```
+public struct MqttListener: Sendable {
+    /// The address and the port; 0 for a free one, which `MqttServer.listen`
+    /// gives.
+    public var address: SocketAddress
+
+    /// The server's certificate and the rest of TLS; none for clear text.
+    public var tls: TlsServerOptions? = none
+
+    /// The path of the WebSocket, which is what a browser connects by; none for
+    /// MQTT alone.
+    public var webSocketPath: String? = none
+
+    /// The pages whose scripts may connect by WebSocket, such as
+    /// `https://panel.example`; empty for all.
+    public var allowedOrigins: String[] = []
+
+    public init(_ address: IpAddress, port: Int) {
+        self.address = SocketAddress(address, port: port)
+    }
+}
