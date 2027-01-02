@@ -106,7 +106,7 @@ final class ClientLink {
         do {
             let url = try Url.parse("\(isSecure ? "wss" : "ws")://\(host):\(settings.port)\(path)")
             let webSocket = try await WebSocket.connect(url, reader: Http1Reader(stream), writer: stream, options: options, ending: { socket.close() })
-            return MqttSocket(WebSocketStream(webSocket)) { socket.close() }
+            return MqttSocket(webSocket) { socket.close() }
         } catch {
             throw MqttClientError.CannotConnect(.Malformed(what: "no WebSocket: \((error as any Error).description())"))
         }

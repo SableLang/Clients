@@ -253,11 +253,19 @@ final class SubscriptionHub {
         }
     }
 
+    // Held until the program subscribes. It may have since it was seen that no
+    // subscription is there: the message is for that one then, as nobody looks here
+    // for it again.
     fn keep(_ delivery: MqttDelivery) {
         // Let go of outside the lock, as that answers it.
         let oldest = state.withLock { (state: inout HubState) -> MqttDelivery? in
             if state.failure != none {
                 return delivery
+            }
+
+            if let place = state.places.first(where: { $0.mailbox.matches(delivery.topic) }) {
+                _ = place.mailbox.offer(delivery, isForced: true)
+                return none
             }
 
             state.unclaimed.append(delivery)

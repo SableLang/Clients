@@ -19,6 +19,10 @@ import Wire
 public final class MqttSocket: AsyncReader, AsyncWriter {
     let stream: any AsyncReader & AsyncWriter & Sendable
     let end: @Sendable () -> ()
+
+    // Nothing more is sent, which the other side sees; none where there is no way
+    // to say it but to close it all.
+    package let finish: (@Sendable async () -> ())?
     let reads: Atomic<Int> = Atomic(0)
     let writes: Atomic<Int> = Atomic(0)
 
@@ -27,16 +31,23 @@ public final class MqttSocket: AsyncReader, AsyncWriter {
     let hasRest: Atomic<Bool> = Atomic(false)
 
     /// Over the stream, which `close` is to end: a read or a write that waits
-    /// on it then throws.
-    public init(_ stream: any AsyncReader & AsyncWriter & Sendable, close: @escaping @Sendable () -> ()) {
+    /// on it then throws. `finish`, where there is a way, has the other side see
+    /// that nothing more is sent, while what it still sends is read.
+    public init(_ stream: any AsyncReader & AsyncWriter & Sendable, finish: (@Sendable async () -> ())? = none, close: @escaping @Sendable () -> ()) {
         self.stream = stream
+        self.finish = finish
         end = close
     }
 
     /// Over a WebSocket of the subprotocol `mqtt`: one that a web server of the
     /// program's took, for `MqttServer.serve`.
     public convenience init(_ socket: WebSocket) {
-        self.init(WebSocketStream(socket)) { socket.abort() }
+        self.init(socket) { socket.abort() }
+    }
+
+    // Over a WebSocket whose connection 'close' ends.
+    package convenience init(_ socket: WebSocket, close: @escaping @Sendable () -> ()) {
+        self.init(WebSocketStream(socket), finish: { _ = try? await socket.finishSending() }, close: close)
     }
 
     // A real one.

@@ -95,14 +95,14 @@ public final class MqttServer {
     }
 
     static async fn serve(_ core: ServerCore, _ connection: TcpStream, _ listener: MqttListener) {
-        let raw = MqttSocket(connection) { connection.close() }
+        let raw = MqttSocket(connection, finish: { connection.finishWriting() }) { connection.close() }
         await core.serve(raw, connection.peerAddress) {
             var stream = raw
             var certificate: Certificate? = none
             if let options = listener.tls {
                 let tls = try await TlsStream.accept(raw, options: options)
                 certificate = tls.peerCertificates.first
-                stream = MqttSocket(tls) { raw.close() }
+                stream = MqttSocket(tls, finish: { _ = try? await tls.close() }) { raw.close() }
             }
 
             if let path = listener.webSocketPath {
@@ -136,7 +136,7 @@ public final class MqttServer {
         }
 
         let socket = try await WebSocket.accept(head, reader: reader, writer: stream, subprotocols: ["mqtt"], maxMessageSize: settings.maximumPacketByteCount, ending: close)
-        return MqttSocket(WebSocketStream(socket), close: close)
+        return MqttSocket(socket, close: close)
     }
 
     /// Serves a client over the connection until either side ends it, or the task

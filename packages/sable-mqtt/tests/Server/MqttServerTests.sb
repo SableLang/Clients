@@ -544,6 +544,35 @@ async fn oneThatDoesNotSayWhoItIsIsEnded() throws {
     }
 }
 
+/// A client that closes is not kept waiting, whatever it is connected by: the
+/// server's clock stands still.
+@test(arguments: [MqttVersion.Mqtt311, .Mqtt5])
+async fn closingTakesNoTime(_ version: MqttVersion) throws {
+    let authority = TestAuthority()
+    try await withClock(MqttServerSettings()) { server, port, _ in
+        var browsers = MqttListener(.v4Loopback, port: 0)
+        browsers.webSocketPath = "/mqtt"
+        var secure = MqttListener(.v4Loopback, port: 0)
+        secure.tls = authority.serverOptions(host: "localhost")
+        var byWebSocket = settings(try server.listen(on: browsers), version)
+        byWebSocket.webSocketPath = "/mqtt"
+        var byTls = settings(try server.listen(on: secure), version)
+        byTls.host = "localhost"
+        byTls.tls = TlsSettings(.Verified, options: authority.clientOptions())
+        for settings in [settings(port, version), byWebSocket, byTls] {
+            // Nor does it wait for its own clock.
+            let clock = TestClock()
+            let endpoint = settings.endpoint
+            let client = try await MqttClient.connect(settings, clock: clock) {
+                let socket = try await WireSocket.connect(to: endpoint)
+                return MqttSocket(socket) { socket.close() }
+            }
+
+            try await withTimeout(.seconds(20)) { await client.close() }
+        }
+    }
+}
+
 /// A last will waits as long as it says, unless its client is back.
 @test
 async fn aLastWillWaits() throws {
@@ -629,6 +658,38 @@ async fn aKeptMessageEndsInTime() throws {
         expect(server.retainedMessages().isEmpty)
         try server.publish(message("b", "y", .AtMostOnce, isRetained: true))
         expect(server.retainedMessages("#").map { $0.topic } == ["b"])
+    }
+}
+
+/// What a session has for a client arrives as the program subscribes, before or
+/// after: none is left behind.
+@test
+async fn aSessionsMessagesAreNotMissedBySubscribing() throws {
+    try await withServer { server, port in
+        var lasting = settings(port, .Mqtt311)
+        lasting.clientID = "lasting"
+        lasting.sessionLifetime = .minutes(1)
+        var client = try await MqttClient.connect(lasting)
+        do {
+            let mine = try await client.subscribe("mine", .ExactlyOnce)
+            _ = mine.qualities
+        }
+
+        for round in 0..<200 {
+            await client.close()
+            try await until { server.clients.allSatisfy { !$0.isConnected } }
+            try server.publish(message("mine", "a\(round)", .ExactlyOnce))
+            try server.publish(message("mine", "b\(round)", .ExactlyOnce))
+            client = try await .connect(lasting)
+            for _ in 0..<(round % 12) {
+                await Task.yield()
+            }
+
+            let mine = try await client.subscribe("mine", .ExactlyOnce)
+            expect((try await take(2, mine)).map { $0.text } == ["a\(round)", "b\(round)"])
+        }
+
+        await client.close()
     }
 }
 

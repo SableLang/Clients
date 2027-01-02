@@ -85,16 +85,18 @@ final class ServerCore {
         }, onCancel: { raw.close() })
     }
 
-    // The client said goodbye, and closes the connection: a WebSocket has more to
-    // say before that, which would find it reset. It has a moment for that.
+    // The client said goodbye. It sees that nothing more comes, and closes the
+    // connection: a WebSocket has more to say before that, which would find it
+    // reset. It has a moment for that.
     async fn linger(_ stream: MqttSocket, _ number: Int) {
         let isStopping = state.withLock { (state: inout CoreState) in
             state.strangers.insert(number)
             return state.isStopping
         }
 
-        if !isStopping {
+        if !isStopping, let finish = stream.finish {
             _ = try? await TimeLimit.run(.seconds(1), sleep) {
+                await finish()
                 while !(try await stream.read(upTo: 65536)).isEmpty { }
             }
         }
