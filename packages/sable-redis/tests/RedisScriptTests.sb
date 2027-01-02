@@ -22,7 +22,7 @@ async fn calls(_ redis: RedisConnection, _ command: String) throws -> Int {
     let stats = (try await redis.execute(RedisCommand("INFO", "commandstats"))).text ?? ""
     for line in stats.lines() {
         if line.hasPrefix("cmdstat_\(command):calls=") {
-            return try Int.parse(line.split(separator: '=')[1].split(separator: ',')[0])
+            return try .parse(line.split(separator: '=')[1].split(separator: ',')[0])
         }
     }
 

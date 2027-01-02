@@ -127,7 +127,7 @@ struct LoadPlan {
     // page of all rows, and not of each parent's.
     const fn mistake() -> String? {
         for include in includes {
-            let load: LoadPlan? = match include {
+            let load = match include {
                 case .One(_, _)          => none
                 case .Many(_, let load)  => load
                 case .Following(let one) => one.load

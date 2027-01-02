@@ -82,7 +82,6 @@ async fn whatCannotBeSharedKeepsAllFromBeingSent() throws {
     let error = await expectThrows(RedisConnectionError.self) { try await late.send() }
     guard case .Closed = require(error) else {
         fail("it is closed")
-        return
     }
 }
 
@@ -114,7 +113,6 @@ async fn itWaitsForRoomOrFailsWhole() throws {
     let error = await expectThrows(RedisConnectionError.self) { try await two.send() }
     guard case .TooManyWaiting(_) = require(error) else {
         fail("there is no room")
-        return
     }
 
     expect(full.waitingCommandCount == 1)

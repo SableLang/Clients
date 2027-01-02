@@ -63,7 +63,7 @@ enum ClusterMerge {
                 for value in values {
                     let own = value.elements ?? []
                     for i in 0..<all.count {
-                        all[i] = all[i].min(other: i < own.count ? own[i].integer ?? 0 : 0)
+                        all[i] = all[i].min(i < own.count ? own[i].integer ?? 0 : 0)
                     }
                 }
 
@@ -74,7 +74,7 @@ enum ClusterMerge {
                 var all = values[0].elements ?? []
                 for value in values[1...] {
                     let own = value.elements ?? []
-                    for i in 0..<all.count.min(other: own.count) {
+                    for i in 0..<all.count.min(own.count) {
                         if let one = all[i].integer, let other = own[i].integer {
                             all[i] = .Integer(one + other)
                         }

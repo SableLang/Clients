@@ -144,12 +144,12 @@ async fn thereAndBack(_ connection: Connection) throws {
 
     expect(try await migrator.migrate(connection, to: versions[0]).count == 1)
     try await isAs(connection, schemas[0])
-    _ = try await connection.execute("INSERT INTO customers (name, note) VALUES ('Ada', 'x'), ('Bill', NULL)")
+    try await connection.execute("INSERT INTO customers (name, note) VALUES ('Ada', 'x'), ('Bill', NULL)")
 
     expect(try await migrator.migrate(connection, to: versions[1]) == ["\(versions[1]) full names and cards"])
     try await isAs(connection, schemas[1])
     expect(try await count(connection, "SELECT count(*) FROM customers WHERE full_name IN ('Ada', 'Bill') AND NOT is_active") == 2)
-    _ = try await connection.execute("INSERT INTO cards (customer_id) SELECT id FROM customers WHERE full_name = 'Ada'")
+    try await connection.execute("INSERT INTO cards (customer_id) SELECT id FROM customers WHERE full_name = 'Ada'")
 
     expect(try await migrator.migrate(connection).count == 1)
     try await isAs(connection, schemas[2])
@@ -184,7 +184,7 @@ async fn newColumns(_ connection: Connection) throws {
     expect(!texts[1].contains("CREATE TABLE") && !texts[2].contains("CREATE TABLE"), "the table is not replaced for this")
     let migrator = try Migrator([Migration("1", "small", sql: texts[0], undo: texts[3]), Migration("2", "full", sql: texts[1], undo: texts[2])])
     _ = try await migrator.migrate(connection, to: "1")
-    _ = try await connection.execute("INSERT INTO things (id, old) VALUES (1, 2)")
+    try await connection.execute("INSERT INTO things (id, old) VALUES (1, 2)")
     _ = try await migrator.migrate(connection)
     let one = require(try await from(FullThing.self).rows().first(on: connection))
     expect(!one.flag && one.small == 0 && one.ratio == 0 && one.share == 0 && one.price == Decimal(0) && one.name.isEmpty && one.data.isEmpty)
@@ -241,7 +241,7 @@ async fn failing(_ connection: Connection) throws {
     expect(await expectThrows(DataError.self) { _ = try await migrator.undo(connection) }?.message.contains("does not say how") == true)
     try await migrator.mark(connection, "3", isApplied: false)
     expect(try await migrator.undo(connection, count: 2) == ["2 loose", "1 good"])
-    _ = try await connection.execute("DROP TABLE last")
+    try await connection.execute("DROP TABLE last")
 }
 
 async fn byCode(_ connection: Connection) throws {
@@ -251,7 +251,7 @@ async fn byCode(_ connection: Connection) throws {
         undo: .Code({ connection in _ = try await connection.execute("DELETE FROM pairs") })
     )
     let broken = Migration("3", "broken", .Code({ connection in
-        _ = try await connection.execute("DELETE FROM pairs")
+        try await connection.execute("DELETE FROM pairs")
         throw DataError(.Other, "no more")
     }))
 
@@ -269,7 +269,7 @@ async fn byScript(_ connection: Connection) throws {
     let migrator = try Migrator([add, more])
     let script = try migrator.script(for: connection.driverName)
     for one in SqlScript(script).statements {
-        _ = try await connection.execute(one.sql)
+        try await connection.execute(one.sql)
     }
 
     expect(try await migrator.status(connection).map { $0.state } == [.Applied, .Applied])

@@ -74,7 +74,7 @@ final class SubscriptionHub {
                 continue
             }
 
-            entry.subscribers = entry.subscribers.filter { ($0.mailbox as AnyObject) !== (mailbox as AnyObject) }
+            entry.subscribers = entry.subscribers.filter { $0.mailbox !== mailbox }
             state.topics[topic] = entry.subscribers.isEmpty ? none : entry
             if entry.subscribers.isEmpty {
                 // Nobody waits for it, and without a connection there is

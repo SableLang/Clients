@@ -120,7 +120,7 @@ async fn anAnswerOutOfPlaceEndsTheConnection(_ answers: U8[][]) throws {
     let messages: FrontendMessage[] = [.Parse(name: "", sql: sql, types: []), .DescribeStatement(""), bind("1"), execute, .Sync]
     let kind = try await played([.Expect(bytes(messages)), .Send(answers.flatMap { $0 })]) { connection -> DataErrorKind? in
         do {
-            _ = try await connection.executeBatch([Statement(sql, [.Int(1)])])
+            try await connection.executeBatch([Statement(sql, [.Int(1)])])
             return none
         } catch {
             return (error as? DataError)?.kind

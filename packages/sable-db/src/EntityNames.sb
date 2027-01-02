@@ -56,7 +56,7 @@ struct EntityNames {
         var all = ""
         var word = ""
         for char in name.toArray() {
-            if char.isLetter || char.isDigit {
+            if char.isLetter || char.isAsciiDigit {
                 word += "\(char)"
             } else {
                 all += all.isEmpty ? uncapitalized(word) : capitalized(word)
@@ -69,7 +69,7 @@ struct EntityNames {
             return "value"
         }
 
-        return first.isDigit ? "value\(all)" : all
+        return first.isAsciiDigit ? "value\(all)" : all
     }
 
     static fn capitalized(_ word: String) -> String {

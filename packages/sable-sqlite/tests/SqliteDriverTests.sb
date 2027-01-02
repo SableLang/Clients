@@ -104,7 +104,7 @@ async fn anErrorAmongRowsComesAfterThem() throws {
 @test
 async fn valuesGoThereAndBack() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE v (it ANY)")
+    try await connection.execute("CREATE TABLE v (it ANY)")
     let date = try Date.parse("2026-12-27")
     let time = try TimeOfDay.parse("18:30:15.25")
     let dateTime = try LocalDateTime.parse("2026-12-27T18:30:15.25")
@@ -152,11 +152,11 @@ async fn valuesGoThereAndBack() throws {
 @test
 async fn aColumnOfDecimalsGivesThem() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE prices (price DECIMAL(10, 2), exact DECIMAL_TEXT, plain TEXT)")
+    try await connection.execute("CREATE TABLE prices (price DECIMAL(10, 2), exact DECIMAL_TEXT, plain TEXT)")
     let long: Decimal = try .parse("12345678901234567890.12345")
     let insert = "INSERT INTO prices VALUES (?, ?, ?)"
-    _ = try await connection.execute(insert, [.Decimal(try Decimal.parse("19.99")), .Decimal(long), .Decimal(long)])
-    _ = try await connection.execute(insert, [.Int(5), .Text("none"), .Null])
+    try await connection.execute(insert, [.Decimal(try Decimal.parse("19.99")), .Decimal(long), .Decimal(long)])
+    try await connection.execute(insert, [.Int(5), .Text("none"), .Null])
     expect(try await connection.query(Decimal.self, "SELECT price FROM prices ORDER BY rowid") == [try .parse("19.99"), try .parse("5")])
     let rows = try await (try await connection.query("SELECT exact, plain FROM prices ORDER BY rowid")).all()
     expect(rows[0].values == [.Decimal(long), .Text("12345678901234567890.12345")])
@@ -214,7 +214,7 @@ async fn severalStatementsInOne() throws {
 @test
 async fn errorsHaveTheirKinds() throws {
     let connection = try await open()
-    _ = try await connection.execute(
+    try await connection.execute(
         "CREATE TABLE a (id INTEGER PRIMARY KEY, u TEXT UNIQUE, n TEXT NOT NULL DEFAULT '', c INT CHECK (c < 10)); CREATE TABLE b (a INT REFERENCES a (id)); CREATE TABLE s (i INTEGER) STRICT; INSERT INTO a VALUES (1, 'u', '', 1)"
     )
     for (sql, kind, state) in [
@@ -242,7 +242,7 @@ async fn errorsHaveTheirKinds() throws {
 @test
 async fn preparedStatements() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE a (x INT)")
+    try await connection.execute("CREATE TABLE a (x INT)")
     let insert = try await connection.prepare("INSERT INTO a VALUES (?)")
     for i in 1...3 {
         expect(try await insert.execute([Parameter(.Int(i))]) == 1)
@@ -252,7 +252,7 @@ async fn preparedStatements() throws {
     let above = try await connection.prepare("SELECT * FROM a WHERE x > ?")
     expect(try await above.query(Int.self, [Parameter(.Int(3))]) == [4, 5])
     // Compiled anew by SQLite where the table has changed.
-    _ = try await connection.execute("ALTER TABLE a ADD COLUMN y INT DEFAULT 1")
+    try await connection.execute("ALTER TABLE a ADD COLUMN y INT DEFAULT 1")
     let rows = try await above.query([.Int(4)])
     expect(rows.columns.count == 2)
     expect((try await rows.all())[0].values == [.Int(5), .Int(1)])
@@ -270,11 +270,11 @@ async fn statementsAreKept(_ count: Int) throws {
     }
 
     // One of a table that changed since.
-    _ = try await connection.execute("CREATE TABLE a (x)")
-    _ = try await connection.execute("INSERT INTO a VALUES (1)")
+    try await connection.execute("CREATE TABLE a (x)")
+    try await connection.execute("INSERT INTO a VALUES (1)")
     let all = "SELECT * FROM a"
     expect((try await (try await connection.query(all)).all())[0].values.count == 1)
-    _ = try await connection.execute("ALTER TABLE a ADD COLUMN y")
+    try await connection.execute("ALTER TABLE a ADD COLUMN y")
     let rows = try await connection.query(all)
     expect(rows.columns.count == 2)
     expect((try await rows.all())[0].values == [.Int(1), .Null])
@@ -284,7 +284,7 @@ async fn statementsAreKept(_ count: Int) throws {
 @test
 async fn batches() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE a (x INT UNIQUE)")
+    try await connection.execute("CREATE TABLE a (x INT UNIQUE)")
     let insert = "INSERT INTO a VALUES (?)"
     expect(try await connection.executeBatch([]) == [])
     let counts = try await connection.executeBatch([
@@ -307,7 +307,7 @@ async fn batches() throws {
     expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM a") == 5)
 
     // What only the end finds is of no statement.
-    _ = try await connection.execute("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)")
+    try await connection.execute("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)")
     let late = await failure { _ = try await connection.executeBatch([Statement("INSERT INTO c VALUES (1)")]) }
     expect(late.statementIndex == none && late.sqlState?.code == "23503", "\(late)")
     expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM c") == 0)
@@ -317,20 +317,20 @@ async fn batches() throws {
 @test(arguments: ["Deferred", "Immediate", "Exclusive"])
 async fn transactions(_ mode: String) throws {
     let connection = try await open("Data Source=:memory:;Transaction Mode=\(mode)")
-    _ = try await connection.execute("CREATE TABLE a (x)")
+    try await connection.execute("CREATE TABLE a (x)")
     let count = "SELECT count(*) FROM a"
     try await connection.transaction { _ in _ = try await connection.execute("INSERT INTO a VALUES (1)") }
     expect(try await connection.queryFirst(Int.self, count) == 1)
     let undone = try await connection.begin(TransactionOptions(isolation: .RepeatableRead))
-    _ = try await connection.execute("INSERT INTO a VALUES (2)")
+    try await connection.execute("INSERT INTO a VALUES (2)")
     try await undone.rollback()
     expect(try await connection.queryFirst(Int.self, count) == 1)
 
     let transaction = try await connection.begin()
     try await transaction.savepoint("one")
-    _ = try await connection.execute("INSERT INTO a VALUES (3)")
+    try await connection.execute("INSERT INTO a VALUES (3)")
     try await transaction.savepoint("two")
-    _ = try await connection.execute("INSERT INTO a VALUES (4)")
+    try await connection.execute("INSERT INTO a VALUES (4)")
     try await transaction.rollback(toSavepoint: "two")
     try await transaction.release(savepoint: "one")
     try await transaction.commit()
@@ -341,14 +341,14 @@ async fn transactions(_ mode: String) throws {
     expect((await failure { _ = try await connection.execute("INSERT INTO a VALUES (5)") }).sqlState?.code == "42501")
     expect(try await connection.queryFirst(Int.self, count) == 2)
     try await reading.commit()
-    _ = try await connection.execute("INSERT INTO a VALUES (6)")
+    try await connection.execute("INSERT INTO a VALUES (6)")
     await connection.close()
 }
 
 @test
 async fn aCommitThatFailsIsRolledBack() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)")
+    try await connection.execute("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)")
     let error = await failure { try await connection.transaction { _ in _ = try await connection.execute("INSERT INTO c VALUES (1)") } }
     expect(error.sqlState?.code == "23503", "\(error)")
     expect(try await connection.queryFirst(Int.self, "SELECT count(*) FROM c") == 0 && connection.isOpen)
@@ -360,10 +360,10 @@ async fn aCommitThatFailsIsRolledBack() throws {
 @test
 async fn aTransactionSqliteEndedIsOver() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE a (x UNIQUE)")
+    try await connection.execute("CREATE TABLE a (x UNIQUE)")
     let error = await failure {
         try await connection.transaction { _ in
-            _ = try await connection.execute("INSERT INTO a VALUES (1)")
+            try await connection.execute("INSERT INTO a VALUES (1)")
             _ = await failure { _ = try await connection.execute("INSERT OR ROLLBACK INTO a VALUES (1)") }
             let next = await failure { _ = try await connection.execute("INSERT INTO a VALUES (2)") }
             expect(next.sqlState == .inFailedTransaction, "\(next)")
@@ -474,7 +474,7 @@ async fn aQuickQueryTurnsSlow() throws {
 
     // In a transaction too, which is not lost by it.
     let transaction = try await connection.begin()
-    _ = try await connection.execute("CREATE TABLE kept (x)")
+    try await connection.execute("CREATE TABLE kept (x)")
     expect(try await connection.queryFirst(Int.self, count, [.Int(5)]) == 5)
     expect(try await connection.queryFirst(Int.self, count, [.Int(300_000)]) == 300_000)
     try await transaction.commit()
@@ -523,13 +523,13 @@ async fn aQuickQueryTurnsSlow() throws {
 @test
 async fn aQuickWriteTurnsSlow() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE TABLE a (x INTEGER PRIMARY KEY, y INT)")
+    try await connection.execute("CREATE TABLE a (x INTEGER PRIMARY KEY, y INT)")
     let many = "INSERT INTO a (y) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) SELECT i FROM n"
     let change = "UPDATE a SET y = y + 1 WHERE x <= ?1 RETURNING x"
     let one = "INSERT INTO a (y) VALUES (?1) RETURNING x"
     let turns = [(false, 1), (false, 1), (false, 200_000), (true, 1), (true, 1), (true, 200_000)]
     for (inTransaction, count) in turns {
-        _ = try await connection.execute("DELETE FROM a")
+        try await connection.execute("DELETE FROM a")
         let transaction = inTransaction ? try await connection.begin() : none
         expect(try await connection.execute(many, [.Int(count)]) == count)
         expect(try await connection.query(Int.self, change, [.Int(count)]).count == count)
@@ -554,21 +554,21 @@ async fn aQuickWriteTurnsSlow() throws {
 async fn aQuickInsertMeetsALock() throws {
     let folder = try Temp.directory()
     let other = try await Connection.open(SqliteDriver(), try file(folder))
-    _ = try await other.execute("CREATE TABLE a (x)")
+    try await other.execute("CREATE TABLE a (x)")
     let hasty = try await Connection.open(SqliteDriver(), try file(folder, "Busy Timeout=0"))
     let insert = "INSERT INTO a VALUES (?1)"
     for i in 0..<3 {
-        _ = try await hasty.execute("BEGIN")
-        _ = try await hasty.execute(insert, [.Int(i)])
-        _ = try await hasty.execute("COMMIT")
+        try await hasty.execute("BEGIN")
+        try await hasty.execute(insert, [.Int(i)])
+        try await hasty.execute("COMMIT")
     }
 
-    _ = try await other.execute("BEGIN IMMEDIATE")
-    _ = try await hasty.execute("BEGIN")
+    try await other.execute("BEGIN IMMEDIATE")
+    try await hasty.execute("BEGIN")
     expect((await failure { _ = try await hasty.execute(insert, [.Int(3)]) }).kind == .Conflict)
-    _ = try await other.execute("COMMIT")
+    try await other.execute("COMMIT")
     expect(try await hasty.execute(insert, [.Int(4)]) == 1)
-    _ = try await hasty.execute("COMMIT")
+    try await hasty.execute("COMMIT")
     expect(try await other.query(Int.self, "SELECT x FROM a ORDER BY x") == [0, 1, 2, 4])
     await other.close()
     await hasty.close()
@@ -580,7 +580,7 @@ async fn aQuickInsertMeetsALock() throws {
 async fn aQuickQueryMeetsALock() throws {
     let folder = try Temp.directory()
     let writer = try await Connection.open(SqliteDriver(), try file(folder))
-    _ = try await writer.execute("CREATE TABLE a (x)")
+    try await writer.execute("CREATE TABLE a (x)")
     let hasty = try await Connection.open(SqliteDriver(), try file(folder, "Busy Timeout=0"))
     let sql = "SELECT count(*) FROM a"
     for _ in 0..<3 {
@@ -604,15 +604,15 @@ async fn aQuickQueryMeetsALock() throws {
     }
 
     _ = await isReady.receive()
-    _ = try await writer.execute("BEGIN EXCLUSIVE")
-    _ = try await writer.execute("INSERT INTO a VALUES (1)")
+    try await writer.execute("BEGIN EXCLUSIVE")
+    try await writer.execute("INSERT INTO a VALUES (1)")
     isLocked.send(true)
     expect((await failure { _ = try await hasty.queryFirst(Int.self, sql) }).kind == .Conflict)
     for _ in 0..<200 {
         await Task.yield()
     }
 
-    _ = try await writer.execute("COMMIT")
+    try await writer.execute("COMMIT")
     expect(await waiting.value == .Some(1))
     await hasty.close()
     await writer.close()
@@ -625,21 +625,21 @@ async fn aKeptStatementSeesAChangedTable() throws {
     let folder = try Temp.directory()
     let one = try await Connection.open(SqliteDriver(), try file(folder))
     let other = try await Connection.open(SqliteDriver(), try file(folder))
-    _ = try await one.execute("CREATE TABLE a (x TEXT)")
-    _ = try await one.execute("INSERT INTO a VALUES ('1.50')")
+    try await one.execute("CREATE TABLE a (x TEXT)")
+    try await one.execute("INSERT INTO a VALUES ('1.50')")
     for _ in 0..<3 {
         expect(try await one.query("SELECT * FROM a").all()[0].values == [.Text("1.50")])
     }
 
     for connection in [one, other] {
-        _ = try await connection.execute("DROP TABLE a")
-        _ = try await connection.execute("CREATE TABLE a (y DECIMAL, z INT)")
-        _ = try await connection.execute("INSERT INTO a VALUES ('2.5', 3)")
+        try await connection.execute("DROP TABLE a")
+        try await connection.execute("CREATE TABLE a (y DECIMAL, z INT)")
+        try await connection.execute("INSERT INTO a VALUES ('2.5', 3)")
         let row = try await one.query("SELECT * FROM a").all()[0]
         expect(row.columns.map { $0.name } == ["y", "z"] && row.values == [.Decimal(try Decimal.parse("2.5")), .Int(3)])
-        _ = try await one.execute("DROP TABLE a")
-        _ = try await one.execute("CREATE TABLE a (x TEXT)")
-        _ = try await one.execute("INSERT INTO a VALUES ('1.50')")
+        try await one.execute("DROP TABLE a")
+        try await one.execute("CREATE TABLE a (x TEXT)")
+        try await one.execute("INSERT INTO a VALUES ('1.50')")
         expect(try await one.query("SELECT * FROM a").all()[0].values == [.Text("1.50")])
     }
 
@@ -665,9 +665,9 @@ async fn endlessRowsAreLetGoOf() throws {
 async fn twoWritersWaitOrFail() throws {
     let folder = try Temp.directory()
     let first = try await Connection.open(SqliteDriver(), try file(folder, "Journal Mode=Wal"))
-    _ = try await first.execute("CREATE TABLE a (x)")
+    try await first.execute("CREATE TABLE a (x)")
     let transaction = try await first.begin()
-    _ = try await first.execute("INSERT INTO a VALUES (1)")
+    try await first.execute("INSERT INTO a VALUES (1)")
 
     // Fails at once, or after so long; reading goes on.
     for timeout in [0, 20] {
@@ -726,7 +726,7 @@ async fn cancelled(after time: Duration, _ work: @escaping @Sendable async () th
 async fn waitingForALockIsCancelled() throws {
     let folder = try Temp.directory()
     let first = try await Connection.open(SqliteDriver(), try file(folder))
-    _ = try await first.execute("CREATE TABLE a (x)")
+    try await first.execute("CREATE TABLE a (x)")
     let transaction = try await first.begin()
     let source = try DataSource(driver: SqliteDriver(), connectionString: try file(folder, "Busy Timeout=3600000"), options: PoolOptions(maximumCount: 1))
     for turn in 0..<20 {
@@ -745,18 +745,18 @@ async fn waitingForALockIsCancelled() throws {
 async fn aCancelledWriteIsWhole() throws {
     let source = try DataSource(driver: SqliteDriver(), connectionString: try ConnectionString.parse("Data Source=whole;Mode=Memory;Cache=Shared"), options: PoolOptions(maximumCount: 1))
     let batch = (0..<20000).map { _ in Statement("INSERT INTO a VALUES (1)") }
-    _ = try await source.execute("CREATE TABLE a (x)")
+    try await source.execute("CREATE TABLE a (x)")
     for turn in 0..<20 {
         let outcome = try await cancelled(after: .microseconds(turn * 200)) {
             try await source.withConnection { _ = try await $0.executeBatch(batch) }
         }
         let count = (try await source.query(Int.self, "SELECT count(*) FROM a"))[0]
         expect(count == (outcome == "ended" ? 20000 : 0), "\(outcome), and \(count) were written")
-        _ = try await source.execute("DELETE FROM a")
+        try await source.execute("DELETE FROM a")
         expect(try await cancelled(after: .microseconds(turn * 200)) {
             try await source.transaction { transaction in
-                _ = try await transaction.connection.execute("INSERT INTO a VALUES (2)")
-                _ = try await transaction.connection.execute("INSERT INTO a \(numbers(1_000_000_000_000)) SELECT i FROM n")
+                try await transaction.connection.execute("INSERT INTO a VALUES (2)")
+                try await transaction.connection.execute("INSERT INTO a \(numbers(1_000_000_000_000)) SELECT i FROM n")
             }
         } == "cancelled")
 
@@ -776,7 +776,7 @@ async fn filesAndHowTheyAreOpened() throws {
     expect(try await made.queryFirst(Int.self, "PRAGMA synchronous") == 1)
     expect(try await made.queryFirst(Int.self, "PRAGMA recursive_triggers") == 1)
     expect(try await made.queryFirst(Int.self, "PRAGMA foreign_keys") == 0)
-    _ = try await made.execute("CREATE TABLE a (x)")
+    try await made.execute("CREATE TABLE a (x)")
     await made.close()
     let reading = try await Connection.open(SqliteDriver(), try file(folder, "Mode=ReadOnly"))
     expect(try await reading.queryFirst(Int.self, "SELECT count(*) FROM a") == 0)
@@ -794,7 +794,7 @@ async fn filesAndHowTheyAreOpened() throws {
 async fn databasesInMemory() throws {
     // One of its own for each connection.
     let alone = try await open()
-    _ = try await alone.execute("CREATE TABLE a (x)")
+    try await alone.execute("CREATE TABLE a (x)")
     let other = try await open()
     expect((await failure { _ = try await other.execute("SELECT * FROM a") }).sqlState?.code == "42P01")
     await other.close()
@@ -803,7 +803,7 @@ async fn databasesInMemory() throws {
     // One by its name for a whole pool, and another by another.
     let source = try DataSource(driver: SqliteDriver(), connectionString: try ConnectionString.parse("Data Source=a pool/ä;Mode=Memory;Cache=Shared"), options: PoolOptions(maximumCount: 4))
     try await source.withConnection { first in
-        _ = try await first.execute("CREATE TABLE a (x)")
+        try await first.execute("CREATE TABLE a (x)")
         var tasks: Task<Bool>[] = []
         for i in 0..<20 {
             tasks.append(Task.spawn { (try? await source.execute("INSERT INTO a VALUES (?)", [.Int(i)])) == 1 })
@@ -826,12 +826,12 @@ async fn databasesInMemory() throws {
 @test
 async fn aPooledConnectionIsReset() throws {
     let source = try DataSource(driver: SqliteDriver(), connectionString: try ConnectionString.parse("Data Source=:memory:"), options: PoolOptions(maximumCount: 1))
-    _ = try await source.execute("CREATE TABLE kept (x)")
+    try await source.execute("CREATE TABLE kept (x)")
     for sql in [
         "BEGIN; INSERT INTO kept VALUES (1)", "PRAGMA foreign_keys = OFF", "PRAGMA query_only = ON", "ATTACH ':memory:' AS \"o\"\"ther\"",
         "CREATE TEMP TABLE \"left \"\"over\" (x PRIMARY KEY, y); CREATE TEMP VIEW v AS SELECT 1; CREATE TEMP TRIGGER t AFTER INSERT ON kept BEGIN SELECT 1; END; CREATE VIRTUAL TABLE temp.words USING fts5(word)",
     ] {
-        _ = try await source.execute(sql)
+        try await source.execute(sql)
         let state = "SELECT (SELECT count(*) FROM kept) || (SELECT count(*) FROM pragma_database_list WHERE seq > 1) || (SELECT count(*) FROM temp.sqlite_schema WHERE name NOT LIKE 'sqlite_%') || (SELECT * FROM pragma_foreign_keys) || (SELECT * FROM pragma_query_only)"
         expect(try await source.query(String.self, state) == ["00010"], "after \(sql)")
     }
@@ -844,9 +844,9 @@ async fn aPooledConnectionIsReset() throws {
 @test
 async fn whatTheBundledCopyHas() throws {
     let connection = try await open()
-    _ = try await connection.execute("CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('the quick fox'), ('a slow snail')")
+    try await connection.execute("CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('the quick fox'), ('a slow snail')")
     expect(try await connection.query(String.self, "SELECT body FROM docs WHERE docs MATCH 'quick'") == ["the quick fox"])
-    _ = try await connection.execute("CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1); INSERT INTO boxes VALUES (1, 0, 5), (2, 8, 9)")
+    try await connection.execute("CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1); INSERT INTO boxes VALUES (1, 0, 5), (2, 8, 9)")
     expect(try await connection.query(Int.self, "SELECT id FROM boxes WHERE x1 < 6") == [1])
     expect(try await connection.queryFirst(Int.self, "SELECT json_extract('{\"a\": [1, 7]}', '$.a[1]')") == 7)
     await connection.close()

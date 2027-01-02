@@ -41,7 +41,7 @@ public union ScramChannelBinding: Sendable {
     /// in place of MD5 and SHA-1. None where the signature has no one hash
     /// function, as Ed25519's has not, for which RFC 5929 says nothing.
     public static fn endPoint(of certificate: Certificate) -> U8[]? {
-        let hash: HashAlgorithm? = match certificate.signatureAlgorithm {
+        let hash = match certificate.signatureAlgorithm {
             case .Ecdsa(let hash)         => hash
             case .RsaPkcs1(let hash)      => hash
             case .RsaPss(let hash, _, _)  => hash

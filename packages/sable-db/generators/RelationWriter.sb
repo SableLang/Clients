@@ -11,13 +11,13 @@ struct RelationWriter {
     static fn relations(of declaration: Declaration, _ types: inout TypeWriter, _ output: inout Output) -> String {
         let db = types.qualifier("Db")
         let text = TextBuilder()
-        text.appendLine("        var relations: \(db)EntityRelation[] = []")
+        text.writeLine("        var relations: \(db)EntityRelation[] = []")
         for property in declaration.properties {
             for attribute in property.attributes {
                 // One that is stored is an error of the columns'.
                 if names.contains(attribute.name) && property.isComputed {
                     if let made = relation(attribute, property, declaration, &types, &output) {
-                        text.appendLine("        relations.append(\(db)EntityRelation(\(literal(property.name)), \(made)))")
+                        text.writeLine("        relations.append(\(db)EntityRelation(\(literal(property.name)), \(made)))")
                     }
                 }
             }

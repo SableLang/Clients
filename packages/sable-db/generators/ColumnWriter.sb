@@ -18,7 +18,7 @@ struct ColumnWriter {
 
     static fn columns(of declaration: Declaration, _ isAsWritten: Bool, _ types: inout TypeWriter, _ output: inout Output) -> (columns: String, values: String) {
         var writer = ColumnWriter(db: types.qualifier("Db"), isAsWritten: isAsWritten)
-        writer.text.appendLine("        var columns: \(writer.db)EntityColumn[] = []")
+        writer.text.writeLine("        var columns: \(writer.db)EntityColumn[] = []")
         for field in declaration.fields {
             writer.write(field, &types, &output)
         }
@@ -55,10 +55,10 @@ struct ColumnWriter {
                 }
             }
 
-            text.appendLine(
+            text.writeLine(
                 "        columns.append(contentsOf: \(db)EntityColumn.embedded(\(types.source(type)).embeddedColumns(), in: \(literal(field.name)), named: \(literal(name)), isOptional: \(isOptional)))"
             )
-            values.appendLine("        values.append(contentsOf: try \(db)ColumnValue.embedded(self.\(field.name)))")
+            values.writeLine("        values.append(contentsOf: try \(db)ColumnValue.embedded(self.\(field.name)))")
             return
         }
 
@@ -87,8 +87,8 @@ struct ColumnWriter {
             more += ", isVersion: true"
         }
 
-        text.appendLine("        columns.append(\(db)EntityColumn(\(literal(field.name)), \(literal(name)), \(kind)\(more)))")
-        values.appendLine("        values.append(\(value(field, type, column, isOptional)))")
+        text.writeLine("        columns.append(\(db)EntityColumn(\(literal(field.name)), \(literal(name)), \(kind)\(more)))")
+        values.writeLine("        values.append(\(value(field, type, column, isOptional)))")
     }
 
     // The field's value as a DataValue: of the types those have a case for made

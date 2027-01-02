@@ -40,8 +40,8 @@ public final class RespReader<R: AsyncReader> {
     /// The next reply, or push; `ClosedMidway` where the connection ends first.
     public fn next() async throws(WireError) -> RedisValue {
         while true {
-            let held = source.bufferedByteCount.min(other: source.maximumByteCount)
-            let bytes = try await source.peekBytes(decoder.neededByteCount.max(other: held))
+            let held = source.bufferedByteCount.min(source.maximumByteCount)
+            let bytes = try await source.peekBytes(decoder.neededByteCount.max(held))
             if let (value, count) = try decoder.next(bytes) {
                 _ = try await source.readBytes(count)
                 return value

@@ -108,7 +108,7 @@ package struct BinaryFormat {
                     return none
                 }
 
-                buffer.writeI64(I64(try microseconds(it.date, it.timeOfDay)))
+                buffer.writeI64(I64(try microseconds(it.date, it.time)))
             }
             case .Interval(let it) => {
                 if type != PostgresType.interval {

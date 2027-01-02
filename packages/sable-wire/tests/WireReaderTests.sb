@@ -18,13 +18,13 @@ final class Faulty: AsyncReader {
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
-        mostAsked = mostAsked.max(other: count)
+        mostAsked = mostAsked.max(count)
         if failsAfter == 0 {
             failsAfter = none
             throw .Canceled
         }
 
-        let given = bytes.prefix(count.min(other: failsAfter ?? count)).toArray()
+        let given = bytes.prefix(count.min(failsAfter ?? count)).toArray()
         bytes = bytes[given.count...].toArray()
         failsAfter = failsAfter.map { $0 - given.count }
         return given

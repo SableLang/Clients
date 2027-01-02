@@ -80,7 +80,6 @@ async fn channelsPatternsAndShards() throws {
     expect((try await events.next()) == .Message(RedisMessage { channel: "a", pattern: none, payload: "1".utf8Bytes() }))
     guard let second = try await events.next(), case .Message(let bytes) = second else {
         fail("there is a second")
-        return
     }
 
     expect(bytes.channel == "b" && bytes.text == none && bytes.payload == [0xff] && bytes.value(as: Int.self) == none)

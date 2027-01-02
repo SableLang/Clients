@@ -30,7 +30,7 @@ struct Line {
 /// is nobody's.
 async fn shop() throws -> Connection {
     let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
-    _ = try await connection.execute(
+    try await connection.execute(
         """
         CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT REFERENCES customers (id), total INT NOT NULL);

@@ -46,7 +46,7 @@ fn commands(_ b: Bencher) {
     var buffer = ByteBuffer()
     b.itemsPerIteration = 1000
     b.iterate {
-        buffer.clear()
+        buffer.removeAll(keepingCapacity: true)
         for _ in 0..<1000 {
             RedisCommand("SET", "a key", "0123456789abcdef").encode(into: &buffer)
         }

@@ -31,6 +31,5 @@ fn aServerDemandsACertificateOnlyWhenAsked() throws {
 
     guard case .Required(_) = authority.serverOptions(host: "localhost", demandsClientCertificate: true).clientAuthentication else {
         fail("it was asked to")
-        return
     }
 }

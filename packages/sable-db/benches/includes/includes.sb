@@ -66,7 +66,7 @@ async fn shop() throws -> Connection {
         "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO orders SELECT i, i % 100 + 1, i * 10, 'note ' || i FROM n",
         "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO lines SELECT i, i % 1000 + 1, 'part ' || i FROM n",
     ] {
-        _ = try await connection.execute(sql)
+        try await connection.execute(sql)
     }
 
     return connection

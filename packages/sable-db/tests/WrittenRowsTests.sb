@@ -127,7 +127,7 @@ async fn create(_ connection: Connection, isPostgres: Bool) throws {
         status TEXT NOT NULL, last TEXT, home_street TEXT NOT NULL, home_number INTEGER, work_street TEXT, work_number INTEGER, made_by TEXT NOT NULL DEFAULT 'database')
         """,
     ] {
-        _ = try await connection.execute("CREATE TABLE \(table)")
+        try await connection.execute("CREATE TABLE \(table)")
     }
 }
 

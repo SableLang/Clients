@@ -63,7 +63,6 @@ fn numbersComeBackAsTheyWere() throws {
         let number = Decimal(generator.next() % 2 == 0 ? whole : -whole, scale: Int(generator.next() % 29))
         guard let bytes = try BinaryFormat.encode(.Decimal(number), as: 1700), case .Some(.Decimal(let back)) = read(1700, bytes) else {
             fail("\(number) was not read")
-            return
         }
 
         expect("\(back)" == "\(number)")

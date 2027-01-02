@@ -42,20 +42,20 @@ struct EntityOutline {
         types.append(type)
         let known = column.databaseType.lowercased()
         if column.type == none {
-            columns.appendLine("    /// The database does not say what it holds.")
+            columns.writeLine("    /// The database does not say what it holds.")
         } else if type == "String" && !known.contains("char") && !known.contains("text") && !known.contains("clob") {
-            columns.appendLine("    /// `\(column.databaseType.replacing("\n", with: " "))` in the database.")
+            columns.writeLine("    /// `\(column.databaseType.replacing("\n", with: " "))` in the database.")
         }
 
         // A key by a function, such as a UUID, is the database's to make; what
         // any other column has a default for, a program may give.
         let isMade = column.counting != none || isKey && column.defaultValue?.contains("(") == true
         if isKey {
-            columns.appendLine(isMade || column.computed != none ? "    @key(.OnInsert)" : "    @key")
+            columns.writeLine(isMade || column.computed != none ? "    @key(.OnInsert)" : "    @key")
         } else if column.computed != none {
-            columns.appendLine("    @generated(.Always)")
+            columns.writeLine("    @generated(.Always)")
         } else if isMade {
-            columns.appendLine("    @generated(.OnInsert)")
+            columns.writeLine("    @generated(.OnInsert)")
         }
 
         var said = EntityNames.isMadeOf(field, column.name) ? [] : ["name: \(EntityOutline.literal(column.name))"]
@@ -71,11 +71,11 @@ struct EntityOutline {
         }
 
         if !said.isEmpty {
-            columns.appendLine("    @column(\(said.joined(separator: ", ")))")
+            columns.writeLine("    @column(\(said.joined(separator: ", ")))")
         }
 
-        columns.appendLine("    public var \(field): \(type)\(column.isOptional && !isKey ? "?" : "")")
-        columns.appendLine("")
+        columns.writeLine("    public var \(field): \(type)\(column.isOptional && !isKey ? "?" : "")")
+        columns.writeLine("")
     }
 
     fn place(_ column: String) -> Int? => table.columns.firstIndex { $0.name == column }
@@ -85,56 +85,56 @@ struct EntityOutline {
 
     mutating fn relate(_ attribute: String, _ name: String, _ type: String) {
         let free = EntityNames.free(EntityNames.reserved.contains(name) ? "\(name)Value" : name, &taken)
-        relations.appendLine("    @\(attribute)")
-        relations.appendLine("    public var \(free): \(type) => inQuery()")
-        relations.appendLine("")
+        relations.writeLine("    @\(attribute)")
+        relations.writeLine("    public var \(free): \(type) => inQuery()")
+        relations.writeLine("")
     }
 
     // That a struct has by itself is its module's alone.
     fn initializer() -> String {
         let all = TextBuilder()
-        all.appendLine("    public init(")
+        all.writeLine("    public init(")
         for i in 0..<fields.count {
             let column = table.columns[i]
-            all.appendLine("        \(fields[i]): \(types[i])\(column.isOptional && !keys.contains(column.name) ? "?" : "")\(i + 1 < fields.count ? "," : "")")
+            all.writeLine("        \(fields[i]): \(types[i])\(column.isOptional && !keys.contains(column.name) ? "?" : "")\(i + 1 < fields.count ? "," : "")")
         }
 
-        all.appendLine("    ) {")
+        all.writeLine("    ) {")
         for field in fields {
-            all.appendLine("        self.\(field) = \(field)")
+            all.writeLine("        self.\(field) = \(field)")
         }
 
-        all.appendLine("    }")
+        all.writeLine("    }")
         return all.build()
     }
 
     fn text(module name: String) -> String {
         let all = TextBuilder()
-        all.appendLine("module \(name)")
-        all.appendLine("")
+        all.writeLine("module \(name)")
+        all.writeLine("")
         if keys.isEmpty {
-            all.appendLine("// The table '\(table.name.replacing("\n", with: " "))' has no key, which an entity needs, so there is none for it.")
+            all.writeLine("// The table '\(table.name.replacing("\n", with: " "))' has no key, which an entity needs, so there is none for it.")
             return all.build()
         }
 
-        all.appendLine("import Db")
+        all.writeLine("import Db")
         if types.contains("Decimal") {
-            all.appendLine("import Sable.Math")
+            all.writeLine("import Sable.Math")
         }
 
-        all.appendLine("import Sable.Serialize")
+        all.writeLine("import Sable.Serialize")
         if ["Date", "TimeOfDay", "LocalDateTime", "UtcDateTime", "Duration"].contains(where: { types.contains($0) }) {
-            all.appendLine("import Sable.Time")
+            all.writeLine("import Sable.Time")
         }
 
-        all.appendLine("")
+        all.writeLine("")
         let schema = table.schema.map { ", schema: \(EntityOutline.literal($0))" } ?? ""
-        all.appendLine("@entity(table: \(EntityOutline.literal(table.name))\(schema))")
-        all.appendLine("@derive(Serializable, Equatable, Debug)")
-        all.appendLine("public struct \(type) {")
+        all.writeLine("@entity(table: \(EntityOutline.literal(table.name))\(schema))")
+        all.writeLine("@derive(Serializable, Equatable, Debug)")
+        all.writeLine("public struct \(type) {")
         all.append((columns.build() + relations.build() + initializer()).trimmedEnd())
-        all.appendLine("")
-        all.appendLine("}")
+        all.writeLine("")
+        all.writeLine("}")
         return all.build()
     }
 

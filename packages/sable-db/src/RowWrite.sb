@@ -265,7 +265,7 @@ public struct RowWrite {
             // A batch in a transaction is not taken back alone.
             try await RowWrite.atomically(connection) { _ = try await connection.executeBatch(statements) }
         } else {
-            _ = try await connection.executeBatch(statements)
+            try await connection.executeBatch(statements)
         }
     }
 
@@ -340,15 +340,15 @@ public struct RowWrite {
             return try await connection.transaction { _ in try await work() }
         }
 
-        _ = try await connection.execute("SAVEPOINT sable_write")
+        try await connection.execute("SAVEPOINT sable_write")
         do {
             let made = try await work()
-            _ = try await connection.execute("RELEASE SAVEPOINT sable_write")
+            try await connection.execute("RELEASE SAVEPOINT sable_write")
             return made
         } catch {
             await withTaskCancellationShield {
-                _ = try? await connection.execute("ROLLBACK TO SAVEPOINT sable_write")
-                _ = try? await connection.execute("RELEASE SAVEPOINT sable_write")
+                try? await connection.execute("ROLLBACK TO SAVEPOINT sable_write")
+                try? await connection.execute("RELEASE SAVEPOINT sable_write")
             }
 
             throw error

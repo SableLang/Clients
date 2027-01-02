@@ -69,7 +69,7 @@ struct NumericFormat {
         }
 
         if whole == 0 {
-            return Decimal(0, scale: shown.min(other: 28))
+            return Decimal(0, scale: shown.min(28))
         }
 
         var places = (count - 1 - weight) * 4
@@ -90,7 +90,7 @@ struct NumericFormat {
             return none
         }
 
-        while places < shown.min(other: 28) && whole <= limit / 10 {
+        while places < shown.min(28) && whole <= limit / 10 {
             whole *= 10
             places += 1
         }

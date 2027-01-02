@@ -54,7 +54,7 @@ struct MigrationRun {
     async fn makeHistory() throws {
         // PostgreSQL says it is there already as a notice; it need not.
         if !(try await dialect.hasTable(table, on: connection)) {
-            _ = try await connection.execute(Self.history(table, dialect))
+            try await connection.execute(Self.history(table, dialect))
         }
     }
 
@@ -77,7 +77,7 @@ struct MigrationRun {
     async fn add(_ migration: Migration, isFinished: Bool, place: Int? = none) throws {
         let next = try await connection.queryFirst(Int.self, "SELECT coalesce(max(place), 0) + 1 FROM \(SchemaText.quoted(table))") ?? 1
         let checksum: DataValue = migration.checksum == none ? .Null : .Text(migration.checksum!)
-        _ = try await connection.execute(
+        try await connection.execute(
             statement(
                 "INSERT INTO \(SchemaText.quoted(table)) (version, name, checksum, place, applied_at, is_finished) VALUES (",
                 [.Text(migration.version), .Text(migration.name), checksum, .Int(place ?? next), .Timestamp(Self.kept(now())), .Bool(isFinished)], ")"
@@ -96,7 +96,7 @@ struct MigrationRun {
     }
 
     async fn setFinished(_ version: String, _ isFinished: Bool) throws {
-        _ = try await connection.execute(
+        try await connection.execute(
             statement("UPDATE \(SchemaText.quoted(table)) SET is_finished = \(isFinished ? "TRUE" : "FALSE") WHERE version = ", [.Text(version)])
         )
     }
@@ -173,7 +173,7 @@ struct MigrationRun {
                 for i in 0..<statements.count {
                     place.statement = i + 1
                     place.line = statements[i].line
-                    _ = try await connection.execute(statements[i].sql)
+                    try await connection.execute(statements[i].sql)
                     place.done = i + 1
                 }
 

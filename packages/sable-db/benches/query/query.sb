@@ -28,8 +28,8 @@ let large = "SELECT \"t\".\"id\", \"t\".\"customer_id\" AS \"customerId\", \"t\"
 
 async fn shop() throws -> Connection {
     let connection = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
-    _ = try await connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, total INT NOT NULL, note TEXT NOT NULL)")
-    _ = try await connection.execute(
+    try await connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT, total INT NOT NULL, note TEXT NOT NULL)")
+    try await connection.execute(
         "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO orders SELECT i, i % 7, i * 10, 'note ' || i FROM n"
     )
     return connection

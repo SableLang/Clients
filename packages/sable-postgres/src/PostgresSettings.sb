@@ -6,6 +6,7 @@ import Sable.Data
 import Sable.IO
 import Sable.Net
 import Sable.Net.Tls
+import Sable.Text
 import Sable.Time
 import Wire
 

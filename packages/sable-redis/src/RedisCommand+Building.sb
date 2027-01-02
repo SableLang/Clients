@@ -76,5 +76,5 @@ extension Duration {
     var wholeMilliseconds: Int => totalMilliseconds + (totalNanoseconds > totalMilliseconds * 1_000_000 ? 1 : 0)
 
     // For a wait, which 0 would make one without end.
-    var waitedMilliseconds: Int => wholeMilliseconds.max(other: 1)
+    var waitedMilliseconds: Int => wholeMilliseconds.max(1)
 }

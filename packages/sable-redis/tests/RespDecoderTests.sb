@@ -165,7 +165,7 @@ fn aLongReplyInPieces() throws {
     var given = 0
     var value: RedisValue? = none
     while value == none {
-        given = (given + 16).min(other: bytes.count)
+        given = (given + 16).min(bytes.count)
         value = (try decoder.next(bytes[0..<given]))?.0
     }
 
@@ -233,7 +233,7 @@ fn encoded(_ value: RedisValue) -> U8[] {
 fn anyValue(_ depth: Int) -> Gen<RedisValue> {
     let bytes = Gen.arbitrary(U8[].self)
     let plain: Gen<RedisValue>[] = [
-        .always(.Null), Gen.arbitrary(Int.self).map { .Integer($0) }, Gen.arbitrary(Bool.self).map { .Boolean($0) }, Gen.finite().map { .Double($0) },
+        .always(.Null), Gen.arbitrary(Int.self).map { .Integer($0) }, Gen.arbitrary(Bool.self).map { .Boolean($0) }, Gen<F64>.finite().map { .Double($0) },
         bytes.map { .Bulk($0[0...]) }, bytes.map { .Verbatim(format: "mkd", $0[0...]) }, Gen.arbitrary(Int.self).map { .BigNumber(BigInt($0) * BigInt($0)) },
         Gen.arbitrary(Int.self).map { .Error(RedisError("ERR number \($0)")) },
     ]

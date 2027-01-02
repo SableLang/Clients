@@ -171,7 +171,7 @@ public struct SqliteMigrations: MigrationDialect {
     /// for a moment. That they all lead somewhere is looked at in the end.
     public async fn transaction(on connection: Connection, _ body: async () throws -> ()) throws {
         let isHeld = try await connection.queryFirst(Int.self, "PRAGMA foreign_keys") == 1
-        _ = try await connection.execute("PRAGMA foreign_keys = OFF")
+        try await connection.execute("PRAGMA foreign_keys = OFF")
         do {
             try await connection.transaction { _ in
                 let before = try await Self.broken(connection)
@@ -183,14 +183,14 @@ public struct SqliteMigrations: MigrationDialect {
             }
         } catch {
             if isHeld {
-                _ = try? await connection.execute("PRAGMA foreign_keys = ON")
+                try? await connection.execute("PRAGMA foreign_keys = ON")
             }
 
             throw error
         }
 
         if isHeld {
-            _ = try await connection.execute("PRAGMA foreign_keys = ON")
+            try await connection.execute("PRAGMA foreign_keys = ON")
         }
     }
 

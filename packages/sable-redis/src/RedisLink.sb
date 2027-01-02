@@ -236,7 +236,7 @@ final class RedisLink {
                     // The room of a long one is not kept.
                     output = ByteBuffer()
                 } else {
-                    output.clear()
+                    output.removeAll(keepingCapacity: true)
                 }
             } catch {
                 // The reader ends by it.

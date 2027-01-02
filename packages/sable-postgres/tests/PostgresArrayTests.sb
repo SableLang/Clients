@@ -36,7 +36,6 @@ fn whatIsWrittenIsReadBack() throws {
     for text in ["", "NULL", "a,b", "{}", "\\", "\"", "\\\"", " x ", "é\n"] {
         guard case .Text(let array) = PostgresArray.value([.Text(text), .Null]) else {
             fail("no text")
-            return
         }
 
         expect(try PostgresArray.elements(of: array) == [text, none])

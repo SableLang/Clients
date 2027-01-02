@@ -27,7 +27,7 @@ struct RespNumber {
             isDigit(one) || one == 0x2B || one == 0x2D || one == 0x2E || one == 0x65 || one == 0x45
         }
 
-        return isNumber ? try? F64.parse(utf8: bytes) : none
+        return isNumber ? try? .parse(utf8: bytes) : none
     }
 
     // How many there are of what follows: digits alone.

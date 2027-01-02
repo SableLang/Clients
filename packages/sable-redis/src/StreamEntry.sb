@@ -18,9 +18,5 @@ public struct StreamEntry<V: Sendable>: Sendable {
     }
 
     /// The value of the first field of the name.
-    public subscript(name: String) -> V? {
-        get {
-            return fields.first { $0.name == name }?.value
-        }
-    }
+    public subscript(name: String) -> V? => fields.first { $0.name == name }?.value
 }

@@ -5,7 +5,7 @@ module Db
 public struct QueryGroup<K, T> {
     /// What the rows are grouped by, or a part of it: `$0.key.year`.
     @expressionOnly("it is there in a query's closures alone")
-    public var key: K { get { return inQuery() } }
+    public var key: K => inQuery()
 
     /// How many rows there are, or how many are as the closure says.
     @expressionOnly("it is there in a query's closures alone")

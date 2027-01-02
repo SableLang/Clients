@@ -51,17 +51,13 @@ struct SqliteDefinition {
     var isCountedOnce: Bool => tokens.contains { $0.word == "AUTOINCREMENT" && $0.depth == 1 }
 
     // What the index is of, each without its direction.
-    var terms: String[] {
-        get {
-            return parts.map { part in
-                var last = part.upperBound - 1
-                if last > part.lowerBound && (tokens[last].word == "ASC" || tokens[last].word == "DESC") {
-                    last -= 1
-                }
-
-                return slice(tokens[part.lowerBound].start, tokens[last].end)
-            }
+    var terms: String[] => parts.map { part in
+        var last = part.upperBound - 1
+        if last > part.lowerBound && (tokens[last].word == "ASC" || tokens[last].word == "DESC") {
+            last -= 1
         }
+
+        return slice(tokens[part.lowerBound].start, tokens[last].end)
     }
 
     // The rows a partial index is of.

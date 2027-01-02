@@ -84,15 +84,11 @@ public union RedisValue: Sendable {
     }
 
     /// The bytes of a text; none for what is no text.
-    public var bytes: U8[:]? {
-        get {
-            return match bare {
-                case .Simple(let bytes)      => bytes
-                case .Bulk(let bytes)        => bytes
-                case .Verbatim(_, let bytes) => bytes
-                case _                       => none
-            }
-        }
+    public var bytes: U8[:]? => match bare {
+        case .Simple(let bytes)      => bytes
+        case .Bulk(let bytes)        => bytes
+        case .Verbatim(_, let bytes) => bytes
+        case _                       => none
     }
 
     /// The text; none for what is no text, or is not UTF-8.
@@ -110,37 +106,25 @@ public union RedisValue: Sendable {
     }
 
     /// The number, also where it was sent as text.
-    public var double: F64? {
-        get {
-            return match bare {
-                case .Double(let value)  => value
-                case .Integer(let value) => F64(value)
-                case _                   => bytes.flatMap { RespNumber.double($0) }
-            }
-        }
+    public var double: F64? => match bare {
+        case .Double(let value)  => value
+        case .Integer(let value) => F64(value)
+        case _                   => bytes.flatMap { RespNumber.double($0) }
     }
 
     /// The Boolean, which RESP2 sends as 1 or 0.
-    public var boolean: Bool? {
-        get {
-            return match bare {
-                case .Boolean(let value) => value
-                case .Integer(let value) => value == 0 ? false : value == 1 ? true : none
-                case _                   => none
-            }
-        }
+    public var boolean: Bool? => match bare {
+        case .Boolean(let value) => value
+        case .Integer(let value) => value == 0 ? false : value == 1 ? true : none
+        case _                   => none
     }
 
     /// The elements of an array, a set or a push.
-    public var elements: RedisValue[]? {
-        get {
-            return match bare {
-                case .Array(let all) => all
-                case .Set(let all)   => all
-                case .Push(let all)  => all
-                case _               => none
-            }
-        }
+    public var elements: RedisValue[]? => match bare {
+        case .Array(let all) => all
+        case .Set(let all)   => all
+        case .Push(let all)  => all
+        case _               => none
     }
 
     /// The entries of a map, which RESP2 sends as an array of keys and values

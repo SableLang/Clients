@@ -117,26 +117,26 @@ async fn fill(_ connection: Connection, _ mark: String) throws {
         "orders (id BIGINT PRIMARY KEY, customer_id BIGINT, total INTEGER NOT NULL, is_paid BOOLEAN NOT NULL, price NUMERIC NOT NULL, status TEXT NOT NULL, placed_at TIMESTAMPTZ NOT NULL)",
         "lines (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, part TEXT NOT NULL)",
     ] {
-        _ = try await connection.execute("CREATE TEMPORARY TABLE \(table)")
+        try await connection.execute("CREATE TEMPORARY TABLE \(table)")
     }
 
     for one in [ada, bob, adam] {
         let home = one.home
         let city = home?.city
-        _ = try await connection.execute(
+        try await connection.execute(
             "INSERT INTO customers VALUES (\(mark)1, \(mark)2, \(mark)3, \(mark)4, \(mark)5)",
             [.Int(one.id), .Text(one.fullName), one.email == none ? .Null : .Text(one.email!), home == none ? .Null : .Text(home!.street), city == none ? .Null : .Text(city!)]
         )
     }
 
     for one in shopOrders {
-        _ = try await connection.execute(
+        try await connection.execute(
             "INSERT INTO orders VALUES (\(mark)1, \(mark)2, \(mark)3, \(mark)4, \(mark)5, \(mark)6, \(mark)7)",
             [.Int(one.id), one.customerId == none ? .Null : .Int(one.customerId!), .Int(one.total), .Bool(one.isPaid), .Decimal(one.price), .Text(one.status == .Open ? "Open" : "Shipped"), .Timestamp(one.placedAt)]
         )
     }
 
-    _ = try await connection.execute("INSERT INTO lines VALUES (1, 10, 'bolt'), (2, 11, 'nail'), (3, 12, 'bolt'), (4, 11, 'bolt')")
+    try await connection.execute("INSERT INTO lines VALUES (1, 10, 'bolt'), (2, 11, 'nail'), (3, 12, 'bolt'), (4, 11, 'bolt')")
 }
 
 async fn tenQueries(_ shop: Connection) throws {

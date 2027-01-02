@@ -237,7 +237,7 @@ async fn cancelsOverTls(_ server: TestServer, _ authority: TestAuthority) throws
         do {
             let connection = Connection(try await PostgresDriver.connect(secure), driverName: "postgresql")
             do {
-                _ = try await connection.execute("SELECT pg_sleep(600)")
+                try await connection.execute("SELECT pg_sleep(600)")
             } catch is CancellationError {
                 return connection.isOpen
             }
@@ -278,7 +278,6 @@ async fn aServerThatIsNotReadySaysSo() throws {
     } catch {
         guard case .Server(let message) = error else {
             fail("\(error)")
-            return
         }
 
         expect(message.code == "57P03" && message.severity == "FATAL" && !message.message.isEmpty)

@@ -82,17 +82,17 @@ public final class ScriptedPeer: AsyncReader, AsyncWriter {
             return state.eventIndex == state.events.count ? .Gives([]) : .Waits
         }
 
-        var most = count.min(other: bytes.count - state.eventOffset)
+        var most = count.min(bytes.count - state.eventOffset)
         if let fragment {
-            most = most.min(other: fragment)
+            most = most.min(fragment)
         }
 
         if let split, state.readCount < split {
-            most = most.min(other: split - state.readCount)
+            most = most.min(split - state.readCount)
         }
 
         if let lostAfter {
-            most = most.min(other: lostAfter - state.readCount)
+            most = most.min(lostAfter - state.readCount)
         }
 
         let given = bytes[state.eventOffset..<state.eventOffset + most].toArray()
@@ -117,7 +117,7 @@ public final class ScriptedPeer: AsyncReader, AsyncWriter {
                 error = .Disconnected
             } else {
                 let at = state.writtenCount
-                let end = (at + bytes.count).min(other: state.expected.count)
+                let end = (at + bytes.count).min(state.expected.count)
                 let expected = state.expected[at..<end]
                 if expected != bytes {
                     let failure = ScriptError.Unexpected(offset: at, wrote: bytes.toArray(), expected: expected.toArray())

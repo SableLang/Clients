@@ -34,7 +34,7 @@ public struct Many<T> {
 
     /// Whether there are none.
     @expressionOnly("it is there in a query's closures alone")
-    public var isEmpty: Bool { get { return inQuery() } }
+    public var isEmpty: Bool => inQuery()
 
     /// How many there are, or how many are as the closure says.
     @expressionOnly("it is there in a query's closures alone")

@@ -66,7 +66,7 @@ public final class WireReader<R: AsyncReader> {
         if end == bytes.count || (start > 0 && start + count > bytes.count) {
             // No more room than twice what came, whatever a length says.
             let held = end - start
-            let wanted = count.max(other: held + 1).min(other: (held * 2).max(other: capacity))
+            let wanted = count.max(held + 1).min((held * 2).max(capacity))
             if wanted > bytes.count {
                 var larger = U8[](repeating: 0, count: wanted)
                 larger[0..<held].copy(from: bytes[start..<end])

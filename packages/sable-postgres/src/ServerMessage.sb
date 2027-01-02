@@ -68,7 +68,7 @@ public struct ServerMessage: Sendable {
             return none
         }
 
-        return try? Int.parse(text)
+        return try? .parse(text)
     }
 
     /// Whether it ended what was asked, and is no mere notice.

@@ -66,7 +66,7 @@ let sqliteTables: String[] = [
 
 async fn made(_ connection: Connection, _ statements: String[]) throws {
     for sql in statements {
-        _ = try await connection.execute(sql)
+        try await connection.execute(sql)
     }
 }
 
@@ -135,8 +135,8 @@ async fn onSqlite() throws {
     let found = try await from(SqliteShop.Customer.self).includeMany { $0.ordersOfPayer }.only(on: connection)
     expect(found?.0 == ada && ada.id == 1 && ada.fullName == "Ada" && found?.1.isEmpty == true)
 
-    _ = try await connection.execute("ATTACH ':memory:' AS stock")
-    _ = try await connection.execute("CREATE TABLE stock.items (id INTEGER PRIMARY KEY, up INTEGER REFERENCES items)")
+    try await connection.execute("ATTACH ':memory:' AS stock")
+    try await connection.execute("CREATE TABLE stock.items (id INTEGER PRIMARY KEY, up INTEGER REFERENCES items)")
     let stock = try await DatabaseSchema.read(from: connection, schemas: ["stock"])
     expect(stock.tables.map { $0.name } == ["items"] && stock.table("items", in: "stock")?.foreignKeys[0].schema == "stock")
     expect(stock.table("items", in: "stock")?.foreignKeys[0].references == ["id"])
@@ -188,7 +188,7 @@ async fn onPostgres() throws {
     let item = stock.entityFiles(module: "Stock").first { $0.name == "Item.sb" }
     expect(item?.text.contains("public var order: Order? => inQuery()") == true)
 
-    _ = try await connection.execute("SET search_path TO nowhere")
+    try await connection.execute("SET search_path TO nowhere")
     let error = await expectThrows(DataError.self) { _ = try await DatabaseSchema.read(from: connection) }
     expect(error?.kind == .Usage)
     await connection.close()

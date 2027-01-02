@@ -102,7 +102,6 @@ async fn expectNotReady(_ body: async () throws -> Void) throws -> String {
     }
 
     fail("the server started")
-    return ""
 }
 
 @test

@@ -246,7 +246,7 @@ async fn mistakes() throws {
 async fn aMissingOne() throws {
     let shop = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
     try await create(shop)
-    _ = try await shop.execute("INSERT INTO lines VALUES (99, 1, 'nut')")
+    try await shop.execute("INSERT INTO lines VALUES (99, 1, 'nut')")
     let error = await expectThrows(DataError.self) { _ = try await lines.include({ $0.order }, by: .Query).all(on: shop) }
     expect(error?.kind == .Data && error?.message.contains("'order'") == true)
     expect(try await lines.include({ $0.order }, by: .Join).all(on: shop).isEmpty)
@@ -257,10 +257,10 @@ async fn aMissingOne() throws {
 @test
 async fn aKeyInOtherLetters() throws {
     let shop = try await Connection.open(SqliteDriver(), try ConnectionString.parse("Data Source=:memory:"))
-    _ = try await shop.execute("CREATE TABLE regions (code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL)")
-    _ = try await shop.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, region_code TEXT)")
-    _ = try await shop.execute("INSERT INTO regions VALUES ('EU', 'Europe')")
-    _ = try await shop.execute("INSERT INTO customers VALUES (1, 'Ada', 'eu')")
+    try await shop.execute("CREATE TABLE regions (code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL)")
+    try await shop.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, region_code TEXT)")
+    try await shop.execute("INSERT INTO regions VALUES ('EU', 'Europe')")
+    try await shop.execute("INSERT INTO customers VALUES (1, 'Ada', 'eu')")
     expect(try await customers.include { $0.area }.all(on: shop)[0].1?.name == "Europe")
     let error = await expectThrows(DataError.self) { _ = try await customers.include({ $0.area }, by: .Query).all(on: shop) }
     expect(error?.kind == .Data)
@@ -296,7 +296,7 @@ async fn create(_ shop: Connection) throws {
         "tags (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
         "order_tags (order_id BIGINT NOT NULL, tag_id BIGINT NOT NULL, PRIMARY KEY (order_id, tag_id))",
     ] {
-        _ = try await shop.execute("CREATE TABLE \(table)")
+        try await shop.execute("CREATE TABLE \(table)")
     }
 }
 

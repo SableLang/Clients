@@ -112,7 +112,7 @@ public struct MigrationFolder: Sendable {
             version = "\(((try? Int.parse(latest)) ?? 0) + 1)"
         }
 
-        let words = name.lowercased().toArray().map { $0.isLetter || $0.isDigit ? "\($0)" : " " }.joined(separator: "").split(" ").filter { !$0.isEmpty }
+        let words = name.lowercased().toArray().map { $0.isLetter || $0.isAsciiDigit ? "\($0)" : " " }.joined(separator: "").split(" ").filter { !$0.isEmpty }
         if words.isEmpty {
             throw DataError(.Usage, "a migration needs a name that says what it is for")
         }

@@ -21,7 +21,7 @@ struct ResultCode: Sendable {
     /// and no SQLSTATE: one is given where SQL has one for the same.
     fn error(_ message: String, isPreparing: Bool = false) -> DataError {
         let text = "\(message) (SQLite's code \(value))"
-        let state: String? = match value {
+        let state = match value {
             case 787  => "23503"
             case 1299 => "23502"
             case 1555 => "23505"

@@ -1,5 +1,6 @@
 module ClientTesting
 
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Net.Tls
@@ -61,7 +62,7 @@ public struct TestAuthority: Sendable {
     public fn serverOptions(host: String, demandsClientCertificate: Bool = false) -> TlsServerOptions {
         let (leaf, own) = issue(host: host)
         var options = TlsServerOptions(certificateChain: [leaf], privateKey: own)
-        options.time = TestAuthority.time
+        options.setClock(TestClock(at: TestAuthority.time))
         if demandsClientCertificate {
             options.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([certificate])))
         }
@@ -72,7 +73,7 @@ public struct TestAuthority: Sendable {
     /// A client that trusts this authority alone.
     public fn clientOptions() -> TlsClientOptions {
         var options = TlsClientOptions(trust: .Verified(CertificateVerifier(roots: TrustStore([certificate]))))
-        options.time = TestAuthority.time
+        options.setClock(TestClock(at: TestAuthority.time))
         return options
     }
 }

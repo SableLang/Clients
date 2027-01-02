@@ -27,7 +27,7 @@ final class Endless: AsyncReader {
     }
 
     fn read(into room: inout U8[:]) async throws(IoError) -> Int {
-        let count = room.count.min(other: bytes.count - at)
+        let count = room.count.min(bytes.count - at)
         room[0..<count].copy(from: bytes[at..<at + count])
         at = at + count == bytes.count ? 0 : at + count
         return count
